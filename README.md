@@ -34,24 +34,24 @@ Measured on Linux over HTTPS with a fake model, so that every run is the same. T
 
 ## Get started
 
-You need [Blood](https://github.com/anomalyco/blood#readme) 0.0.28 and Clang 16 or newer. There is no release to download yet.
+On a Mac with Apple Silicon (macOS 15 or newer) or on x86-64 Linux:
 
 ```sh
-git clone https://github.com/lynnarize/Liner-Code-CLI.git
-cd Liner-Code-CLI/liner
-blood build -o liner-code
+curl -fsSL https://raw.githubusercontent.com/lynnarize/Liner-Code-CLI/main/install.sh | sh
 ```
+
+It checks the download and puts `liner-code` into `~/.local/bin`, without root. The same line updates it later. To remove it, delete that file, and `~/.liner-code-cli` with your settings, keys and conversations.
 
 Then start it in the project you want to work on:
 
 ```sh
 cd /path/to/your/project
-/path/to/Liner-Code-CLI/liner/liner-code
+liner-code
 ```
 
 Type `/login` to save an API key, then say what to do. For example: "Start 10 agents that each review one folder of this project, then sum up what they found."
 
-The [full guide](liner/README.md) has the commands, settings, permission rules, app setup and design.
+To build it yourself, see [Build and test](liner/README.md#build-and-test). The [full guide](liner/README.md) also has the commands, settings, permission rules, app setup and design.
 
 ## Status
 

@@ -17,7 +17,9 @@ blood build -o liner-code
 
 The first build downloads Blood's HTTPS library from `anoma.ly`.
 
-`./package.sh` builds a program for any x86-64 or Apple Silicon processor and packs it in `dist/`. The packed Linux program needs glibc 2.34 or newer (Ubuntu 22.04), and the Mac one macOS 15. `.github/workflows/liner.yml` tests and packs both for every pull request and every change to `main` that touches this folder, and keeps the archives with its run. The Mac program is not signed by Apple, so a copy downloaded with a browser needs `xattr -d com.apple.quarantine liner-code` once.
+`./package.sh` builds a program for any x86-64 or Apple Silicon processor and packs it in `dist/`. The packed Linux program needs glibc 2.34 or newer (Ubuntu 22.04), and the Mac one macOS 15. `.github/workflows/liner.yml` tests and packs both for every pull request and every change to `main` that touches this folder, and keeps the archives with its run. The Mac program is not signed by Apple, so a copy downloaded with a browser needs `xattr -d com.apple.quarantine liner-code` once. One from `install.sh` doesn't.
+
+To publish the version in `src/main.blood`, start the Release workflow on `main`: Actions, Release, Run workflow. It tests both programs, publishes them as a GitHub release and installs that with `install.sh`. `./bench/install.sh` tries the installer on what `package.sh` packed.
 
 ## Run
 
