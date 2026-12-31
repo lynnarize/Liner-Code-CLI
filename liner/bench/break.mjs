@@ -7,10 +7,11 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { usageOf } from "./usage.mjs";
+import { powershell, usageOf } from "./usage.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const linux = process.platform === "linux";
+const windows = process.platform === "win32";
 const scratch = mkdtempSync(join(tmpdir(), "liner-break-"));
 process.on("exit", () => rmSync(scratch, { recursive: true, force: true }));
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -83,6 +84,9 @@ const cases = {
 	"a polite stop": { kill: "SIGTERM", turns: [[bash("echo one")], [bash("sleep 64")], "END"], within: 10, resumes: true },
 };
 
+// Windows has no named pipes and devices among its files, no signals, and keeps a folder that somebody works in.
+if (windows) for (const name of ["a named pipe", "an endless file", "a folder that is gone", "a full disk", "a closed terminal", "a polite stop"]) delete cases[name];
+
 const states = new Map();
 const server = createServer(async (req, res) => {
 	const state = states.get(decodeURIComponent(req.url.split("/")[1]));
@@ -100,8 +104,8 @@ const server = createServer(async (req, res) => {
 });
 await new Promise((done) => server.listen(0, "127.0.0.1", done));
 
-/** The processes that work in `work`, which every command of Liner does. */
-const left = (work) => (linux ? readdirSync("/proc").filter((pid) => { try { return readlinkSync(`/proc/${pid}/cwd`).startsWith(work); } catch { return false; } }) : []);
+/** The processes that work in `work`, which every command of Liner does. Windows doesn't tell that, so there it is every `sleep` of a case. */
+const left = (work) => (windows ? powershell("(Get-CimInstance Win32_Process -Filter \"Name='sleep.exe'\" | Where-Object CommandLine -match ' 6[12]').ProcessId").split(/\s+/).filter(Boolean) : linux ? readdirSync("/proc").filter((pid) => { try { return readlinkSync(`/proc/${pid}/cwd`).startsWith(work); } catch { return false; } }) : []);
 
 /** How many seconds a program may take to its first request while all the others start too. */
 const START = 20;
@@ -114,6 +118,13 @@ function look() {
 	if (linux) {
 		for (const pid of pids) try { seen(pid, usageOf(pid).rssMb); } catch {}
 		return setTimeout(look, 50);
+	}
+	if (windows) {
+		// Windows remembers the most that each has used.
+		return execFile("powershell.exe", ["-NoProfile", "-Command", `Get-Process -Id ${pids.join() || 0} -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id) $($_.PeakWorkingSet64 / 1024)" }`], (_, out) => {
+			for (const line of out.trim().split("\n").filter(Boolean)) seen(...line.trim().split(/\s+/).map((part, i) => (i ? part / 1024 : Number(part))));
+			setTimeout(look, 500);
+		});
 	}
 	// One `ps` for all, and without waiting for it: this process is also the model, and has to answer meanwhile.
 	execFile("ps", ["-o", "pid=,rss=", "-p", pids.join() || "1"], (_, out) => {

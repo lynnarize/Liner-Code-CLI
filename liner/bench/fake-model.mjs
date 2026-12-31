@@ -174,6 +174,8 @@ function faultFor(first, turn) {
 }
 
 const answer = async (req, res) => {
+	// Windows has no signal that could ask for this.
+	if (req.url === "/stats") return res.end(JSON.stringify(stats));
 	const parts = [];
 	for await (const part of req) parts.push(part);
 	const raw = Buffer.concat(parts);

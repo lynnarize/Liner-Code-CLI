@@ -722,7 +722,7 @@ priv fn App.export(mut a: App, s: Swarm, path: str) needs { std.sys.Host, std.os
         a.transcript.add(Kind.Trouble, "$to exists already; give another name")
         return
     }
-    let saved = load_session(std.path.parent(s.session.path) ?? ".", s.session.id) catch {
+    let saved = load_session(parent_of(s.session.path) ?? ".", s.session.id) catch {
         e => {
             a.transcript.add(Kind.Trouble, e.why)
             return

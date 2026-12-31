@@ -71,7 +71,7 @@ pub fn Guard.allows(g: Guard, tool: Tool) -> bool needs { std.sys.Fs } {
 }
 
 /// Whether `path` is a file that usually holds keys.
-pub fn is_secret(path: str) -> bool { (std.path.file_name(path) ?? "").starts_with(".env") }
+pub fn is_secret(path: str) -> bool { std.text.ascii_lower_str(leaf_of(path) ?? "").starts_with(".env") }
 
 /// Remembers what `answer` says about later commands like `tool`.
 pub fn Guard.learn(mut g: Guard, tool: Tool, answer: Answer) {
@@ -88,9 +88,10 @@ pub fn Guard.ask_again(mut g: Guard) {
 }
 
 /// First words that say nothing about what runs: programs that run what their arguments say, and the shell's own words.
-priv const NOT_PROGRAMS: [str; 38] = [
+priv const NOT_PROGRAMS: [str; 44] = [
     "sh", "bash", "zsh", "dash", "fish", "ksh", "env", "sudo", "doas", "su", "xargs", "eval", "exec", "source", ".", "command", "builtin", "nohup", "time",
     "timeout", "for", "do", "done", "if", "then", "elif", "else", "fi", "while", "until", "case", "esac", "in", "select", "function", "coproc", "alias", "trap",
+    "cmd", "powershell", "pwsh", "wsl", "start", "call",
 ]
 
 /// The programs that a command runs, or `None` unless it is plain enough to tell: programs with their arguments, joined
@@ -99,6 +100,8 @@ pub fn programs_of(command: str) -> Option<Vec<str>> {
     let text = command.trim().replace(" 2>&1", " ").replace(" 2>/dev/null", " ").replace("&&", "\n").replace("|", "\n").replace(";", "\n")
     if text.is_empty() { return .None }
     for sign in ["&", "<", ">", "$", "`", "(", ")", "{", "}", "\\", "\r"] { if text.contains(sign) { return .None } }
+    // Without Git's shell, `cmd.exe` fills these in.
+    if on_windows() { for sign in ["%", "^", "!"] { if text.contains(sign) { return .None } } }
     let out: Vec<str> = []
     // This also splits inside quotes. That only makes pieces that are asked about, since the shell splits nowhere else.
     for line in text.split("\n") {
@@ -113,7 +116,7 @@ pub fn programs_of(command: str) -> Option<Vec<str>> {
             }
             if !plain { return .None }
         }
-        let name = std.path.file_name(program) ?? program
+        let name = program_name(leaf_of(program) ?? program)
         for word in NOT_PROGRAMS { if name == word { return .None } }
         if program != "cd" && !out.contains(program) { out.push(program) }
     }
@@ -123,18 +126,24 @@ pub fn programs_of(command: str) -> Option<Vec<str>> {
 /// Whether a write to `path` stays in `folder`. Git's own files don't count, since Git runs programs that they name.
 pub fn is_inside(folder: str, path: str) -> bool needs { std.sys.Fs } {
     if folder.is_empty() { return false }
-    for part in path.split("/") { if part == ".." || std.text.ascii_lower_str(part) == ".git" { return false } }
+    let windows = on_windows()
+    for part in names_of(path, windows) { if part == ".." || std.text.ascii_lower_str(part) == ".git" { return false } }
+    if windows && path != folder {
+        // The folder itself may have a short name, as Windows gives its own folder for temporary files.
+        if !std.path.is_under_in(.Windows, path, folder) { return false }
+        for part in names_of(path[folder.len()..path.len()].clone(), true) { if is_disguised(part) { return false } }
+    }
     let at = path.clone()
     loop {
         if (try std.sys.Fs.resolve(at)) is .Ok(real) {
-            if real != folder && folder != "/" && !real.starts_with("$folder/") { return false }
+            if real != folder && !std.path.is_under_in(std.path.host_flavor(), real, folder) { return false }
             let rest = real[folder.len()..real.len()].clone()
-            for part in rest.split("/") { if std.text.ascii_lower_str(part) == ".git" { return false } }
+            for part in names_of(rest, windows) { if std.text.ascii_lower_str(part) == ".git" { return false } }
             return true
         }
         // A link to something that is missing would still be followed by the write.
         if (try std.sys.Fs.lstat(at)) is .Ok(_) { return false }
-        let up = std.path.parent(at) ?? ""
+        let up = parent_of(at) ?? ""
         if up == at { return false }
         at = if up.is_empty() { "." } else { up }
     }
@@ -161,7 +170,15 @@ priv fn worse(a: Harm, b: Harm) -> Harm {
 
 /// Looks for Git and GitHub commands anywhere in `command`, also in quotes and after `sudo` and the like. It can only
 /// see what is written there: a script or an alias can hide the same.
-pub fn harm_in(command: str) -> Harm {
+pub fn harm_in(command: str) -> Harm { if on_windows() { worse(harm_of(command), harm_of(command.replace("\\", "/").replace("^", ""))) } else { harm_of(command) } }
+
+/// The name of a program without the ending that Windows gives it.
+priv fn program_name(leaf: str) -> str {
+    let name = std.text.ascii_lower_str(leaf)
+    std.text.strip_suffix(name, ".exe") ?? name
+}
+
+pub fn harm_of(command: str) -> Harm {
     let text = command.replace("\\\n", " ").replace("\\", "").replace("\"", " ").replace("'", " ").replace("\t", " ")
     for sign in ["&", "|", ";", "(", ")", "`", "<", ">"] { text = text.replace(sign, "\n") }
     let worst = Harm.None
@@ -169,7 +186,7 @@ pub fn harm_in(command: str) -> Harm {
         let words: Vec<str> = []
         for word in line.split(" ") { if !word.is_empty() { words.push(word.clone()) } }
         for at in 0..words.len() {
-            let name = std.path.file_name(words[at]) ?? words[at].clone()
+            let name = program_name(leaf_of(words[at]) ?? words[at].clone())
             if name == "git" { worst = worse(worst, git_harm(words.slice(at + 1, words.len()))) }
             if name == "gh" { worst = worse(worst, github_harm(words.slice(at + 1, words.len()))) }
         }

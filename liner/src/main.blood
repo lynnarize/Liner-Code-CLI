@@ -48,12 +48,13 @@ priv fn prompt_of(args: Args) -> str needs { std.sys.Stdio } fails { Stop } {
 }
 
 priv fn run(args: Args) -> u8
-    needs { std.sys.Host, http.HostLookup, tls.Tls, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
+    needs { std.sys.Host, http.HostLookup, tls.Tls, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, Pipes }
     fails { Stop, SessionError, std.sys.IoError }
 {
     if args.prompt.is_none() && is_agents_command(args.message) { return run_agents(args.message, std.sys.Fs.resolve(".")?)? }
     let settings = load_settings()?
     let works = args.prompt.is_none() && is_work_command(args.message)
+    if works && on_windows() { fail Stop { why: "liner-code work runs on Mac and Linux only. On Windows, install Liner inside WSL and start the work there" } }
     if works && args.message.len() == 3 && args.message[1] == "run" { return do_work(args.message[2], settings)? }
     if !works && (args.check.is_some() || args.budget.is_some() || args.max_tokens.is_some() || args.hours.is_some() || args.setup.is_some()) {
         fail Stop { why: "--check, --setup, --budget, --max-tokens and --hours go with work: liner-code work \"the goal\" --check \"npm test\" --budget 2" }
@@ -123,7 +124,7 @@ priv fn run(args: Args) -> u8
 
 /// Works for another app. What the command line chooses counts as saved.
 priv fn serve(args: Args, settings: Settings, limits: Limits, folder: str, move roots: tls.TrustStore) -> u8
-    needs { std.sys.Host, http.HostLookup, tls.Tls, std.os.Libc } fails { Stop, SessionError, std.sys.IoError }
+    needs { std.sys.Host, http.HostLookup, tls.Tls, std.os.Libc, Pipes } fails { Stop, SessionError, std.sys.IoError }
 {
     let used = settings.clone()
     let provider = if args.provider is .Some(name) { provider_named(settings, name)? } else { usual_provider(settings)? }
@@ -149,7 +150,7 @@ priv fn serve(args: Args, settings: Settings, limits: Limits, folder: str, move 
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    provide { http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, Pipes } {
         let args: Args = try { cli.try_parse_env_as<Args>("liner-code", "")? } catch { u => return cli.report(u) }
         if args.version {
             let _ = try std.sys.Stdio.write_out("Liner Code Cli $VERSION\n")

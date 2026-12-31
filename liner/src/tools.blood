@@ -203,7 +203,7 @@ priv fn ids_in(input: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
 }
 
 /// Where `path` is for an agent that works in `folder`.
-pub fn within(folder: str, path: str) -> str { if path.is_empty() || path == "." { folder.clone() } else { std.path.join(folder, path) } }
+pub fn within(folder: str, path: str) -> str { if path.is_empty() || path == "." { folder.clone() } else { joined(folder, native_path(path, on_windows())) } }
 
 pub fn failed(why: str) -> ToolResult { ToolResult { text: "Error: $why", error: true } }
 
@@ -250,7 +250,7 @@ pub fn save(path: str, text: str, mode: u32 = 438) needs { std.sys.Fs, std.os.Li
 pub fn write_file(mut disk: Disk, folder: str, path: str, content: str) -> ToolResult needs { std.sys.Fs, std.os.Libc } {
     try {
         let real = within(folder, path)
-        std.sys.Fs.make_dir_all(std.path.parent(real) ?? "/")?
+        std.sys.Fs.make_dir_all(parent_of(real) ?? "/")?
         if std.sys.Fs.exists(real)? && trouble_with(folder, path, false)? is .Some(why) { return failed(why) }
         save(real, content)?
         disk.written += content.len()

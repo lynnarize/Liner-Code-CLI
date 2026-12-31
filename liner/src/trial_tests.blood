@@ -48,7 +48,7 @@ cd tree
 git -c user.name=a -c user.email=a@b commit -q --allow-empty -m first
 git branch ${t.branch()}
 mkdir -p .git/worktrees/other
-echo ${sh_quoted(std.path.join(home, "other/.git"))} >.git/worktrees/other/gitdir
+echo ${sh_quoted(joined(home, "other/.git"))} >.git/worktrees/other/gitdir
 git rev-parse HEAD >.git/worktrees/other/HEAD
 touch .git/worktrees/other/commondir
 (sleep 0.5; echo ../.. >.git/worktrees/other/commondir) >/dev/null 2>&1 &

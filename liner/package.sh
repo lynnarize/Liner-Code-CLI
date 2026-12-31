@@ -5,31 +5,48 @@ cd "$(dirname "$0")"
 case "$(uname -sm)" in
 "Darwin arm64") system=macos-arm64 ;;
 "Linux x86_64") system=linux-x64 ;;
-*) echo "package.sh: Liner Code Cli is packed on Apple Silicon Macs and x86-64 Linux only" >&2; exit 1 ;;
+# Git's shell on Windows.
+MINGW64_NT-*x86_64 | MSYS_NT-*x86_64) system=windows-x64 ;;
+*) echo "package.sh: Liner Code Cli is packed on Apple Silicon Macs, x86-64 Linux and x86-64 Windows only" >&2; exit 1 ;;
 esac
 
 # Without this, Blood builds for processors with AVX2 only.
-BLOOD_CPU=generic blood build -o liner-code
-version=$(./liner-code --version | cut -d' ' -f4)
+program=liner-code
+[ "$system" != windows-x64 ] || program=liner-code.exe
+BLOOD_CPU=generic blood build -o "$program"
+version=$("./$program" --version | cut -d' ' -f4)
 name="liner-code-cli-$version-$system"
 mkdir -p dist
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/$name/licenses"
-cp liner-code README.md ../LICENSE "$stage/$name/"
+cp "$program" README.md ../LICENSE "$stage/$name/"
 
 # Blood's runtime and its HTTPS library are part of the program.
-toolchain="$HOME/.blood/toolchains/v$(blood --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
+if [ "$system" = windows-x64 ]; then
+	toolchain=$(cygpath -u "$LOCALAPPDATA")/Programs/Blood
+	cache=$(cygpath -u "$LOCALAPPDATA")/blood/cache
+else
+	toolchain="$HOME/.blood/toolchains/v$(blood --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
+	cache="$HOME/.cache/blood"
+fi
 cp "$toolchain/LICENSE" "$stage/$name/licenses/LICENSE.blood"
 cp "$toolchain/THIRD-PARTY-NOTICES.md" "$stage/$name/licenses/NOTICES.blood.md"
 found=no
-for folder in "$HOME"/.cache/blood/v1/pkgs/native/*/licenses; do
+for folder in "$cache"/v1/pkgs/native/*/licenses; do
 	[ -d "$folder" ] || continue
 	cp "$folder"/* "$stage/$name/licenses/"
 	found=yes
 done
 [ "$found" = yes ] || { echo "package.sh: could not find the licences of the HTTPS library" >&2; exit 1; }
 
-tar -czf "dist/$name.tar.gz" -C "$stage" "$name"
-(cd dist && if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz"; else shasum -a 256 "$name.tar.gz"; fi >"$name.tar.gz.sha256")
-echo "dist/$name.tar.gz"
+if [ "$system" = windows-x64 ]; then
+	# Windows opens a zip without other programs. Its own tar, unlike Git's, can make one.
+	archive="$name.zip"
+	"$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -a -c -f "$(cygpath -w "$PWD/dist/$archive")" -C "$(cygpath -w "$stage")" "$name"
+else
+	archive="$name.tar.gz"
+	tar -czf "dist/$archive" -C "$stage" "$name"
+fi
+(cd dist && if command -v sha256sum >/dev/null; then sha256sum "$archive"; else shasum -a 256 "$archive"; fi | tr -d '*' >"$archive.sha256")
+echo "dist/$archive"

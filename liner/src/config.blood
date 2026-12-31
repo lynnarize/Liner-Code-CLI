@@ -25,11 +25,11 @@ pub struct Settings {
 
 /// `~/.liner-code-cli`, or `LINER_CODE_CLI_HOME`.
 pub fn home_folder() -> str needs { std.sys.Env } {
-    std.sys.Env.var("LINER_CODE_CLI_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? ".", ".liner-code-cli")
+    std.sys.Env.var("LINER_CODE_CLI_HOME") ?? joined(person_folder(), ".liner-code-cli")
 }
 
-priv fn settings_path() -> str needs { std.sys.Env } { std.path.join(home_folder(), "settings.json") }
-priv fn keys_path() -> str needs { std.sys.Env } { std.path.join(home_folder(), "auth.json") }
+priv fn settings_path() -> str needs { std.sys.Env } { joined(home_folder(), "settings.json") }
+priv fn keys_path() -> str needs { std.sys.Env } { joined(home_folder(), "auth.json") }
 
 /// The text of a file, or `fallback` when there is none.
 priv fn text_or(path: str, fallback: str) -> str needs { std.sys.Fs } fails { Stop } {
@@ -140,7 +140,7 @@ pub fn save_key(name: str, key: str) needs { std.sys.Env, std.sys.Fs, std.os.Lib
 
 priv fn save_private(path: str, text: str) needs { std.sys.Fs, std.os.Libc } fails { Stop } {
     try {
-        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.make_dir_all(parent_of(path) ?? ".")?
         save(path, text, 384)?
     } catch { e => fail Stop { why: "could not save $path: $e" } }
 }

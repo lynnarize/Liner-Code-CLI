@@ -38,7 +38,7 @@ pub fn session_folder(folder: str) -> str needs { std.sys.Env } { folder_in("ses
 pub fn chat_folder(folder: str) -> str needs { std.sys.Env } { folder_in("chats", folder) }
 
 priv fn folder_in(kind: str, folder: str) -> str needs { std.sys.Env } {
-    std.path.join(std.path.join(home_folder(), kind), (std.text.strip_prefix(folder, "/") ?? folder).replace("/", "-"))
+    joined(joined(home_folder(), kind), (std.text.strip_prefix(folder, "/") ?? folder).replace("/", "-").replace("\\", "-").replace(":", "-"))
 }
 
 /// A saved session as a list shows it.
@@ -57,7 +57,7 @@ pub fn list_sessions(folder: str, most: u64) -> Vec<SessionInfo> needs { std.sys
     let ids: Vec<(i64, str)> = []
     for entry in std.sys.Fs.list(folder) ?? [] {
         if !entry.name.ends_with(".jsonl") { continue }
-        let stat = std.sys.Fs.stat(std.path.join(folder, entry.name)) catch { _ => continue }
+        let stat = std.sys.Fs.stat(joined(folder, entry.name)) catch { _ => continue }
         ids.push((stat.modified.ns, entry.name[0..entry.name.len() - 6].clone()))
     }
     ids.sort_by_key { pair => -pair.0 }
@@ -71,12 +71,12 @@ pub fn list_sessions(folder: str, most: u64) -> Vec<SessionInfo> needs { std.sys
 
 /// The name the person gave a session, or how its first message begins.
 pub fn title_of(folder: str, id: str) -> str needs { std.sys.Fs } {
-    let named: Option<str> = try std.sys.Fs.read_text(std.path.join(folder, "$id.name"))
+    let named: Option<str> = try std.sys.Fs.read_text(joined(folder, "$id.name"))
     if named is .Some(name) { return name.trim().clone() }
     try {
-        let fd = std.sys.Fs.open(std.path.join(folder, "$id.jsonl"), std.sys.OpenHow.Read)?
+        let fd = std.sys.Fs.open(joined(folder, "$id.jsonl"), std.sys.OpenHow.Read)?
         defer std.sys.Fs.close_quiet(move fd)
-        let size = std.sys.Fs.stat(std.path.join(folder, "$id.jsonl"))?.len
+        let size = std.sys.Fs.stat(joined(folder, "$id.jsonl"))?.len
         let head = std.sys.decode_utf8_lossy(std.sys.Fs.read_exact_at(fd, 0, std.num.min(size, HEAD))?)
         for line in head.split("\n") {
             if !line.starts_with("{\"type\":\"message\",\"agent\":0,") { continue }
@@ -89,8 +89,8 @@ pub fn title_of(folder: str, id: str) -> str needs { std.sys.Fs } {
 }
 
 pub fn Session.rename(s: Session, name: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(std.path.parent(s.path) ?? ".")?
-    save(std.path.join(std.path.parent(s.path) ?? ".", "${s.id}.name"), "$name\n", 384)?
+    std.sys.Fs.make_dir_all(parent_of(s.path) ?? ".")?
+    save(joined(parent_of(s.path) ?? ".", "${s.id}.name"), "$name\n", 384)?
 }
 
 /// A new session. Its file appears with its first message.
@@ -104,7 +104,7 @@ pub fn Session.create(folder: str, setup: Setup) -> Session needs { std.sys.Cloc
     line.push_str(",\"system\":")
     std.json.push_str(mut line, setup.system)
     line.push_str(",\"tools\":${setup.tools}}")
-    Session { id: id.clone(), path: std.path.join(folder, "$id.jsonl"), header: line.to_str() ?? "" }
+    Session { id: id.clone(), path: joined(folder, "$id.jsonl"), header: line.to_str() ?? "" }
 }
 
 pub fn Session.is_empty(s: Session) -> bool { !s.header.is_empty() }
@@ -114,7 +114,7 @@ priv fn Session.write(mut s: Session, line: str) needs { std.sys.Fs } {
     if s.broken { return }
     try {
         if !s.header.is_empty() {
-            std.sys.Fs.make_dir_all(std.path.parent(s.path) ?? ".")?
+            std.sys.Fs.make_dir_all(parent_of(s.path) ?? ".")?
             std.sys.write_text(s.path, "${s.header}\n")?
             s.written += s.header.len() + 1
             s.header = ""
@@ -192,6 +192,9 @@ pub fn all_portable(messages: Vec<str>) -> Vec<str> {
     out
 }
 
+/// Whether `id` could lead out of the folder that it is looked up in.
+pub fn is_path(id: str) -> bool { id.contains("/") || id.contains("\\") || id.contains(":") }
+
 /// Reads a session, whichever folder it began in.
 pub fn find_session(id: str) -> Saved needs { std.sys.Env, std.sys.Fs } fails { SessionError } { find_in("sessions", id)? }
 
@@ -199,19 +202,19 @@ pub fn find_session(id: str) -> Saved needs { std.sys.Env, std.sys.Fs } fails { 
 pub fn find_chat(id: str) -> Saved needs { std.sys.Env, std.sys.Fs } fails { SessionError } { find_in("chats", id)? }
 
 priv fn find_in(kind: str, id: str) -> Saved needs { std.sys.Env, std.sys.Fs } fails { SessionError } {
-    let all = std.path.join(home_folder(), kind)
-    if !id.contains("/") {
+    let all = joined(home_folder(), kind)
+    if !is_path(id) {
         for entry in std.sys.Fs.list(all) ?? [] {
-            let folder = std.path.join(all, entry.name)
-            if std.sys.Fs.exists(std.path.join(folder, "$id.jsonl")) ?? false { return load_session(folder, id)? }
+            let folder = joined(all, entry.name)
+            if std.sys.Fs.exists(joined(folder, "$id.jsonl")) ?? false { return load_session(folder, id)? }
         }
     }
     fail SessionError { why: "there is no session $id" }
 }
 
 pub fn load_session(folder: str, id: str) -> Saved needs { std.sys.Fs } fails { SessionError } {
-    if id.contains("/") { fail SessionError { why: "$id is not a session id" } }
-    let path = std.path.join(folder, "$id.jsonl")
+    if is_path(id) { fail SessionError { why: "$id is not a session id" } }
+    let path = joined(folder, "$id.jsonl")
     let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => fail SessionError { why: "could not read session $id" } }
     let lines = text.lines()
     let setup: Setup = try { read_setup(lines[0])? } catch { std.json.Bad { .. } => fail SessionError { why: "session $id is damaged" } }

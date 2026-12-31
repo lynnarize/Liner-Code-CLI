@@ -1,0 +1,47 @@
+namespace liner
+
+test "paths from Git's shell become those of Windows" {
+    for (path, want) in [("/c/work/a.txt", "c:/work/a.txt"), ("/D", "D:/"), ("/c/", "c:/"), ("/cd/a", "/cd/a"), ("src/a.txt", "src/a.txt"), ("C:\\a", "C:\\a"), ("", "")] {
+        assert native_path(path, true) == want
+        assert native_path(path, false) == path
+    }
+    assert std.text.join(names_of("C:\\work/src\\a", true), " ") == "C: work src a" && names_of("a\\b/c", false).len() == 2
+}
+
+test "names that Windows could take for others" {
+    for name in ["GIT~1", "a~12.txt", ".git::$$INDEX_ALLOCATION", "a:b", ".git.", ".env ", "..."] { assert is_disguised(name) }
+    for name in ["", ".", "..", "a~b", "a.txt", "~", "notes~", ".gitignore"] { assert !is_disguised(name) }
+}
+
+test "Git is found under its Windows name" {
+    assert harm_of("\"C:/Program Files/Git/bin/git.exe\" push --force") == Harm.Shared
+    assert harm_of("GIT.EXE push") == Harm.Published
+    assert programs_of("bash.exe a.sh").is_none() && programs_of("PowerShell -c ls").is_none() && programs_of("cmd.exe /c ls").is_none()
+}
+
+@target(os: "windows")
+test "on Windows, a write stays inside the folder under each way to write its path" {
+    provide { std.sys.Host } {
+        let top = std.sys.Fs.resolve(std.sys.Env.var("TEMP") ?? ".")?
+        let folder = "$top\\liner-guard-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all("$folder\\src\\.git")?
+        for path in ["a.txt", "src/a.txt", "src\\new\\a.txt", "$folder\\a.txt", folder.replace("\\", "/")] { assert is_inside(folder, within(folder, path)) }
+        for path in ["..\\a.txt", "src\\.GIT\\config", "src/GIT~1/config", "src\\.git.\\config", "a.txt:b", "$folder-2\\a.txt", "C:\\Windows\\a.txt", "/c/Windows/a.txt", "\\\\server\\share\\a.txt", "\\\\?\\$folder\\src\\.git\\config"] {
+            assert !is_inside(folder, within(folder, path))
+        }
+        let _ = try std.sys.Fs.remove_tree(folder)
+    }
+}
+
+@target(os: "windows")
+test "on Windows, commands go to Git's shell, and scripts of Node.js start" {
+    provide { std.sys.Host } {
+        let out: Option<std.sys.Output> = try std.sys.Process.run_status(shell_for("printf '%s|' \"a b\" 'c\"d' é; echo \"$$BASH_VERSION\" | cut -c1"))
+        assert out is .Some(o) && o.stdout == "a b|c\"d|é|5\n"
+        let npm: Option<std.sys.Output> = try std.sys.Process.run_status(program_for("npm", ["--version"])?)
+        assert npm is .Some(o) && o.stdout.contains(".")
+        assert (try program_for("npm", ["a & calc"])) is .Err(_)
+        assert harm_in("C:\\Git\\bin\\git.exe push -f") == Harm.Shared && harm_in("g^it push -f") == Harm.Shared
+        assert programs_of("type %TEMP%").is_none()
+    }
+}
