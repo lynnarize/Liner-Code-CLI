@@ -1,0 +1,67 @@
+# Liner Code Cli
+
+**A coding agent for the terminal, written in [Blood](https://github.com/anomalyco/blood), that runs 100 subagents at once in about 20 MB of RAM.**
+
+It is a rewrite of the [Pi](https://github.com/earendil-works/pi) CLI as one small native program. It doesn't need Node.js.
+
+![The welcome screen: Liner Code in large red letters, powered by BLOOD](liner/docs/welcome.png)
+
+![The chat with 100 agents at work, a list of what each one is doing, and what has been read from and written to disk](liner/docs/chat.png)
+
+## Why it is light
+
+All agents share one process and one thread. An agent that is waiting for the model costs its conversation and a socket, not a process of its own.
+
+| Agents | Largest conversation | Peak RAM | CPU, share of one core |
+|---|---|---|---|
+| 50 | 55 KB | 14 MB | 3% |
+| 100 | 55 KB | 18 MB | 5% |
+| 100 | 405 KB | 70 MB | 7% |
+
+Measured on Linux over HTTPS with a fake model, so that every run is the same. The commands that agents run use their own memory and CPU, which isn't counted. At most 4 run at once unless you change it. [How it is measured](liner/README.md#benchmark).
+
+## What it does
+
+- **Subagents:** the main agent starts, waits for and stops other agents, and a list shows what each one is doing.
+- **Tools:** read, write and edit files, search them, and run commands.
+- **Permission:** it asks before it runs a command or changes a file outside your project. One answer can cover many agents.
+- **Conversations:** saved as they happen. Go back to one with `/resume`. Long ones are shortened by themselves.
+- **Your setup:** `AGENTS.md`, skills, saved prompts, and any service that speaks Claude's Messages format. Fireworks and Anthropic are built in.
+- **Disk use:** the chat shows live what it has read and written.
+- **A second terminal:** `liner-code agents` lists the agents at work, and `liner-code agents stop 3` stops one.
+- **Other apps:** `liner-code acp` plugs into the Liner Code app, or any app that speaks the [Agent Client Protocol](https://agentclientprotocol.com).
+
+## Get started
+
+You need [Blood](https://github.com/anomalyco/blood#readme) 0.0.28 and Clang 16 or newer. There is no release to download yet.
+
+```sh
+git clone https://github.com/lynnarize/Liner-Code-CLI.git
+cd Liner-Code-CLI/liner
+blood build -o liner-code
+```
+
+Then start it in the project you want to work on:
+
+```sh
+cd /path/to/your/project
+/path/to/Liner-Code-CLI/liner/liner-code
+```
+
+Type `/login` to save an API key, then say what to do. For example: "Start 10 agents that each review one folder of this project, then sum up what they found."
+
+The [full guide](liner/README.md) has the commands, settings, permission rules, app setup and design.
+
+## Status
+
+This is an early version, and Blood itself is an early pre-alpha language.
+
+- Tested on Linux, with 100 agents on the real Fireworks API.
+- The macOS build (Apple Silicon) passes its tests on GitHub, with a fake model. It has not been tried with a real one yet.
+- Anthropic's API is supported but has not been tried yet.
+- It is not a sandbox: a command that you allow runs with your permissions.
+- Pi's images, themes, conversation branches and TypeScript extensions are [not in it](liner/README.md#not-in-it).
+
+## License
+
+[MIT](LICENSE). Liner Code Cli is based on [Pi](https://github.com/earendil-works/pi), copyright Earendil Inc.

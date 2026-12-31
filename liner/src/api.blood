@@ -1,0 +1,390 @@
+/// Claude's Messages format: requests, the streamed reply, and messages as JSON.
+///
+/// Everything that knows the format is in this file, and `provider.blood` holds what differs between the services that
+/// speak it. Replies go back into the conversation unchanged: Claude refuses a conversation whose thinking blocks,
+/// system prompt or tools were altered.
+namespace liner
+
+priv const REQUEST_PATH: str = "/v1/messages"
+
+/// What stays the same for a whole conversation.
+pub struct Setup {
+    pub provider: str,
+    pub model: str,
+    /// How hard the model thinks, or `none` for models without the setting.
+    pub effort: str,
+    pub system: str,
+    /// The tools as JSON.
+    pub tools: str,
+}
+
+/// A tool the model asked for. `input` is the raw JSON object it sent.
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub input: str,
+}
+
+pub struct ToolResult {
+    pub text: str,
+    pub error: bool = false,
+}
+
+@derive(Copy)
+pub struct Usage {
+    pub input: u64 = 0,
+    pub cached: u64 = 0,
+    pub output: u64 = 0,
+}
+
+/// How a finished reply leaves the agent.
+pub enum Ending {
+    /// The model has nothing more to do.
+    Done,
+    /// The model wants its tool calls run.
+    Tools,
+    /// Asking again may work.
+    Retry { why: str },
+    Failed { why: str },
+}
+
+@derive(Copy, Eq)
+priv enum Block { None, Text, Thinking, ToolUse, Verbatim }
+
+/// One reply as it streams in.
+pub struct Reply {
+    /// The latest text block, whole or so far.
+    pub text: str = "",
+    pub calls: Vec<ToolCall> = [],
+    pub usage: Usage = Usage {},
+    priv sse: http.SseParser = http.SseParser.new(),
+    priv block: Block = Block.None,
+    priv signature: str = "",
+    priv thinking: str = "",
+    /// Finished content blocks as JSON, separated by commas.
+    priv blocks: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv stop: str = "",
+    priv ended: bool = false,
+    priv fault: Option<Ending> = .None,
+}
+
+/// `conversation` is an id that stays the same for all of an agent's requests.
+pub fn request_headers(move req: http.ClientRequest, provider: Provider, key: str, conversation: str) -> http.ClientRequest
+    fails { http.InvalidHeader }
+{
+    let out = req.with_header("anthropic-version", "2023-06-01")?
+    if !provider.asks_for_caching { out = out.with_header("x-session-affinity", conversation)? }
+    if key.is_empty() { return out }
+    if provider.bearer { out.with_header("authorization", "Bearer $key")? } else { out.with_header("x-api-key", key)? }
+}
+
+/// Where requests go, given everything before the path.
+pub fn request_url(base: str) -> str { "${std.text.strip_suffix(base, "/") ?? base}$REQUEST_PATH" }
+
+/// `history` is the messages separated by commas.
+pub fn request_body(provider: Provider, setup: Setup, history: std.bytes.Bytes) -> str {
+    let out = std.bytes.Bytes.with_capacity(history.len() + setup.system.len() + setup.tools.len() + 256)
+    out.push_str("{\"model\":")
+    std.json.push_str(mut out, setup.model)
+    out.push_str(",\"max_tokens\":64000,\"stream\":true")
+    if provider.asks_for_caching { out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}") }
+    if setup.effort != "none" {
+        out.push_str(",\"output_config\":{\"effort\":")
+        std.json.push_str(mut out, setup.effort)
+        out.push_str("}")
+    }
+    out.push_str(",\"system\":")
+    std.json.push_str(mut out, setup.system)
+    out.push_str(",\"tools\":")
+    out.push_str(setup.tools)
+    out.push_str(",\"messages\":[")
+    out.push_bytes(history.view_of())
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+pub fn tools_json(specs: Vec<ToolSpec>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0..specs.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, specs[i].name)
+        out.push_str(",\"description\":")
+        std.json.push_str(mut out, specs[i].description)
+        out.push_str(",\"input_schema\":${specs[i].schema}}")
+    }
+    out.push_str("]")
+    out.to_str() ?? "[]"
+}
+
+pub fn user_message(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"role\":\"user\",\"content\":")
+    std.json.push_str(mut out, text)
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+/// `text` as a JSON string.
+pub fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, text)
+    out.to_str() ?? "\"\""
+}
+
+/// `text` with `_` for everything that an id or a name can't hold with every service.
+pub fn plain_id(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text).view_of() { out.push_byte(if std.text.is_ascii_alnum(b) || b == '-' || b == '_' { b } else { '_' }) }
+    out.to_str() ?? ""
+}
+
+/// A message for another service, or for other tools: without the thinking, which only fits where it was written.
+/// `None` when nothing is left.
+pub fn portable(message: str) -> Option<str> {
+    let parts = parts_in(message) catch { std.json.Bad { .. } => return .None }
+    let blocks: Vec<str> = []
+    let role = "assistant"
+    for part in parts {
+        match part {
+            Part.User { .. } => return .Some(message.clone()),
+            Part.Model { text } => blocks.push("{\"type\":\"text\",\"text\":${quoted(text)}}"),
+            Part.Call { call } => blocks.push("{\"type\":\"tool_use\",\"id\":${quoted(plain_id(call.id))},\"name\":${quoted(call.name)},\"input\":${call.input}}"),
+            Part.Result { id, result } => {
+                role = "user"
+                blocks.push("{\"type\":\"tool_result\",\"tool_use_id\":${quoted(plain_id(id))}${if result.error { ",\"is_error\":true" } else { "" }},\"content\":${quoted(result.text)}}")
+            },
+        }
+    }
+    if blocks.is_empty() { .None } else { .Some("{\"role\":\"$role\",\"content\":[${std.text.join(blocks, ",")}]}") }
+}
+
+/// All results of one reply go in one message, in the order of its calls.
+pub fn results_message(calls: Vec<ToolCall>, results: Vec<ToolResult>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"role\":\"user\",\"content\":[")
+    for i in 0..results.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
+        std.json.push_str(mut out, calls[i].id)
+        if results[i].error { out.push_str(",\"is_error\":true") }
+        out.push_str(",\"content\":")
+        std.json.push_str(mut out, results[i].text)
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+/// The reply as the message to keep, or `None` when the model said nothing.
+pub fn Reply.message(r: Reply) -> Option<str> {
+    if r.blocks.is_empty() { return .None }
+    .Some("{\"role\":\"assistant\",\"content\":[${r.blocks.to_str() ?? ""}]}")
+}
+
+/// Everything the model said in this reply.
+pub fn Reply.all_text(r: Reply) -> str {
+    let texts: Vec<str> = []
+    for part in parts_in(r.message() ?? "") ?? [] { if part is Part.Model { text } { texts.push(text.clone()) } }
+    std.text.join(texts, "\n\n").trim().clone()
+}
+
+/// The tool calls in a saved message that is the model's.
+pub fn calls_in(message: str) -> Vec<ToolCall> fails { std.json.Bad } {
+    let out: Vec<ToolCall> = []
+    for part in parts_in(message)? { if part is Part.Call { call } { out.push(call.clone()) } }
+    out
+}
+
+/// What a person would want to see of a saved message.
+pub enum Part {
+    User { text: str },
+    Model { text: str },
+    Call { call: ToolCall },
+    Result { id: str, result: ToolResult },
+}
+
+pub fn parts_in(message: str) -> Vec<Part> fails { std.json.Bad } {
+    let out: Vec<Part> = []
+    let root = std.json.Cursor.new(message)
+    let content = root.field("content")?
+    if root.str_or("role", "")? != "assistant" {
+        if (try content.as_str()) is .Ok(text) {
+            out.push(Part.User { text })
+            return out
+        }
+        while content.next_elem()? is .Some(item) {
+            let error = if item.opt_field("is_error")? is .Some(flag) { flag.as_bool()? } else { false }
+            out.push(Part.Result { id: item.str_or("tool_use_id", "")?, result: ToolResult { text: item.str_or("content", "")?, error } })
+        }
+        return out
+    }
+    while content.next_elem()? is .Some(block) {
+        match block.str_or("type", "")? {
+            "text" => out.push(Part.Model { text: block.field("text")?.as_str()? }),
+            "tool_use" => {
+                let input = std.bytes.to_str(block.field("input")?.raw()?) ?? "{}"
+                out.push(Part.Call { call: ToolCall { id: block.field("id")?.as_str()?, name: block.field("name")?.as_str()?, input } })
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Takes the next bytes and returns the visible text they added.
+pub fn Reply.feed(mut r: Reply, bytes: [u8]) -> str {
+    let added = ""
+    let at: u64 = 0
+    try {
+        while r.sse.step(bytes, mut at)? is .Some(event) { r.on_event(event.data, mut added)? }
+    } catch {
+        std.json.Bad { .. } => r.fault = .Some(Ending.Retry { why: "the model sent an event that is not valid JSON" }),
+        _ => r.fault = .Some(Ending.Retry { why: "the model's stream was malformed" }),
+    }
+    added
+}
+
+priv fn Reply.on_event(mut r: Reply, data: str, mut added: str) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(data)
+    match root.str_or("type", "")? {
+        "message_start" => {
+            if root.field("message")?.opt_field("usage")? is .Some(usage) { r.count(usage)? }
+        },
+        "content_block_start" => r.start_block(root.field("content_block")?)?,
+        "content_block_delta" => {
+            let delta = root.field("delta")?
+            match r.block {
+                Block.Text => {
+                    let text = delta.str_or("text", "")?
+                    r.text.push(text)
+                    added.push(text)
+                },
+                Block.Thinking => {
+                    r.thinking.push(delta.str_or("thinking", "")?)
+                    r.signature.push(delta.str_or("signature", "")?)
+                },
+                Block.ToolUse => {
+                    let last = r.calls.len() - 1
+                    r.calls[last].input.push(delta.str_or("partial_json", "")?)
+                },
+                Block.Verbatim | Block.None => (),
+            }
+        },
+        "content_block_stop" => r.end_block(),
+        "message_delta" => {
+            r.stop = root.field("delta")?.str_or("stop_reason", "")?
+            if root.opt_field("usage")? is .Some(usage) { r.count(usage)? }
+        },
+        "message_stop" => r.ended = true,
+        "error" => {
+            let error = root.field("error")?
+            let why = "${error.str_or("type", "error")?}: ${error.str_or("message", "")?}"
+            r.fault = .Some(match error.str_or("type", "")? {
+                "invalid_request_error" | "authentication_error" | "permission_error" | "billing_error" | "not_found_error" => Ending.Failed { why },
+                _ => Ending.Retry { why },
+            })
+        },
+        _ => (),
+    }
+}
+
+/// Services report totals so far, at the start, at the end or both.
+priv fn Reply.count(mut r: Reply, usage: std.json.Cursor) fails { std.json.Bad } {
+    let input = usage.u64_or("input_tokens", 0)? + usage.u64_or("cache_creation_input_tokens", 0)?
+    r.usage.input = std.num.max(r.usage.input, input)
+    r.usage.cached = std.num.max(r.usage.cached, usage.u64_or("cache_read_input_tokens", 0)?)
+    r.usage.output = std.num.max(r.usage.output, usage.u64_or("output_tokens", 0)?)
+}
+
+priv fn Reply.start_block(mut r: Reply, block: std.json.Cursor) fails { std.json.Bad } {
+    match block.str_or("type", "")? {
+        "text" => {
+            r.block = Block.Text
+            r.text = block.str_or("text", "")?
+        },
+        "thinking" => {
+            r.block = Block.Thinking
+            r.thinking = block.str_or("thinking", "")?
+            r.signature = block.str_or("signature", "")?
+        },
+        "tool_use" => {
+            r.block = Block.ToolUse
+            r.calls.push(ToolCall { id: block.field("id")?.as_str()?, name: block.field("name")?.as_str()?, input: "" })
+        },
+        _ => {
+            r.block = Block.Verbatim
+            r.comma()
+            r.blocks.push_bytes(block.raw()?)
+        },
+    }
+}
+
+priv fn Reply.comma(mut r: Reply) { if !r.blocks.is_empty() { r.blocks.push_str(",") } }
+
+priv fn Reply.end_block(mut r: Reply) {
+    match r.block {
+        // Claude refuses empty text blocks in a conversation.
+        Block.Text => if !r.text.trim().is_empty() {
+            r.comma()
+            r.blocks.push_str("{\"type\":\"text\",\"text\":")
+            std.json.push_str(mut r.blocks, r.text)
+            r.blocks.push_str("}")
+        },
+        Block.Thinking => {
+            r.comma()
+            r.blocks.push_str("{\"type\":\"thinking\",\"thinking\":")
+            std.json.push_str(mut r.blocks, r.thinking)
+            r.blocks.push_str(",\"signature\":")
+            std.json.push_str(mut r.blocks, r.signature)
+            r.blocks.push_str("}")
+        },
+        Block.ToolUse => {
+            let last = r.calls.len() - 1
+            if r.calls[last].input.is_empty() { r.calls[last].input = "{}" }
+            if !is_json_object(r.calls[last].input) {
+                r.fault = .Some(Ending.Retry { why: "the model sent a tool call that is not valid JSON" })
+                return
+            }
+            r.comma()
+            r.blocks.push_str("{\"type\":\"tool_use\",\"id\":")
+            std.json.push_str(mut r.blocks, r.calls[last].id)
+            r.blocks.push_str(",\"name\":")
+            std.json.push_str(mut r.blocks, r.calls[last].name)
+            r.blocks.push_str(",\"input\":${r.calls[last].input}}")
+        },
+        Block.Verbatim | Block.None => (),
+    }
+    r.block = Block.None
+}
+
+priv fn is_json_object(text: str) -> bool {
+    try { std.json.decode_value_bytes(std.bytes.of_str(text).view_of(), 64)? is std.json.Value.Object { .. } } catch { std.json.Bad { .. } => false }
+}
+
+/// Why the model stopped, in the service's words.
+pub fn Reply.stop_reason(r: Reply) -> str { r.stop.clone() }
+
+/// What to do now that the stream is over.
+pub fn Reply.ending(r: Reply) -> Ending {
+    if r.fault is .Some(fault) { return fault.clone() }
+    if !r.ended { return Ending.Retry { why: "the model's reply was cut off" } }
+    match r.stop {
+        "tool_use" => if r.calls.is_empty() { Ending.Failed { why: "the model asked for tools but named none" } } else { Ending.Tools },
+        "end_turn" | "stop_sequence" => Ending.Done,
+        "max_tokens" => Ending.Failed { why: "the reply reached the output limit" },
+        "refusal" => Ending.Failed { why: "the model declined this request" },
+        other => Ending.Failed { why: "the model stopped with \"$other\"" },
+    }
+}
+
+/// What a response other than 200 means. `advice` is the server's `x-should-retry` header.
+pub fn http_ending(status: u16, advice: str, body: str) -> Ending {
+    let message = try {
+        std.json.Cursor.new(body).field("error")?.str_or("message", "")?
+    } catch { std.json.Bad { .. } => body.clone() }
+    let why = "HTTP $status: $message"
+    let retry = advice != "false" && (advice == "true" || status == 408 || status == 409 || status == 429 || status >= 500)
+    if retry { Ending.Retry { why } } else { Ending.Failed { why } }
+}

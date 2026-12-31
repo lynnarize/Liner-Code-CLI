@@ -1,0 +1,92 @@
+/// The `grep` and `find` tools. A search runs a few milliseconds at a time, so it never holds up the other agents.
+namespace liner
+
+priv const MAX_FILE: u64 = 5_000_000
+priv const MAX_LINE: u64 = 300
+priv const USUAL_LIMIT: u64 = 200
+
+pub struct Search {
+    pub agent: u64,
+    pub call: u64,
+    priv root: str,
+    /// What to look for in files, or `None` to look for names.
+    priv lines: Option<regex.Matcher>,
+    priv names: Option<walk.Glob>,
+    priv limit: u64,
+    priv walk: walk.Walk,
+    priv found: u64 = 0,
+    /// How many bytes of files it has read.
+    pub read: u64 = 0,
+    priv out: str = "",
+}
+
+/// `pattern` is empty for a search by name. `folder` is where the agent works.
+pub fn Search.new(agent: u64, call: u64, folder: str, path: str, pattern: str, glob: str, any_case: bool, limit: u64) -> Search fails { Stop } {
+    let options = walk.Options.from_strs([within(folder, path)])
+    options.hidden = true
+    let lines: Option<regex.Matcher> = if pattern.is_empty() { .None } else {
+        .Some(regex.Matcher.compile(if any_case { "(?i)$pattern" } else { pattern }, regex.CompileOptions {}) catch {
+            regex.Refused { why, .. } => fail Stop { why: "the pattern is not valid: $why" },
+        })
+    }
+    Search {
+        agent, call,
+        root: if path.is_empty() || path == "." { "" } else { std.text.strip_suffix(path, "/") ?? path },
+        lines,
+        names: if glob.is_empty() { .None } else { .Some(walk.Glob.parse(glob)) },
+        limit: if limit == 0 { USUAL_LIMIT } else { limit },
+        walk: walk.Walk.new(move options),
+    }
+}
+
+/// Goes on until `until_ns`. Returns the result once the search is over.
+pub fn Search.advance(mut s: Search, until_ns: u64) -> Option<ToolResult> needs { std.sys.Fs, std.sys.Clock } {
+    while std.sys.Clock.now() < until_ns {
+        let .Some(entry) = s.walk.next() else { return .Some(s.result(false)) }
+        let is_folder = entry.kind == std.sys.FileKind.Dir
+        let rel = entry.rel.to_str_lossy()
+        if rel.is_empty() && is_folder { continue }
+        if s.names is .Some(glob) { if !glob.matches(rel, if is_folder { walk.EntryKind.Dir } else { walk.EntryKind.File }) { continue } }
+        let shown = if s.root.is_empty() { rel } else if entry.depth == 0 || rel.is_empty() { s.root.clone() } else { "${s.root}/$rel" }
+        if s.lines.is_none() {
+            s.found += 1
+            s.out.push(if is_folder { "$shown/\n" } else { "$shown\n" })
+        } else if !is_folder && (entry.depth == 0 || !is_secret(rel)) { s.look_in(entry.path.to_str_lossy(), shown) }
+        if s.found >= s.limit || s.out.len() >= MAX_OUTPUT { return .Some(s.result(true)) }
+    }
+    .None
+}
+
+priv fn Search.look_in(mut s: Search, path: str, shown: str) needs { std.sys.Fs } {
+    let held: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, MAX_FILE)
+    let .Some(data) = held else { return }
+    let .Some(matcher) = s.lines else { return }
+    let bytes = data.view_of()
+    s.read += bytes.len()
+    // Files with a zero byte near their start are not text.
+    let head = std.num.min(bytes.len(), 8000)
+    for i in 0..head { if bytes[i] == 0 { return } }
+    let at: u64 = 0
+    let number: u64 = 0
+    while at < bytes.len() && s.found < s.limit {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        number += 1
+        if matcher.is_match_bytes_at(bytes[at..end], 0) {
+            s.found += 1
+            let line = std.sys.decode_utf8_lossy(bytes[at..end].to_vec())
+            let cut = if line.len() > MAX_LINE { "${line[0..line.floor_char_boundary(MAX_LINE)]}..." } else { line }
+            s.out.push("$shown:$number: ${cut.trim_end()}\n")
+        }
+        at = end + 1
+    }
+}
+
+priv fn Search.result(s: Search, full: bool) -> ToolResult {
+    if s.found == 0 {
+        if s.walk.errors.len() > 0 { return failed(s.walk.errors[0]) }
+        return ToolResult { text: "Nothing found" }
+    }
+    let text = s.out.clone()
+    if full { text.push("[stopped at ${s.found} results; narrow the search to see others]\n") }
+    ToolResult { text }
+}

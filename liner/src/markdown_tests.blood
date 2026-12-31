@@ -1,0 +1,38 @@
+namespace liner
+
+priv fn rendered(raw: str) -> Rich {
+    let r = Rich {}
+    let _ = r.feed(raw, true)
+    r
+}
+
+priv fn look_of(r: Rich, part: str) -> Option<Look> {
+    let at = r.text.find(part) ?? return .None
+    for s in r.spans { if s.start <= at && at + part.len() <= s.end { return .Some(s.look) } }
+    .None
+}
+
+test "marks become looks and other text stays" {
+    let r = rendered("# Big *news*\n\nUse `a_b*c` and **very** *nice* _things_, not some_long_name or 2 * 3 * 4.\n- [docs](https://x.y)\n  * two\\*\n> said")
+    assert r.text == "Big news\n\nUse a_b*c and very nice things, not some_long_name or 2 * 3 * 4.\n• docs (https://x.y)\n  • two*\n│ said"
+    assert look_of(r, "Big") == .Some(Look.Heading) && look_of(r, "a_b*c") == .Some(Look.Code)
+    assert look_of(r, "very") == .Some(Look.Strong) && look_of(r, "nice") == .Some(Look.Emphasis)
+    assert look_of(r, "docs") == .Some(Look.Link) && look_of(r, "some_long") == .None
+}
+
+test "code keeps its marks" {
+    let r = rendered("a\n```py\nx = **y** # _no_\n| not | table |\n```\n**b**")
+    assert r.text == "a\n  x = **y** # _no_\n  | not | table |\nb"
+    assert look_of(r, "**y**") == .Some(Look.Code) && look_of(r, "\nb").is_none() && r.spans[r.spans.len() - 1].look == Look.Strong
+}
+
+test "tables line up" {
+    assert rendered("| A | Long title |\n|---|:--|\n| `x` | 日本 |\n| wide one | a\\|b |\nend").text == "A         Long title\nx         日本\nwide one  a|b\nend"
+}
+
+test "marks without a partner are text" {
+    for raw in ["a ** b", "**open", "`tick", "[x] done", "[a](b c)", "***", "a_", "\\", "|"] {
+        assert !rendered(raw).text.is_empty()
+    }
+    assert rendered("a ** b `c [x] _d").text == "a ** b `c [x] _d"
+}

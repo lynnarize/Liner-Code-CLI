@@ -1,0 +1,299 @@
+/// Tools of other programs, over the Model Context Protocol: each server is a command that speaks JSON-RPC, one message
+/// per line, on its standard input and output.
+namespace liner
+
+priv const PROTOCOL: str = "2025-06-18"
+/// How long servers may take to say which tools they have.
+priv const START_NS: u64 = 20_000_000_000
+priv const LONGEST_NAME: u64 = 128
+
+pub struct ServerSpec {
+    pub name: str,
+    pub command: str,
+    pub args: Vec<str>,
+    /// Variables that it gets besides Liner's own.
+    pub env: Vec<(str, str)>,
+    /// Whether agents may use its tools without asking.
+    pub trusted: bool,
+    /// A tool of it that Liner has itself, or empty. It is not offered.
+    pub replaced: str,
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Greeting, Listing, Ready, Gone }
+
+priv struct Server {
+    name: str,
+    trusted: bool,
+    replaced: str,
+    phase: Phase = Phase.Greeting,
+    /// The id of the greeting or the list that it has not answered.
+    asked: u64 = 0,
+    /// The start of a line whose end has not arrived.
+    line: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+pub struct RemoteTool {
+    server: u64,
+    /// What the server calls it.
+    name: str,
+    trusted: bool,
+    /// What the model sees.
+    spec: ToolSpec,
+}
+
+@derive(Copy)
+priv struct RemoteCall {
+    id: u64,
+    server: u64,
+    agent: u64,
+    call: u64,
+}
+
+pub linear struct Connections {
+    /// Why a server is of no use, for the person.
+    pub troubles: Vec<str>,
+    /// Whether a server has a tool that Liner takes over.
+    pub replaces: bool,
+    priv servers: Vec<Server>,
+    priv children: Vec<Option<std.sys.IoChild>>,
+    priv tools: Vec<RemoteTool>,
+    priv calls: Vec<RemoteCall>,
+    priv last_id: u64,
+    priv opened_ns: u64,
+}
+
+/// Starts every server in `folder`. Their tools are known once `is_settled`.
+pub fn Connections.open(specs: Vec<ServerSpec>, folder: str) -> Connections needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let c = Connections {
+        troubles: [], replaces: false, servers: [], children: Vec.new_linear<Option<std.sys.IoChild>>(), tools: [], calls: [], last_id: 0, opened_ns: std.sys.Clock.now(),
+    }
+    for spec in specs {
+        let options = std.sys.SpawnOptions.piped()
+        options.stderr = std.sys.Stream.Null
+        let command = std.sys.command(spec.command)
+        command.args = spec.args.clone()
+        command.cwd = folder.clone()
+        let env: Vec<str> = []
+        for old in std.sys.Env.vars() {
+            let (name, value) = old
+            if !spec.env.any({ pair => pair.0 == name }) { env.push("$name=$value") }
+        }
+        for (name, value) in spec.env { env.push("$name=$value") }
+        command.env = .Some(env)
+        let at = c.servers.len()
+        c.servers.push(Server { name: spec.name.clone(), trusted: spec.trusted, replaced: spec.replaced.clone() })
+        match (try std.sys.spawn_io(command, options)) {
+            .Ok(child) => {
+                c.children.push_linear(.Some(move child))
+                let id = c.request(at, "initialize", "{\"protocolVersion\":\"$PROTOCOL\",\"capabilities\":{},\"clientInfo\":{\"name\":\"liner-code\",\"version\":\"$VERSION\"}}")
+                c.servers[at].asked = id
+            },
+            .Err(e) => {
+                c.children.push_linear(.None)
+                c.servers[at].phase = Phase.Gone
+                c.troubles.push("could not start the tools of ${spec.name}: $e")
+            },
+        }
+    }
+    c
+}
+
+/// Whether every server has listed its tools, or has had its time.
+pub fn Connections.is_settled(c: Connections) -> bool needs { std.sys.Clock } {
+    if !c.servers.any({ s => s.phase == Phase.Greeting || s.phase == Phase.Listing }) { return true }
+    std.sys.Clock.now() - c.opened_ns > START_NS
+}
+
+/// Whether something may arrive that somebody waits for.
+pub fn Connections.is_waiting(c: Connections) -> bool needs { std.sys.Clock } { c.calls.len() > 0 || !c.is_settled() }
+
+pub fn Connections.specs(c: Connections) -> Vec<ToolSpec> {
+    // In the order of the servers, not of their answers, so that a conversation always has the same tools.
+    let out: Vec<ToolSpec> = []
+    for at in 0..c.servers.len() { for t in c.tools { if t.server == at { out.push(t.spec.clone()) } } }
+    out
+}
+
+/// The tool that the model calls `name`.
+pub fn Connections.tool_named(c: Connections, name: str) -> Option<RemoteTool> {
+    for t in c.tools { if t.spec.name == name { return .Some(t.clone()) } }
+    .None
+}
+
+/// Writes one message. A server that can't take it is over.
+priv fn Connections.send(mut c: Connections, at: u64, message: str) needs { std.sys.Process } {
+    let held = std.mem.replace<Option<std.sys.IoChild>>(mut c.children[at], .None)
+    let .Some(child) = move held else { return }
+    let sent = (try child.write_all(std.bytes.of_str("$message\n").view_of())) is .Ok(_)
+    put_child(mut c.children[at], move child)
+    if !sent && c.servers[at].phase != Phase.Gone { c.lose(at) }
+}
+
+priv fn Connections.request(mut c: Connections, at: u64, method: str, params: str) -> u64 needs { std.sys.Process } {
+    c.last_id += 1
+    let id = c.last_id
+    c.send(at, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}")
+    id
+}
+
+/// Ends a server and forgets its tools.
+priv fn Connections.lose(mut c: Connections, at: u64) needs { std.sys.Process } {
+    c.servers[at].phase = Phase.Gone
+    c.troubles.push("the tools of ${c.servers[at].name} stopped working")
+    c.tools.retain { t => t.server != at }
+    let held = std.mem.replace<Option<std.sys.IoChild>>(mut c.children[at], .None)
+    if move held is .Some(child) { child.abort() }
+}
+
+/// Calls a tool. The result comes from `collect`.
+pub fn Connections.call(mut c: Connections, agent: u64, call: u64, tool: RemoteTool, input: str) needs { std.sys.Process } {
+    let id = c.request(tool.server, "tools/call", "{\"name\":${quoted(tool.name)},\"arguments\":$input}")
+    c.calls.push(RemoteCall { id, server: tool.server, agent, call })
+}
+
+/// Reads what servers have sent and returns the calls that ended, without waiting.
+pub fn Connections.collect(mut c: Connections) -> Vec<Finished> needs { std.sys.Process } {
+    let done: Vec<Finished> = []
+    for at in 0..c.servers.len() {
+        if c.servers[at].phase == Phase.Gone { continue }
+        let (lines, ended) = c.read(at)
+        for line in lines {
+            // Programs that print something else on standard output are common enough to put up with.
+            let _ = try c.on_message(at, line, mut done)
+        }
+        if ended && c.servers[at].phase != Phase.Gone { c.lose(at) }
+    }
+    let gone: Vec<RemoteCall> = []
+    for call in c.calls { if c.servers[call.server].phase == Phase.Gone { gone.push(call.clone()) } }
+    for call in gone {
+        c.calls.retain { other => other.id != call.id }
+        done.push(finished(call, failed("${c.servers[call.server].name} stopped working")))
+    }
+    done
+}
+
+priv fn finished(call: RemoteCall, move result: ToolResult) -> Finished { Finished { agent: call.agent, call: call.call, command: "", result: move result } }
+
+/// The whole lines that a server has sent, and whether that was all it will ever send.
+priv fn Connections.read(mut c: Connections, at: u64) -> (Vec<str>, bool) needs { std.sys.Process } {
+    let lines: Vec<str> = []
+    let held = std.mem.replace<Option<std.sys.IoChild>>(mut c.children[at], .None)
+    let .Some(child) = move held else { return (lines, true) }
+    let chunk = std.bytes.Bytes.new()
+    let ended = true
+    loop {
+        chunk.clear()
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut chunk, 0)
+        if got is .Err(std.sys.IoError { kind: .TimedOut, .. }) { ended = false }
+        let more = if got is .Ok(n) { n > 0 } else { false }
+        if !more { break }
+        add_lines(mut c.servers[at].line, chunk.view_of(), mut lines)
+    }
+    put_child(mut c.children[at], move child)
+    (lines, ended)
+}
+
+/// Adds `bytes` to the `rest` of a stream and moves its whole lines to `lines`.
+pub fn add_lines(mut rest: std.bytes.Bytes, bytes: [u8], mut lines: Vec<str>) {
+    let from: u64 = 0
+    for at in 0..bytes.len() {
+        if bytes[at] != '\n' { continue }
+        rest.push_bytes(bytes[from..at])
+        lines.push(std.sys.decode_utf8_lossy(rest.view_of().to_vec()))
+        rest.clear()
+        from = at + 1
+    }
+    rest.push_bytes(bytes[from..bytes.len()])
+}
+
+priv fn Connections.on_message(mut c: Connections, at: u64, line: str, mut done: Vec<Finished>) needs { std.sys.Process } fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    let method = root.str_or("method", "")?
+    let .Some(id) = root.opt_field("id")? else { return }
+    if !method.is_empty() {
+        // Servers can ask too. Liner offers them nothing but a sign of life.
+        let raw = std.bytes.to_str(id.raw()?) ?? "null"
+        c.send(at, if method == "ping" { "{\"jsonrpc\":\"2.0\",\"id\":$raw,\"result\":{}}" } else { "{\"jsonrpc\":\"2.0\",\"id\":$raw,\"error\":{\"code\":-32601,\"message\":\"not supported\"}}" })
+        return
+    }
+    let number = id.as_u64()?
+    let error = if root.opt_field("error")? is .Some(e) { e.str_or("message", "it failed")? } else { "" }
+    let refused = root.opt_field("error")?.is_some()
+    if number == c.servers[at].asked {
+        if refused {
+            c.lose(at)
+            return
+        }
+        if c.servers[at].phase == Phase.Greeting {
+            c.send(at, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+            c.servers[at].phase = Phase.Listing
+            c.servers[at].asked = c.request(at, "tools/list", "{}")
+            return
+        }
+        c.add_tools(at, root.field("result")?)?
+        return
+    }
+    let found: Option<RemoteCall> = .None
+    for call in c.calls { if call.id == number { found = .Some(call.clone()) } }
+    let .Some(call) = found else { return }
+    c.calls.retain { other => other.id != number }
+    done.push(finished(call, if refused { failed(error) } else { remote_result(root.field("result")?) ?? failed("the tool's answer was not valid") }))
+}
+
+priv fn remote_result(result: std.json.Cursor) -> ToolResult fails { std.json.Bad } {
+    let parts: Vec<str> = []
+    if result.opt_field("content")? is .Some(found) {
+        let content = found
+        while content.next_elem()? is .Some(item) {
+            match item.str_or("type", "")? {
+                "text" => parts.push(item.str_or("text", "")?),
+                "resource" => parts.push(item.field("resource")?.str_or("text", "[a file that is not text]")?),
+                "resource_link" => parts.push(item.str_or("uri", "")?),
+                other => parts.push("[$other, which can't be shown here]"),
+            }
+        }
+    }
+    ToolResult { text: cut(std.text.join(parts, "\n")), error: result.bool_or("isError", false)? }
+}
+
+priv fn Connections.add_tools(mut c: Connections, at: u64, result: std.json.Cursor) needs { std.sys.Process } fails { std.json.Bad } {
+    let listed = result.field("tools")?
+    while listed.next_elem()? is .Some(tool) {
+        let name = tool.field("name")?.as_str()?
+        if name == c.servers[at].replaced {
+            c.replaces = true
+            continue
+        }
+        let title = tool_name("${c.servers[at].name}_$name")
+        if c.tools.any({ t => t.spec.name == title }) { continue }
+        let schema = if tool.opt_field("inputSchema")? is .Some(found) { std.bytes.to_str(found.raw()?) ?? "" } else { "" }
+        if schema.is_empty() { schema = "{\"type\":\"object\"}" }
+        c.tools.push(RemoteTool { server: at, name, trusted: c.servers[at].trusted, spec: ToolSpec { name: title, description: tool.str_or("description", "")?, schema } })
+    }
+    let next = result.str_or("nextCursor", "")?
+    if next.is_empty() {
+        c.servers[at].phase = Phase.Ready
+    } else { c.servers[at].asked = c.request(at, "tools/list", "{\"cursor\":${quoted(next)}}") }
+}
+
+/// `text` with only what the name of a tool may hold.
+priv fn tool_name(text: str) -> str {
+    let out = plain_id(text)
+    if out.len() > LONGEST_NAME { out[0..LONGEST_NAME].clone() } else { out }
+}
+
+/// Lets go of an agent's calls.
+pub fn Connections.cancel(mut c: Connections, agent: u64) needs { std.sys.Process } {
+    let mine: Vec<RemoteCall> = []
+    for call in c.calls { if call.agent == agent { mine.push(call.clone()) } }
+    c.calls.retain { call => call.agent != agent }
+    for call in mine { c.send(call.server, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":${call.id}}}") }
+}
+
+pub fn Connections.close(move c: Connections) needs { std.sys.Process } {
+    let Connections { children, .. } = move c
+    Vec.drain_with<Option<std.sys.IoChild>>(move children) { move held =>
+        if move held is .Some(child) { child.abort() }
+    }
+}

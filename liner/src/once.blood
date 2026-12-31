@@ -1,0 +1,45 @@
+/// One prompt without an interface: text goes to standard output, everything else to standard error.
+namespace liner
+
+/// How soon Ctrl-C is noticed.
+priv const SIGNAL_TICK_NS: u64 = 200_000_000
+
+pub fn run_once(mut s: Swarm) -> u8 needs { std.sys.Host, tls.Tls, std.os.Libc } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer { let _ = try signals.close() }
+    let mid_line = false
+    let interrupted = false
+    while s.is_busy() && !interrupted {
+        s.step(SIGNAL_TICK_NS)?
+        for note in s.take_notes() { print_note(note, mut mid_line) }
+        interrupted = std.sys.Signals.try_recv(signals)? is .Some(_)
+    }
+    if mid_line { let _ = try std.sys.Stdio.write_out("\n") }
+    let u = s.usage
+    std.sys.Stdio.eprintln("[session ${s.session.id}] agents: ${s.agents.len() - 1}, requests at once: ${s.peak_requests}, tokens: ${u.input} in, ${u.cached} cached, ${u.output} out, disk: ${s.disk_use()}")
+    if s.guard.rule == Rule.Refuse && s.refused > 0 {
+        std.sys.Stdio.eprintln("${s.refused} commands or file changes were refused, since nobody is here to ask. --allow-commands allows them.")
+    }
+    if interrupted {
+        std.sys.Stdio.eprintln("Interrupted. Continue with --resume ${s.session.id}")
+        return 130
+    }
+    if s.agents[0].state == State.Done { 0 } else { 1 }
+}
+
+priv fn print_note(note: Note, mut mid_line: bool) needs { std.sys.Stdio } {
+    if note is Note.Text { text } {
+        let _ = try std.sys.Stdio.write_out(text)
+        mid_line = !text.ends_with("\n")
+        return
+    }
+    if mid_line { let _ = try std.sys.Stdio.write_out("\n") }
+    mid_line = false
+    match note {
+        Note.Text { .. } => (),
+        Note.Call { tool, .. } => std.sys.Stdio.eprintln("[${headline(tool)}]"),
+        Note.Result { .. } | Note.Own { .. } => (),
+        Note.Did { text } | Note.Agent { text } => std.sys.Stdio.eprintln("[$text]"),
+        Note.Trouble { text } => std.sys.Stdio.eprintln("liner-code: $text"),
+    }
+}

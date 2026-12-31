@@ -1,0 +1,148 @@
+/// Liner Code Cli: a light coding agent that runs many subagents in one process.
+namespace liner
+
+pub const VERSION: str = "0.3.0"
+
+@derive(cli.Command)
+@cli.Command(name: "liner-code", about: "Liner Code Cli: a light coding agent that runs many subagents at once")
+priv struct Args {
+    @cli.Command(positional: true, value_name: "MESSAGE", help: "open the chat with this message. The word acp alone lets another app drive Liner, over the Agent Client Protocol. From a second terminal, agents lists the agents at work in this folder, agents watch keeps the list current, and agents stop 3 stops one") message: Vec<str>,
+    @cli.Command(short: "p", last_wins: true, value_name: "TEXT", help: "do this and exit, instead of opening the chat") prompt: Option<str>,
+    @cli.Command(short: "c", long: "continue", help: "continue the newest session of this folder") resume_latest: bool,
+    @cli.Command(short: "r", last_wins: true, value_name: "ID", help: "continue this session") resume: Option<str>,
+    @cli.Command(last_wins: true, value_name: "NAME", help: "anthropic, fireworks or one from settings.json (default: the saved one, or the one with a key)") provider: Option<str>,
+    @cli.Command(last_wins: true, value_name: "ID", help: "model of the main agent (default: the saved one, or the provider's first)") model: Option<str>,
+    @cli.Command(last_wins: true, value_name: "ID", help: "model of the agents it starts (default: the same)") agent_model: Option<str>,
+    @cli.Command(last_wins: true, value_name: "LEVEL", help: "low, medium, high, xhigh or max, or none to leave it out") effort: Option<str>,
+    @cli.Command(last_wins: true, value_name: "N", help: "agents that may run at once (default: 100)") max_agents: Option<u64>,
+    @cli.Command(last_wins: true, value_name: "N", help: "shell commands that may run at once (default: 4)") max_commands: Option<u64>,
+    @cli.Command(last_wins: true, value_name: "N", help: "model turns each agent may take (default: 200)") max_turns: Option<u64>,
+    @cli.Command(help: "run commands and change files anywhere without asking") allow_commands: bool,
+    @cli.Command(last_wins: true, value_name: "TOKENS", help: "shorten a conversation once it is this long, or 0 for never (default: 150000)") compact_at: Option<u64>,
+    @cli.Command(last_wins: true, value_name: "URL", help: "server to use instead of the provider's") base_url: Option<str>,
+    @cli.Command(last_wins: true, value_name: "FILE", help: "PEM certificates to trust instead of the system's") ca_file: Option<str>,
+    @cli.Command(help: "print the version") version: bool,
+}
+
+priv fn load_roots(ca_file: Option<str>) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { tls.Error } {
+    let .Some(path) = ca_file else { return tls.TrustStore.system()? }
+    let pem = std.sys.Fs.read(path) catch { fault => fail tls.Error.Io { fault } }
+    tls.TrustStore.from_pem(pem.view_of())?
+}
+
+/// What to do without the chat: the prompt, with whatever is piped in before it.
+priv fn prompt_of(args: Args) -> str needs { std.sys.Stdio } fails { Stop } {
+    let text = args.prompt.clone() ?? std.text.join(args.message, " ")
+    // With a prompt, standard input may be something that never ends.
+    if text.trim().is_empty() {
+        text = try { std.sys.Stdio.read_all_bytes(10_000_000)?.to_str()? } catch { _ => fail Stop { why: "could not read the prompt from standard input" } }
+    }
+    if text.trim().is_empty() { fail Stop { why: "there is nothing to do: give a --prompt" } }
+    text
+}
+
+priv fn run(args: Args) -> u8
+    needs { std.sys.Host, http.HostLookup, tls.Tls, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
+    fails { Stop, SessionError, std.sys.IoError }
+{
+    if args.prompt.is_none() && is_agents_command(args.message) { return run_agents(args.message, std.sys.Fs.resolve(".")?)? }
+    let trusted: Result<tls.TrustStore, tls.Error> = try load_roots(args.ca_file)
+    let .Ok(roots) = move trusted else { fail Stop { why: "could not load the trusted certificates" } }
+    let settings = load_settings()?
+    let limits = Limits {
+        max_agents: args.max_agents ?? settings.max_agents,
+        max_commands: args.max_commands ?? settings.max_commands,
+        max_turns: args.max_turns ?? settings.max_turns,
+        compact_at: args.compact_at ?? settings.compact_at,
+    }
+    if limits.compact_at > 0 && limits.compact_at < LEAST_COMPACT_AT { fail Stop { why: "--compact-at must be 0 or at least $LEAST_COMPACT_AT" } }
+    let folder = std.sys.Fs.resolve(".")?
+    if args.message.len() == 1 && args.message[0] == "acp" && args.prompt.is_none() { return serve(args, settings, limits, folder, move roots)? }
+    let sessions = session_folder(folder)
+    let saved: Option<Saved> = if args.resume is .Some(id) {
+        .Some(find_session(id)?)
+    } else if args.resume_latest {
+        .Some(load_session(sessions, latest_session(sessions)?)?)
+    } else { .None }
+    // A conversation stays with the provider that it began with.
+    let provider = if saved is .Some(old) {
+        provider_named(settings, old.setup.provider)?
+    } else if args.provider is .Some(name) { provider_named(settings, name)? } else { usual_provider(settings)? }
+    if args.base_url is .Some(url) { provider.url = url.clone() }
+    let choice = choice_for(settings, provider)
+    if args.model is .Some(model) {
+        if choice.agent_model == choice.model { choice.agent_model = model.clone() }
+        choice.model = model.clone()
+    }
+    if args.agent_model is .Some(model) { choice.agent_model = model.clone() }
+    if args.effort is .Some(effort) { choice.effort = effort.clone() }
+    let extras = load_extras(folder)
+    let start = if saved is .Some(old) { saved_start(folder, old, args.agent_model) } else { new_start(folder, choice, extras)? }
+
+    let chat = args.prompt.is_none() && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    let endpoint = connect(provider)?
+    if !chat && !endpoint.trouble.is_empty() {
+        fail Stop { why: if endpoint.key.is_empty() && !provider.key_name.is_empty() { "${endpoint.trouble}: set ${provider.key_name}, or open the chat and type /login" } else { endpoint.trouble.clone() } }
+    }
+    let prompt = if chat { "" } else { prompt_of(args)? }
+    let rule = if args.allow_commands { Rule.Allow } else if !chat { Rule.Refuse } else if settings.ask { Rule.Ask } else { Rule.Allow }
+    let swarm = Swarm.open(move start, endpoint, limits, rule, folder, move roots)?
+    defer swarm.close()
+    if saved.is_some() {
+        if args.model is .Some(model) { if model != swarm.lead_model() { swarm.set_lead_model(model) } }
+        if args.effort is .Some(effort) { if effort != swarm.effort() { swarm.set_effort(effort) } }
+    }
+    if !chat {
+        swarm.say(prompt)
+        return run_once(mut swarm)?
+    }
+    let app = App.new(settings, extras)
+    if saved is .Some(old) { app.replay(old) }
+    if !args.message.is_empty() { app.send(mut swarm, std.text.join(args.message, " ")) }
+    let status = run_app(mut swarm, mut app)?
+    if !swarm.session.is_empty() { let _ = try std.sys.Stdio.write_out("Continue with: liner-code --resume ${swarm.session.id}\n") }
+    status
+}
+
+/// Works for another app. What the command line chooses counts as saved.
+priv fn serve(args: Args, settings: Settings, limits: Limits, folder: str, move roots: tls.TrustStore) -> u8
+    needs { std.sys.Host, http.HostLookup, tls.Tls, std.os.Libc } fails { Stop, SessionError, std.sys.IoError }
+{
+    let used = settings.clone()
+    let provider = if args.provider is .Some(name) { provider_named(settings, name)? } else { usual_provider(settings)? }
+    if args.base_url is .Some(url) {
+        provider.url = url.clone()
+        used.own.retain { p => p.name != provider.name }
+        used.own.push(provider.clone())
+    }
+    let choice = choice_for(settings, provider)
+    if args.model is .Some(model) {
+        if choice.agent_model == choice.model { choice.agent_model = model.clone() }
+        choice.model = model.clone()
+    }
+    used.provider = provider.name.clone()
+    used.model = choice.model.clone()
+    used.agent_model = args.agent_model.clone() ?? choice.agent_model.clone()
+    used.effort = args.effort.clone() ?? choice.effort.clone()
+    let start = new_start(folder, choice, Extras {})?
+    let swarm = Swarm.open(move start, unconnected(provider), limits, if args.allow_commands { Rule.Allow } else { Rule.Each }, folder, move roots)?
+    defer swarm.close()
+    run_acp(mut swarm, used)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let args: Args = try { cli.try_parse_env_as<Args>("liner-code", "")? } catch { u => return cli.report(u) }
+        if args.version {
+            let _ = try std.sys.Stdio.write_out("Liner Code Cli $VERSION\n")
+            return 0
+        }
+        let why: str = try { return run(args)? } catch {
+            Stop { why } => why,
+            SessionError { why } => why,
+            std.sys.IoError { kind, path } => "$path: $kind",
+        }
+        std.sys.Stdio.eprintln("liner-code: $why")
+        2
+    }
+}

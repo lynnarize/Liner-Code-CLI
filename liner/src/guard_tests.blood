@@ -1,0 +1,79 @@
+namespace liner
+
+test "a yes to programs covers only commands that run those and nothing else" {
+    let clear: Vec<(str, str)> = [
+        (" python3 p1.py --fast 'a b'", "python3"),
+        ("./gradlew test", "./gradlew"),
+        ("cd /tmp/x && python3 p.py 2>&1 | head -5; ls\nls -l", "python3 head ls"),
+    ]
+    for (command, want) in clear { assert std.text.join(programs_of(command) ?? [], " ") == want }
+    let unclear = [
+        "python3 $(rm x)", "python3 `rm x`", "ls > x", "ls & rm x", "X=1 python3 a.py", "'python3' a.py", "bash -c ls", "/usr/bin/env python3", "sudo ls",
+        "ls | xargs rm", "for f in a b; do rm x; done", "python3 -c 'import os; os.remove()'", "ls; 'rm' x", "ls 2>&1 > x", "", "  ",
+    ]
+    for command in unclear { assert programs_of(command).is_none() }
+}
+
+test "the guard asks for what nobody allowed" {
+    provide { std.sys.Host } {
+        let g = Guard.new(Rule.Ask, "/tmp")
+        let python = Tool.Bash { command: "python3 a.py" }
+        let other = Tool.Bash { command: "ls" }
+        assert !g.allows(python)
+        assert g.allows(Tool.Read { path: "/etc/hosts", offset: 1, limit: 1 })
+        g.learn(python, Answer.Yes)
+        assert !g.allows(python)
+        g.learn(python, Answer.YesToPrograms)
+        assert g.allows(python) && !g.allows(other)
+        assert g.allows(Tool.Bash { command: "cd x && python3 b.py" }) && !g.allows(Tool.Bash { command: "python3 a.py; ls" })
+        g.ask_again()
+        assert !g.allows(python)
+        g.learn(python, Answer.YesToAll)
+        assert g.allows(other)
+    }
+}
+
+test "a write stays inside the folder only if no link leads out of it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = std.sys.Fs.resolve("/tmp") ?? "/tmp"
+        let top = "$base/liner-guard-${std.sys.Clock.now()}"
+        let folder = "$top/work"
+        assert (try std.sys.Fs.make_dir_all("$folder/src/.git")) is .Ok(_)
+        assert (try std.sys.Fs.make_dir_all("$top/work-2")) is .Ok(_)
+        assert (try std.os.symlink(top, "$folder/out")) is .Ok(_)
+        assert (try std.os.symlink("$top/missing", "$folder/dangling")) is .Ok(_)
+        assert (try std.os.symlink("$folder/src/.git", "$folder/hidden")) is .Ok(_)
+        for path in ["a.txt", "new/deep/a.txt", "src/a.txt", ".gitignore"] { assert is_inside(folder, "$folder/$path") }
+        for path in ["../a.txt", "out/a.txt", "out/new/a.txt", "dangling", "dangling/a.txt", "src/.git/config", "src/.GIT/config", "hidden/config"] {
+            assert !is_inside(folder, "$folder/$path")
+        }
+        for path in ["$top/work-2/a.txt", "$top/a.txt", "/etc/hosts"] { assert !is_inside(folder, path) }
+        let _ = try std.sys.Fs.remove_tree(top)
+    }
+}
+
+test "a shortened conversation keeps the latest messages and the notes" {
+    let short = parts_in(notes_message(["first", "second"], "my notes")) ?? []
+    assert short[0] is Part.User { text } && text.contains("<message>\nfirst\n</message>\n\n<message>\nsecond\n</message>") && text.contains("<notes>\nmy notes\n</notes>")
+    let long = parts_in(notes_message(["old", "x".repeat(MAX_SAID)], "n")) ?? []
+    assert long[0] is Part.User { text } && text.contains("(the first 1 are left out)") && !text.contains("old\n")
+}
+
+test "saving keeps permissions and links" {
+    provide { std.sys.Host, std.os.Libc } {
+        let disk = Disk {}
+        let top = "/tmp/liner-save-${std.sys.Clock.now()}"
+        assert (try std.sys.Fs.make_dir_all(top)) is .Ok(_)
+        let script = std.bytes.of_str("$top/run.sh")
+        assert (try std.os.replace_file_bytes_with_mode(script.view_of(), [], std.os.Durability.RenameOnly, 448)) is .Ok(_)
+        assert (try std.os.symlink("run.sh", "$top/link")) is .Ok(_)
+        assert !write_file(mut disk, "/", "$top/link", "two").error
+        assert !edit_file(mut disk, "/", "$top/link", [Change { old: "two", new: "three" }]).error
+        assert (std.sys.Fs.read_text("$top/run.sh") ?? "") == "three"
+        assert (std.sys.Fs.read_link("$top/link") ?? "") == "run.sh"
+        assert (try std.sys.Fs.stat("$top/run.sh")) is .Ok(stat) && stat.mode & 511 == 448
+        assert write_file(mut disk, "/", top, "x").error
+        assert disk.read == 3 && disk.written == 8
+        let _ = try std.sys.Fs.remove_tree(top)
+    }
+}

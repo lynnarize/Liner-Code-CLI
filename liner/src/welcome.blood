@@ -1,0 +1,61 @@
+/// What an empty chat shows: the name in large letters, and how to begin.
+namespace liner
+
+priv const LINER: [str; 6] = [
+    "██╗     ██╗███╗   ██╗███████╗██████╗ ",
+    "██║     ██║████╗  ██║██╔════╝██╔══██╗",
+    "██║     ██║██╔██╗ ██║█████╗  ██████╔╝",
+    "██║     ██║██║╚██╗██║██╔══╝  ██╔══██╗",
+    "███████╗██║██║ ╚████║███████╗██║  ██║",
+    "╚══════╝╚═╝╚═╝  ╚═══╝╚══════╝╚═╝  ╚═╝",
+]
+priv const CODE: [str; 6] = [
+    " ██████╗ ██████╗ ██████╗ ███████╗",
+    "██╔════╝██╔═══██╗██╔══██╗██╔════╝",
+    "██║     ██║   ██║██║  ██║█████╗  ",
+    "██║     ██║   ██║██║  ██║██╔══╝  ",
+    "╚██████╗╚██████╔╝██████╔╝███████╗",
+    " ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝",
+]
+/// The colour of each row, from light to dark.
+priv const REDS: [u32; 6] = [0xff8a80, 0xff6b63, 0xff4d4a, 0xe93338, 0xcc1f2b, 0xa81424]
+priv const BLOOD: u32 = 0xff4d4a
+
+/// The cells that the letters take beside each other, and on top of each other, with the margin.
+priv const WIDE: u64 = 74
+priv const NARROW: u64 = 39
+
+/// How the letters fit a view of this size.
+@derive(Copy, Eq)
+pub enum Logo { Beside, Stacked, Small }
+
+/// `below` is the number of lines that have to fit under the letters.
+pub fn logo_for(cols: u64, rows: u64, below: u64) -> Logo {
+    if cols >= WIDE && rows >= below + 8 { return Logo.Beside }
+    if cols >= NARROW && rows >= below + 14 { return Logo.Stacked }
+    Logo.Small
+}
+
+priv fn row(foreground: ui.tokens.PackedColor, bold: bool) -> tui.TextOptions { tui.TextOptions { width: .Fill, height: .Fixed { cells: 1 }, foreground, bold } }
+
+/// Draws the letters and the line under them. `lines` come after that.
+pub fn draw_welcome(lines: Vec<(str, ui.tokens.PackedColor)>, th: tui.Theme, cols: u64, rows: u64, mut v: tui.View<u8>) {
+    let quiet = row(th.quiet.foreground, false)
+    let logo = logo_for(cols, rows, lines.len() + 2)
+    if logo != Logo.Small { v.text("", quiet) }
+    match logo {
+        Logo.Beside => for i in 0..6 { v.text("  ${LINER[i]}  ${CODE[i]}", row(ui.tokens.PackedColor.hex(REDS[i]), false)) },
+        Logo.Stacked => {
+            for i in 0..6 { v.text("  ${LINER[i]}", row(ui.tokens.PackedColor.hex(REDS[i]), false)) }
+            for i in 0..6 { v.text("  ${CODE[i]}", row(ui.tokens.PackedColor.hex(REDS[i]), false)) }
+        },
+        Logo.Small => v.text("  Liner Code", row(ui.tokens.PackedColor.hex(BLOOD), true)),
+    }
+    let g = v.open_rich(quiet)
+    v.span("  powered by ", tui.Style { foreground: th.quiet.foreground })
+    v.span("BLOOD", tui.Style { foreground: ui.tokens.PackedColor.hex(BLOOD), bold: true })
+    v.span("  $VERSION", tui.Style { foreground: th.faint.foreground })
+    v.end_rich(move g)
+    v.text("", quiet)
+    for (text, color) in lines { v.text_untrusted("  $text", row(color, false)) }
+}

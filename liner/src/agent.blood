@@ -1,0 +1,119 @@
+/// One agent: its conversation, the reply it is waiting for, and its tool results.
+namespace liner
+
+@derive(Copy, Eq)
+pub enum State { Working, Done, Failed, Stopped }
+
+pub struct Agent {
+    pub id: u64,
+    pub name: str,
+    pub state: State = State.Working,
+    /// Its messages as JSON, separated by commas, so a turn only ever appends.
+    pub history: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub turns: u64 = 0,
+    /// Failed tries at the current turn.
+    pub tries: u64 = 0,
+    /// The request in progress, if any.
+    pub ticket: Option<http.ReactorTicket> = .None,
+    pub status: u16 = 0,
+    /// The server's `retry-after`, in seconds.
+    pub retry_after: Option<u64> = .None,
+    /// The server's `x-should-retry`.
+    pub retry_advice: str = "",
+    /// The start of a response other than 200.
+    pub refusal: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub reply: Reply = Reply {},
+    /// Its last words once settled: the final reply, or why it failed.
+    pub outcome: str = "",
+    /// What it is doing, in a few words.
+    pub activity: str = "",
+    /// Whether the main agent has been given `outcome`.
+    pub reported: bool = false,
+    /// What it was asked, word for word.
+    pub said: Vec<str> = [],
+    /// How long its conversation was at its last reply, in tokens.
+    pub tokens: u64 = 0,
+    /// Whether its next reply is the notes that will replace the conversation.
+    pub compacting: bool = false,
+    /// Whether it was started only to look.
+    pub reads_only: bool = false,
+    /// The tools it has called, each once.
+    pub used: Vec<str> = [],
+    /// Why it failed, in one word: the model's stop reason, `max_turns`, or empty for anything else.
+    pub cause: str = "",
+    priv results: Vec<Option<ToolResult>> = [],
+}
+
+/// Gives a settled agent something new to do.
+pub fn Agent.revive(mut a: Agent) {
+    a.state = State.Working
+    a.turns = 0
+    a.tries = 0
+    a.compacting = false
+    a.cause = ""
+}
+
+pub fn Agent.is_settled(a: Agent) -> bool { a.state != State.Working }
+
+pub fn Agent.add_message(mut a: Agent, message: str) {
+    if !a.history.is_empty() { a.history.push_str(",") }
+    a.history.push_str(message)
+}
+
+/// Forgets a failed or finished request, ready for the next one.
+pub fn Agent.begin_request(mut a: Agent) {
+    a.status = 0
+    a.retry_after = .None
+    a.retry_advice = ""
+    a.refusal.clear()
+    a.reply = Reply {}
+}
+
+/// Takes the next bytes of the response and returns the visible text they added.
+pub fn Agent.feed(mut a: Agent, bytes: [u8]) -> str {
+    if a.status == 200 { return a.reply.feed(bytes) }
+    if a.refusal.len() < 4096 { a.refusal.push_bytes(bytes) }
+    ""
+}
+
+pub fn Agent.ending(a: Agent) -> Ending {
+    if a.status == 200 { a.reply.ending() } else { http_ending(a.status, a.retry_advice, a.refusal.to_str() ?? "") }
+}
+
+pub fn Agent.expect_results(mut a: Agent) {
+    a.results.clear()
+    for call in a.reply.calls {
+        a.results.push(.None)
+        if !a.used.contains(call.name) { a.used.push(call.name.clone()) }
+    }
+}
+
+pub fn Agent.set_result(mut a: Agent, call: u64, move result: ToolResult) {
+    if call < a.results.len() { a.results[call] = .Some(move result) }
+}
+
+/// The message that answers every tool call, once all results are in. Returns it only once.
+pub fn Agent.take_results(mut a: Agent) -> Option<str> {
+    if a.results.is_empty() { return .None }
+    let ready: Vec<ToolResult> = []
+    for r in a.results {
+        let .Some(result) = r else { return .None }
+        ready.push(result.clone())
+    }
+    a.results.clear()
+    .Some(results_message(a.reply.calls, ready))
+}
+
+/// Answers the calls that have no result yet with `why`.
+pub fn Agent.give_up_results(mut a: Agent, why: str) {
+    for i in 0..a.results.len() { if a.results[i].is_none() { a.results[i] = .Some(failed(why)) } }
+}
+
+/// Ends the agent's work. Its conversation stays, so it can go on later.
+pub fn Agent.settle(mut a: Agent, state: State, outcome: str) {
+    a.state = state
+    a.outcome = outcome.clone()
+    a.activity = ""
+    a.reply = Reply {}
+    a.results.clear()
+}

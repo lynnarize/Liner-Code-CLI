@@ -1,0 +1,173 @@
+// Drives `liner-code acp` as another app would, against the fake model, and measures Liner while its agents work.
+// Usage: node bench/acp.mjs AGENTS
+import { execFile, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { usageOf } from "./usage.mjs";
+
+// The same file is the server whose tools the app hands over: `node acp.mjs serve NAME`.
+if (process.argv[2] === "serve") {
+	const tool = (name) => ({ name, description: "Repeats", inputSchema: { type: "object", properties: { say: { type: "string" } } } });
+	// Liner has to run the app's `subagent` itself, but only the app's.
+	const tools = [tool("echo"), tool("subagent")];
+	const answer = {
+		initialize: ({ protocolVersion }) => ({ protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "echo", version: "1" } }),
+		"tools/list": () => ({ tools }),
+		"tools/call": (params) => ({ content: [{ type: "text", text: `${process.argv[3]} heard ${params.arguments.say}` }] }),
+	};
+	for await (const line of createInterface({ input: process.stdin })) {
+		const { id, method, params } = JSON.parse(line);
+		if (id !== undefined) process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result: answer[method](params) })}\n`);
+	}
+	process.exit(0);
+}
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const agents = Number(process.argv[2] ?? 100);
+const work = mkdtempSync(join(tmpdir(), "liner-acp-"));
+const env = { ...process.env, PROVIDER: "fireworks", READ_FILE: join(root, "README.md") };
+const model = spawn(process.execPath, [join(root, "bench/fake-model.mjs")], { env, stdio: ["ignore", "pipe", "inherit"] });
+const port = await new Promise((done) => model.stdout.once("data", (data) => done(Number(data))));
+const problems = [];
+const expect = (ok, what) => {
+	console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
+	if (!ok) problems.push(what);
+};
+
+const text = (row) => (row.content ?? []).map((c) => c.content?.text ?? "").join("");
+
+function open() {
+	const args = ["acp", "--provider", "fireworks", "--base-url", `http://127.0.0.1:${port}/inference`, "--max-agents", agents + 2, "--max-commands", 8].map(String);
+	const child = spawn(join(root, "liner-code"), args, { cwd: work, env: { ...process.env, FIREWORKS_API_KEY: "test-key", LINER_CODE_CLI_HOME: join(work, "home") }, stdio: ["pipe", "pipe", "inherit"] });
+	const app = { child, text: "", rows: new Map(), asked: [], open: new Map(), clash: false };
+	const waiting = new Map();
+	let last = 0;
+	const send = (message) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+	app.tell = (method, params) => send({ method, params });
+	app.ask = (method, params) => new Promise((done) => {
+		waiting.set(++last, done);
+		send({ id: last, method, params });
+	});
+	createInterface({ input: child.stdout }).on("line", (line) => {
+		const { id, method, params, result, error } = JSON.parse(line);
+		if (!method) return waiting.get(id)?.(result ?? { error });
+		if (method === "session/request_permission") {
+			const { toolCall, options } = params;
+			const about = toolCall.kind === "execute" ? "a command" : toolCall.kind;
+			// Every command of the fake model's agents runs the same programs or shares one with them.
+			if (toolCall.kind === "edit" && [...app.open.values()].includes("edit")) app.clash = true;
+			app.open.set(id, about);
+			app.asked.push(toolCall);
+			return setTimeout(() => {
+				app.open.delete(id);
+				send({ id, result: { outcome: { outcome: "selected", optionId: options.find((o) => o.kind === "allow_once").optionId } } });
+			}, 1);
+		}
+		const { update } = params;
+		if (update.sessionUpdate === "agent_message_chunk") app.text += update.content.text;
+		if (update.sessionUpdate.startsWith("tool_call")) {
+			const before = app.rows.get(update.toolCallId);
+			const step = /^1\. (.*)$/m.exec(update.status === "in_progress" ? text(update) : "")?.[1];
+			app.rows.set(update.toolCallId, { ...before, ...update, steps: [...(before?.steps ?? []), ...(step ? [{ step, at: performance.now() }] : [])], over: performance.now() });
+		}
+		if (update.sessionUpdate === "usage_update") app.context = update;
+	});
+	return app;
+}
+
+const mcpServers = ["liner", "other"].map((name) => ({ name, command: process.execPath, args: [fileURLToPath(import.meta.url), "serve", name], env: [] }));
+const prompt = (sessionId, text) => ({ sessionId, prompt: [{ type: "text", text }] });
+try {
+	const app = open();
+	await app.ask("initialize", { protocolVersion: 1, clientCapabilities: {} });
+	const { sessionId, configOptions } = await app.ask("session/new", { cwd: work, mcpServers });
+	expect(configOptions.map((o) => o.id).join() === "model,effort,mode", "a new conversation has its options");
+
+	const remote = await app.ask("session/prompt", prompt(sessionId, "remote 1"));
+	const calls = [...app.rows.values()].map((row) => `${row.title} ${row.status}`).join();
+	expect(remote.stopReason === "end_turn" && calls === "liner_echo completed,other_echo completed", `the tools of servers work (${calls})`);
+	expect(app.asked.map((call) => call.title).join() === "other_echo", "only the other server's tool asks");
+
+	const next = await app.ask("session/new", { cwd: work, mcpServers });
+	app.rows.clear();
+	app.asked.length = 0;
+	app.text = "";
+	const cpu = usageOf(app.child.pid).cpuMs;
+	const started = performance.now();
+	const done = await app.ask("session/prompt", prompt(next.sessionId, `lead ${agents}`));
+	const seconds = (performance.now() - started) / 1000;
+	const { rssMb, cpuMs } = usageOf(app.child.pid);
+	const rows = [...app.rows.values()];
+	expect(done.stopReason === "end_turn" && app.text.includes(`ALL-DONE ${agents}`), `the turn ends (${JSON.stringify(done)})`);
+	const { inputTokens, cachedReadTokens, outputTokens, totalTokens } = done.usage ?? {};
+	expect(outputTokens >= agents * 7 && totalTokens === inputTokens + cachedReadTokens + outputTokens, "its tokens are those of every agent");
+	const finished = rows.filter((row) => row.status === "completed" && /^Delegation results:\n✓ Task 1: completed \(\d+\.\ds, role=agent \d+\)\nTools: .*\nDONE-\d+$/.test(text(row)));
+	expect(finished.length === agents, `${finished.length} of ${agents} agents end as done`);
+	expect(rows.length === agents + 1 && rows.some((row) => text(row).includes("Task 1: interrupted")), "the stopped agent is the only other row");
+	expect(app.asked.length >= agents * 5 && !app.clash, `every command and change is asked about, one at a time (${app.asked.length})`);
+	expect(app.context.used > 0 && app.context.size > 0, "the length of the conversation is known");
+
+	// The words that the app teaches, with a second terminal beside it.
+	const home = join(work, "home");
+	const terminal = async (...words) => (await promisify(execFile)(join(root, "liner-code"), ["agents", ...words], { cwd: work, env: { ...process.env, LINER_CODE_CLI_HOME: home } }).catch((error) => error)).stdout;
+	const few = Math.min(agents, 20);
+	const third = await app.ask("session/new", { cwd: work, mcpServers });
+	app.rows.clear();
+	app.text = "";
+	const delegated = app.ask("session/prompt", prompt(third.sessionId, `delegate ${few}`));
+	let list = "";
+	for (let tries = 0; tries < 50 && !/runaway: bash: sleep 47/.test(list); tries++) {
+		await new Promise((done) => setTimeout(done, 200));
+		list = await terminal();
+	}
+	const id = /^ {2}(\d+) {2}runaway: bash: sleep 47/m.exec(list)?.[1];
+	expect(id && list.includes("agent 1: "), "a second terminal lists the agents");
+	const socket = join(home, "run", readdirSync(join(home, "run")).find((name) => name.endsWith(".sock")));
+	expect((statSync(socket).mode & 0o777) === 0o600 && (statSync(join(home, "run")).mode & 0o777) === 0o700, "only the person can open the socket");
+	await new Promise((done) => setTimeout(done, 1200)); // a row says once a second what its agent does
+	const stopped = await terminal("stop", id);
+	expect(stopped === `Stopped agent ${id} (runaway).\n`, `a second terminal stops one agent (${stopped.trim()})`);
+	await delegated;
+	const made = [...app.rows.values()].filter((row) => row.title.startsWith("delegate_task: "));
+	expect(app.text.includes(`DELEGATED ${few}`) && made.length === few + 2, `the app's own words start Liner's agents (${made.length} rows)`);
+	expect(!existsSync(join(work, "looked.txt")), "an agent that only looks changes nothing");
+	const steps = made.flatMap((row) => row.steps.map(({ step }) => step));
+	expect(steps.includes("runaway 1 · bash: sleep 47 (runaway)") && steps.some((step) => /^agent \d+: do the work · \w/.test(step)), `rows say what their agent does (${steps.length} updates)`);
+	const last = made.filter((row) => row.steps.length > 1 && !row.title.includes("runaway")).every((row) => !row.steps.at(-1).step.includes(" · ") && row.over - row.steps.at(-1).at >= 290);
+	expect(last, "each row goes back to its task 300 ms before it ends");
+	expect((await terminal()) === "No agents work in this folder.\n" && !existsSync(socket), "the socket goes when the agents end");
+
+	const more = await app.ask("session/new", { cwd: work, mcpServers });
+	const cut = app.ask("session/prompt", prompt(more.sessionId, `lead ${agents + 1}`));
+	await new Promise((done) => setTimeout(done, 3000));
+	const stopping = performance.now();
+	app.tell("session/cancel", { sessionId: more.sessionId });
+	const { stopReason } = await cut;
+	expect(stopReason === "cancelled" && performance.now() - stopping < 1000, `a stop ends the turn in ${Math.round(performance.now() - stopping)} ms`);
+	expect([...app.rows.values()].every((row) => row.status === "completed" || row.status === "failed"), "no row stays open");
+
+	const over = new Promise((done) => app.child.once("exit", done));
+	app.child.stdin.end();
+	expect((await over) === 0, "it exits when standard input closes");
+	const again = open();
+	await again.ask("session/resume", { sessionId: more.sessionId, cwd: work, mcpServers });
+	await again.ask("session/prompt", prompt(more.sessionId, "continue"));
+	expect(again.text.includes("RESUMED at"), "the conversation goes on in a new process");
+	again.child.stdin.end();
+	model.kill("SIGUSR2");
+	const stats = JSON.parse(await new Promise((done) => model.stdout.once("data", done)));
+	expect(stats.bad.length === 0, `no request was refused ${stats.bad.slice(0, 3).join("; ")}`);
+	console.log(`agents=${agents} seconds=${seconds.toFixed(1)} peak_rss_mb=${rssMb.toFixed(1)} cpu_percent_of_one_core=${((cpuMs - cpu) / seconds / 10).toFixed(1)}`);
+} catch (error) {
+	problems.push(error.stack);
+	console.log(`FAIL ${error.stack}`);
+} finally {
+	model.kill();
+	rmSync(work, { recursive: true, force: true });
+}
+console.log(problems.length ? "FAIL" : "PASS");
+process.exit(problems.length ? 1 : 0);

@@ -1,0 +1,61 @@
+/// What agents are told before their first message.
+namespace liner
+
+priv const CODER: str = "You are Liner Code Cli, a coding agent working on the user's computer. Look at the relevant files before you change them, prefer edit over write for files that exist, and check your work by running it when you can. The user may be asked before a command runs or a file outside the working folder changes, and can say no. Do nothing destructive that was not asked for. In a message, @path names a file or folder. Your replies are shown as Markdown in a terminal, so keep them short."
+
+priv const LEAD_NOTE: str = "You can start other agents. Use them for independent parts of a large job, never two on the same file, and check what they did before you rely on it. Do small jobs yourself. End with a short answer that says what you did and anything that failed."
+
+priv const WORKER_NOTE: str = "Another agent gave you this task and sees only your final reply, so put your findings or what you changed in it, and say plainly what did not work. Other agents may be working in the same folder: touch only the files your task is about."
+
+pub const NOT_ALLOWED: str = "the user did not allow this. Do not try to get the same effect another way: go on without it, or say what you needed it for."
+
+pub const READ_ONLY: str = "this session is read-only, so no file can change. Say what you would change instead."
+
+/// What the main agent hears of an agent that the person stopped.
+pub const STOPPED_BY_USER: str = "The user stopped this agent. Leave its task undone, unless the user asks for it."
+
+pub const READS_ONLY: str = "you were started only to look, so you can't change files. Put what you would change in your reply."
+
+/// Tells the model that a conversation goes on in another folder.
+pub fn moved_message(folder: str) -> str { "$MOVED $folder" }
+pub const MOVED: str = "The working folder is now"
+
+/// Asks an agent whose conversation has grown too long for the notes it will go on with.
+pub const NOTES_PLEASE: str = "This conversation is getting too long. It will now be replaced by your notes and the messages you were given, and you will go on from those alone. Write the notes, in this order: what you have done, with the files you changed; what you found out that you still need, such as paths, commands, names and exact error messages; decisions and the reasons for them; agents you started, with their ids and what each is for; what is left, and the very next step. Be exact and leave out what no longer matters. Reply with only the notes and call no tools."
+
+priv const MAX_SAID: u64 = 40_000
+
+/// The message that a shortened conversation begins with.
+pub fn notes_message(said: Vec<str>, notes: str) -> str {
+    // The latest messages matter most, so the oldest are left out first.
+    let from = said.len()
+    let size: u64 = 0
+    while from > 0 && size + said[from - 1].len() <= MAX_SAID {
+        from -= 1
+        size += said[from].len()
+    }
+    if from == said.len() && from > 0 { from -= 1 }
+    let text = "This conversation was shortened. These are the messages you were given, oldest first"
+    text.push(if from > 0 { " (the first $from are left out):" } else { ":" })
+    for i in from..said.len() { text.push("\n\n<message>\n${said[i]}\n</message>") }
+    text.push("\n\nThese are your own notes on the work so far:\n\n<notes>\n$notes\n</notes>\n\nGo on from here.")
+    user_message(text)
+}
+
+/// `folder` is where the agent works.
+pub fn system_prompt(lead: bool, folder: str, skills: Vec<Skill>) -> str needs { std.sys.Env, std.sys.Fs } {
+    let out = "$CODER\n\n${if lead { LEAD_NOTE } else { WORKER_NOTE }}"
+    out.push("\n\nWorking folder: $folder")
+    if lead && !skills.is_empty() {
+        out.push("\n\nSkills are instructions for certain tasks. When a task fits one, read its file first:")
+        for skill in skills { out.push("\n- ${skill.name}: ${skill.description} (${skill.path})") }
+    }
+    out.push(instructions(folder))
+    out
+}
+
+/// What the model learns about a command that the person ran.
+pub fn own_command_message(command: str, output: str) -> str { "$OWN_COMMAND\n\n$command\n\nIt printed:\n\n$output" }
+
+/// How such a message begins, to tell it from what the person said.
+pub const OWN_COMMAND: str = "I ran this command myself, for you to know:"

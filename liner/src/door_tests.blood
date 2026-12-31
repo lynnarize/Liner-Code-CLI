@@ -1,0 +1,40 @@
+namespace liner
+
+test "a second terminal reads the list that Liner wrote" {
+    let told: Vec<AgentInfo> = [
+        AgentInfo { id: 3, state: "working", turns: 2, name: "fix\tthe login", activity: "bash: a\nb" },
+        AgentInfo { id: 4, state: "done", turns: 5, name: "docs", activity: "" },
+    ]
+    let (folder, agents) = agents_in(list_text("/work", told))
+    assert folder == "/work" && agents.len() == 2
+    assert agents[0].id == 3 && agents[0].name == "fix the login" && agents[0].activity == "bash: a b" && agents[0].turns == 2
+    assert clean("a\x1b[2Jb\nc") == "ab\nc"
+    assert agents[1].state == "done" && agents[1].activity.is_empty()
+}
+
+test "only these words are for the agents of another Liner" {
+    assert is_agents_command(["agents"]) && is_agents_command(["agents", "watch"]) && is_agents_command(["agents", "stop", "3", "4"])
+    assert !is_agents_command(["agents", "are", "slow"]) && !is_agents_command(["stop", "agents"]) && !is_agents_command([])
+}
+
+test "the door answers one caller after another, and leaves nothing behind" {
+    provide { std.sys.Host } {
+        let d = Door.closed()
+        defer d.discard()
+        d.open()
+        let path = d.path.clone()
+        for id in [7u64, 8] {
+            let fd = std.sys.Unix.connect(path)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(fd, std.bytes.of_str("stop $id\n").view_of())?
+            let now = std.sys.Clock.now() + id * 1_000_000_000
+            assert (d.look(now) ?? "") == "stop $id"
+            d.reply("Stopped agent $id.")
+            let out = std.bytes.Bytes.new()
+            while std.sys.Net.recv_upto(fd, mut out, 100)? > 0 {}
+            assert (out.to_str() ?? "") == "Stopped agent $id."
+        }
+        d.shut()
+        assert !(std.sys.Fs.exists(path) ?? true)
+    }
+}

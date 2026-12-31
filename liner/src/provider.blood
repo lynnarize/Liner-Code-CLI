@@ -1,0 +1,118 @@
+/// The services Liner can use. Each speaks Claude's Messages format, with small differences.
+namespace liner
+
+pub struct Provider {
+    pub name: str,
+    /// Everything before `/v1/messages`.
+    pub url: str,
+    /// The environment variable that holds the key.
+    pub key_name: str,
+    /// The models to choose from, with a few words on each. The first is the default. Other ids work too, if the
+    /// service has them.
+    pub models: Vec<(str, str)>,
+    /// The efforts to choose from. `none` leaves the setting out.
+    pub efforts: Vec<str>,
+    pub effort: str,
+    /// Whether the key goes in an `Authorization: Bearer` header.
+    pub bearer: bool,
+    /// Whether requests ask for caching. Fireworks caches without being asked, but each conversation has to say who it
+    /// is, so that it reaches the machine that knows it.
+    pub asks_for_caching: bool,
+    /// How many tokens its models hold.
+    pub window: u64,
+}
+
+priv fn built_in() -> Vec<Provider> {
+    [
+        Provider {
+            name: "anthropic",
+            url: "https://api.anthropic.com",
+            key_name: "ANTHROPIC_API_KEY",
+            models: [
+                ("claude-opus-5-6", "strong all-rounder"),
+                ("claude-sonnet-5-6", "half the price of Opus"),
+                ("claude-haiku-5-5", "cheapest and fastest"),
+                ("claude-fable-5-2", "most capable, twice the price of Opus"),
+            ],
+            efforts: ["low", "medium", "high", "xhigh", "max"],
+            effort: "medium",
+            bearer: false,
+            asks_for_caching: true,
+            window: 1_000_000,
+        },
+        Provider {
+            name: "fireworks",
+            url: "https://api.fireworks.ai/inference",
+            key_name: "FIREWORKS_API_KEY",
+            models: [
+                ("accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast", "newest, a preview"),
+                ("accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast", "released, about 3 times the price"),
+                ("accounts/fireworks/models/deepseek-v4p1-flash-1017", "standard speed"),
+            ],
+            efforts: ["none", "low", "high", "max"],
+            effort: "low",
+            bearer: true,
+            asks_for_caching: false,
+            window: 1_050_000,
+        },
+    ]
+}
+
+/// What people call a model.
+pub fn model_name(id: str) -> str {
+    match id {
+        "claude-opus-5-6" => "Claude Opus 5.6",
+        "claude-sonnet-5-6" => "Claude Sonnet 5.6",
+        "claude-haiku-5-5" => "Claude Haiku 5.5",
+        "claude-fable-5-2" => "Claude Fable 5.2",
+        "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast" => "DeepSeek V4.1 Flash Ultra-fast 1214 (preview)",
+        "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast" => "DeepSeek V4.1 Flash Ultra-fast 1017",
+        "accounts/fireworks/models/deepseek-v4p1-flash-1017" => "DeepSeek V4.1 Flash 1017",
+        _ => std.path.file_name(id) ?? id,
+    }
+}
+
+/// Every service: the person's own first, then the built-in ones.
+pub fn providers(settings: Settings) -> Vec<Provider> {
+    let out = settings.own.clone()
+    for p in built_in() { if !out.any({ own => own.name == p.name }) { out.push(p.clone()) } }
+    out
+}
+
+pub fn provider_named(settings: Settings, name: str) -> Provider fails { Stop } {
+    let names: Vec<str> = []
+    for p in providers(settings) {
+        if p.name == name { return p.clone() }
+        names.push(p.name.clone())
+    }
+    fail Stop { why: "there is no provider named $name, only ${std.text.join(names, ", ")}" }
+}
+
+/// The service, models and effort that a new conversation uses.
+pub struct Choice {
+    pub provider: Provider,
+    pub model: str,
+    pub agent_model: str,
+    pub effort: str,
+}
+
+/// What the person saved for `provider`, or its defaults.
+pub fn choice_for(settings: Settings, provider: Provider) -> Choice {
+    let model = provider.models[0].0.clone()
+    if settings.provider != provider.name { return Choice { provider: provider.clone(), model: model.clone(), agent_model: model, effort: provider.effort.clone() } }
+    if !settings.model.is_empty() { model = settings.model.clone() }
+    Choice {
+        provider: provider.clone(),
+        model: model.clone(),
+        agent_model: if settings.agent_model.is_empty() { model } else { settings.agent_model.clone() },
+        effort: if settings.effort.is_empty() { provider.effort.clone() } else { settings.effort.clone() },
+    }
+}
+
+/// The saved service, or the first whose key is known, or the first of all.
+pub fn usual_provider(settings: Settings) -> Provider needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    if !settings.provider.is_empty() { return provider_named(settings, settings.provider)? }
+    let all = providers(settings)
+    for p in all { if !key_of(p).is_empty() { return p.clone() } }
+    all[0].clone()
+}

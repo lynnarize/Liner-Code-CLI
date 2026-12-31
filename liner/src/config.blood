@@ -1,0 +1,141 @@
+/// What the person has saved in `~/.liner-code-cli/`: settings, and keys in a file that only they can read.
+namespace liner
+
+/// A reason to stop, for the person.
+pub struct Stop { pub why: str }
+
+pub struct Settings {
+    /// The service to use, or empty for the first one with a key.
+    pub provider: str = "",
+    /// The models and the effort chosen for `provider`, or empty for its defaults.
+    pub model: str = "",
+    pub agent_model: str = "",
+    pub effort: str = "",
+    /// Whether agents ask before they run commands.
+    pub ask: bool = true,
+    pub max_agents: u64 = 100,
+    pub max_commands: u64 = 4,
+    pub max_turns: u64 = 200,
+    pub compact_at: u64 = 150_000,
+    /// Services the person described. One with the name of a built-in service replaces it.
+    pub own: Vec<Provider> = [],
+}
+
+/// `~/.liner-code-cli`, or `LINER_CODE_CLI_HOME`.
+pub fn home_folder() -> str needs { std.sys.Env } {
+    std.sys.Env.var("LINER_CODE_CLI_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? ".", ".liner-code-cli")
+}
+
+priv fn settings_path() -> str needs { std.sys.Env } { std.path.join(home_folder(), "settings.json") }
+priv fn keys_path() -> str needs { std.sys.Env } { std.path.join(home_folder(), "auth.json") }
+
+/// The text of a file, or `fallback` when there is none.
+priv fn text_or(path: str, fallback: str) -> str needs { std.sys.Fs } fails { Stop } {
+    if !(std.sys.Fs.exists(path) ?? false) { return fallback.clone() }
+    let found: Option<str> = try std.sys.Fs.read_text(path)
+    found ?? fail Stop { why: "could not read $path" }
+}
+
+pub fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let path = settings_path()
+    let text = text_or(path, "{}")?
+    settings_from(text) catch { std.json.Bad { .. } => fail Stop { why: "$path is not valid: check its commas, quotes and value types" } }
+}
+
+pub fn settings_from(text: str) -> Settings fails { std.json.Bad } {
+    // This also refuses text after the object, which the cursor would not notice.
+    let _ = std.json.Value.parse(text)?
+    let root = std.json.Cursor.new(text)
+    let usual = Settings {}
+    let own: Vec<Provider> = []
+    if root.opt_field("providers")? is .Some(found) {
+        let all = found
+        while all.next_field()? is .Some(field) {
+            let p = field.value
+            let models: Vec<(str, str)> = []
+            let listed = p.field("models")?
+            while listed.next_elem()? is .Some(model) { models.push((model.as_str()?, "")) }
+            if models.is_empty() { models.push(("default", "")) }
+            own.push(Provider {
+                name: std.bytes.to_str(field.key_raw) ?? "",
+                url: p.field("url")?.as_str()?,
+                key_name: p.str_or("key_name", "")?,
+                models,
+                efforts: ["none", "low", "medium", "high", "xhigh", "max"],
+                effort: p.str_or("effort", "none")?,
+                bearer: p.str_or("key_header", "x-api-key")? == "authorization",
+                asks_for_caching: if p.opt_field("caching")? is .Some(caching) { caching.as_bool()? } else { false },
+                window: p.u64_or("context", 200_000)?,
+            })
+        }
+    }
+    Settings {
+        provider: root.str_or("provider", "")?,
+        model: root.str_or("model", "")?,
+        agent_model: root.str_or("agent_model", "")?,
+        effort: root.str_or("effort", "")?,
+        ask: if root.opt_field("ask")? is .Some(ask) { ask.as_bool()? } else { true },
+        max_agents: root.u64_or("max_agents", usual.max_agents)?,
+        max_commands: root.u64_or("max_commands", usual.max_commands)?,
+        max_turns: root.u64_or("max_turns", usual.max_turns)?,
+        compact_at: root.u64_or("compact_at", usual.compact_at)?,
+        own,
+    }
+}
+
+/// Saves the choice of service, models and effort, and leaves the rest of the file as it is.
+pub fn save_choice(choice: Choice) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Stop } {
+    let path = settings_path()
+    let text = text_or(path, "{}")?
+    let changed = try {
+        let out = with_text(text, "provider", choice.provider.name)?
+        out = with_text(out, "model", choice.model)?
+        out = with_text(out, "agent_model", choice.agent_model)?
+        with_text(out, "effort", choice.effort)?
+    } catch { std.json.Bad { .. } => fail Stop { why: "$path is not valid, so the choice was not saved" } }
+    save_private(path, changed)?
+}
+
+/// The key for a service: the environment's, or else the saved one.
+pub fn key_of(provider: Provider) -> str needs { std.sys.Env, std.sys.Fs } {
+    let set = if provider.key_name.is_empty() { "" } else { std.sys.Env.var(provider.key_name) ?? "" }
+    if !set.is_empty() { return set }
+    let text = text_or(keys_path(), "{}") ?? "{}"
+    try { std.json.Cursor.new(text).str_or(provider.name, "")? } catch { std.json.Bad { .. } => "" }
+}
+
+/// Saves a key. An empty one is forgotten.
+pub fn save_key(name: str, key: str) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Stop } {
+    let path = keys_path()
+    let text = text_or(path, "{}")?
+    let changed: str = try { with_text(text, name, key)? } catch { std.json.Bad { .. } => fail Stop { why: "$path is not valid" } }
+    save_private(path, changed)?
+}
+
+priv fn save_private(path: str, text: str) needs { std.sys.Fs, std.os.Libc } fails { Stop } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        save(path, text, 384)?
+    } catch { e => fail Stop { why: "could not save $path: $e" } }
+}
+
+/// The JSON object `text` with `value` as its `name`, or without `name` when `value` is empty. Other fields stay as
+/// they are, also those that Liner does not know.
+pub fn with_text(text: str, name: str, value: str) -> str fails { std.json.Bad } {
+    let _ = std.json.Value.parse(text)?
+    let root = std.json.Cursor.new(text)
+    let fields: Vec<str> = []
+    while root.next_field()? is .Some(field) {
+        let key = std.bytes.to_str(field.key_raw) ?? ""
+        if key != name { fields.push("  \"$key\": ${std.bytes.to_str(field.value.raw()?) ?? "null"}") }
+    }
+    if !value.is_empty() {
+        let line = std.bytes.Bytes.new()
+        line.push_str("  ")
+        std.json.push_str(mut line, name)
+        line.push_str(": ")
+        std.json.push_str(mut line, value)
+        fields.push(line.to_str() ?? "")
+    }
+    if fields.is_empty() { "{}\n" } else { "{\n${std.text.join(fields, ",\n")}\n}\n" }
+}

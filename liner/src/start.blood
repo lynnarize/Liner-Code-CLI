@@ -1,0 +1,63 @@
+/// How conversations begin: with a service to talk to, and either nothing said or a saved session.
+namespace liner
+
+/// The service of `provider`, before anything is known about it but its settings.
+pub fn unconnected(provider: Provider) -> Endpoint {
+    Endpoint { provider: provider.clone(), url: request_url(provider.url), addrs: [], key: "", config: http.ClientReactorConfig.default(), trouble: "not connected yet" }
+}
+
+/// The service of `provider`, ready for requests. When it can't take any, `trouble` says why.
+pub fn connect(provider: Provider) -> Endpoint needs { http.HostLookup, std.sys.Env, std.sys.Fs } fails { Stop } {
+    let url = http.parse_url(provider.url) catch {
+        http.BadUrl { .. } => fail Stop { why: "the address of ${provider.name} is not an http or https URL" },
+    }
+    // Plain HTTP would expose the API key, so it is only for a server on this machine.
+    let local = url.host == "localhost" || url.host == "127.0.0.1"
+    let key = key_of(provider)
+    let out = unconnected(provider)
+    out.key = key
+    out.trouble = ""
+    out.config = http.ClientReactorConfig.default().with_allow_http(local).with_allow_private_ips(local)
+    if out.key.is_empty() && !local {
+        out.trouble = "there is no API key for ${provider.name}"
+        return out
+    }
+    match (try http.HostLookup.resolve(url.host)) {
+        .Ok(addrs) => out.addrs = addrs,
+        .Err(_) => out.trouble = "could not find ${url.host}; is this computer online?",
+    }
+    out
+}
+
+/// A conversation without messages, and its session, which is not on disk before the first one.
+pub fn new_start(folder: str, choice: Choice, extras: Extras) -> Start needs { std.sys.Host } fails { SessionError } {
+    let lead = Setup {
+        provider: choice.provider.name.clone(),
+        model: choice.model.clone(),
+        effort: choice.effort.clone(),
+        system: system_prompt(true, folder, extras.skills),
+        tools: tools_json(lead_tools()),
+    }
+    let session = Session.create(session_folder(folder), lead)?
+    Start { worker: worker_setup(folder, lead, choice.agent_model), lead, session, messages: [], said: [], news: [], first_id: 1 }
+}
+
+/// Goes on with a saved conversation. What the model was told at its start stays as it was.
+pub fn saved_start(folder: str, saved: Saved, agent_model: Option<str>) -> Start needs { std.sys.Host } {
+    let was = ""
+    if saved.setup.system.contains("\n\nWorking folder: $folder\n") || saved.setup.system.ends_with("\n\nWorking folder: $folder") { was = folder.clone() }
+    for text in saved.said { if text.starts_with(MOVED) { was = text[MOVED.len() + 1..text.len()].clone() } }
+    Start {
+        news: if was == folder { [] } else { [moved_message(folder)] },
+        worker: worker_setup(folder, saved.setup, agent_model ?? saved.setup.model),
+        lead: saved.setup.clone(),
+        session: saved.session.clone(),
+        messages: saved.messages.clone(),
+        said: saved.said.clone(),
+        first_id: saved.next_id,
+    }
+}
+
+priv fn worker_setup(folder: str, lead: Setup, model: str) -> Setup needs { std.sys.Env, std.sys.Fs } {
+    Setup { model: model.clone(), system: system_prompt(false, folder, []), tools: tools_json(file_tools()), ..lead.clone() }
+}

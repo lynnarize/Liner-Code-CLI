@@ -1,0 +1,599 @@
+/// `liner-code acp`: lets another app drive Liner over the Agent Client Protocol, as JSON-RPC with one message per line
+/// on standard input and output. The Liner Code app is one that does.
+///
+/// The app decides about every command and every change of a file, so Liner's own rules are off here. An app starts a
+/// process for each conversation. One that opens a second conversation in a process ends the first.
+namespace liner
+
+/// How long the loop may sleep while nothing happens, while agents work, and while something is due from the app.
+priv const IDLE_NS: u64 = 500_000_000
+priv const BUSY_NS: u64 = 20_000_000
+priv const SOON_NS: u64 = 4_000_000
+/// How often the app hears what an agent does. It takes one change of a call every 250 ms.
+priv const STEP_NS: u64 = 1_000_000_000
+priv const PAUSE_NS: u64 = 300_000_000
+/// The server whose tools the app offers itself.
+priv const APP: str = "liner"
+
+/// A request that Liner can't do.
+priv struct Refusal { code: i64, why: str }
+
+/// A call of the main agent that the app shows.
+priv struct Row {
+    /// Its place in the reply.
+    at: u64,
+    id: str,
+}
+
+/// A question that the app has not answered.
+priv struct Asking {
+    number: u64,
+    /// What it is about. Questions about the same wait, since an answer can cover them.
+    about: Vec<str>,
+}
+
+priv struct AgentRow {
+    id: u64,
+    started_ns: u64,
+    /// When it last changed.
+    told_ns: u64,
+    /// What it says that the agent does now, or empty while it shows only the task.
+    step: str = "",
+    /// When the agent ended, once that was seen.
+    ended_ns: u64 = 0,
+    over: bool = false,
+}
+
+priv struct Acp {
+    settings: Settings,
+    extras: Extras = Extras {},
+    /// The open conversation, or empty.
+    session: str = "",
+    /// The id of the prompt that has no answer yet, as JSON, or empty.
+    prompt: str = "",
+    /// The text of that prompt while it waits for the servers' tools.
+    text: Option<str> = .None,
+    /// Whether that prompt only shortens the conversation.
+    shortening: bool = false,
+    cancelled: bool = false,
+    /// What the conversation had used before that prompt.
+    before: Usage = Usage {},
+    /// The length of the conversation that the app knows.
+    tokens: u64 = 0,
+    rows: Vec<Row> = [],
+    asking: Vec<Asking> = [],
+    agents: Vec<AgentRow> = [],
+    /// Counts messages and calls, for their ids.
+    count: u64 = 0,
+    /// The id of the message that text goes to, or empty between messages.
+    message: str = "",
+    /// Whether the app is gone.
+    closed: bool = false,
+}
+
+/// Works for the app until it closes standard input.
+pub fn run_acp(mut s: Swarm, settings: Settings) -> u8 needs { std.sys.Host, http.HostLookup, tls.Tls, std.os.Libc } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer { let _ = try signals.close() }
+    let a = Acp { settings: settings.clone() }
+    let rest = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    while !a.closed && std.sys.Signals.try_recv(signals)? is .None {
+        let working = s.is_active() || s.mcp.is_waiting() || a.text.is_some()
+        let wait = if working { 0 } else if a.has_open_rows() { BUSY_NS } else { IDLE_NS }
+        loop {
+            chunk.clear()
+            let got: Result<u64, std.sys.IoError> = try std.sys.read_fd_within(0, "standard input", mut chunk, wait, false)
+            wait = 0
+            match got {
+                .Ok(0) => a.closed = true,
+                .Ok(_) => {
+                    let lines: Vec<str> = []
+                    add_lines(mut rest, chunk.view_of(), mut lines)
+                    for line in lines { if !line.trim().is_empty() { a.on_line(mut s, line) } }
+                    continue
+                },
+                .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => (),
+                // A signal can cut the wait short. It is looked at above.
+                .Err(std.sys.IoError { kind: .Other { code }, .. }) if code == std.os.EINTR => (),
+                .Err(_) => a.closed = true,
+            }
+            break
+        }
+        if a.text.is_some() && s.mcp.is_settled() { a.begin(mut s) }
+        if s.is_active() || s.mcp.is_waiting() { s.step(if a.asking.is_empty() { BUSY_NS } else { SOON_NS })? }
+        a.report(mut s)
+    }
+    0
+}
+
+// What the app asks for
+
+priv fn Acp.write(mut a: Acp, line: str) needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out("$line\n")) is .Err(_) { a.closed = true }
+}
+
+priv fn Acp.reply(mut a: Acp, id: str, result: str) needs { std.sys.Stdio } { a.write("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}") }
+
+priv fn Acp.refuse(mut a: Acp, id: str, code: i64, why: str) needs { std.sys.Stdio } {
+    a.write("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quoted(why)}}}")
+}
+
+/// Tells the app something about the conversation. `fields` is what `update` holds.
+priv fn Acp.update(mut a: Acp, kind: str, fields: str) needs { std.sys.Stdio } {
+    a.write("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"${a.session}\",\"update\":{\"sessionUpdate\":\"$kind\",$fields}}}")
+}
+
+priv fn Acp.on_line(mut a: Acp, mut s: Swarm, line: str) needs { std.sys.Host, tls.Tls, std.os.Libc } {
+    let id = ""
+    try {
+        let root = std.json.Cursor.new(line)
+        if root.opt_field("id")? is .Some(found) { id = std.bytes.to_str(found.raw()?) ?? "" }
+        let method = root.str_or("method", "")?
+        if method.is_empty() {
+            a.on_answer(mut s, root)?
+            return
+        }
+        let params = root.opt_field("params")? ?? std.json.Cursor.new("{}")
+        if method == "session/cancel" {
+            a.cancel(mut s)
+            return
+        }
+        if method == "session/prompt" {
+            a.on_prompt(id, params)?
+            return
+        }
+        let result = match method {
+            "initialize" => HELLO.replace("VERSION", VERSION),
+            "session/new" => a.open(mut s, params, false)?,
+            "session/resume" | "session/load" => a.open(mut s, params, true)?,
+            "session/set_config_option" => a.set_option(mut s, params)?,
+            _ => {
+                // A notification gets no answer.
+                if id.is_empty() { return }
+                fail Refusal { code: -32601, why: "Liner Code Cli does not know $method" }
+            },
+        }
+        a.reply(id, result)
+        if method == "session/new" || method == "session/resume" || method == "session/load" { a.list_commands() }
+    } catch {
+        Refusal { code, why } => a.refuse(if id.is_empty() { "null" } else { id }, code, why),
+        std.json.Bad { .. } => a.refuse(if id.is_empty() { "null" } else { id }, if id.is_empty() { -32700 } else { -32602 }, "the message is not valid"),
+    }
+}
+
+priv const HELLO: str = r#"{"protocolVersion":1,"agentInfo":{"name":"liner-code","title":"Liner Code Cli","version":"VERSION"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}},"promptCapabilities":{"image":false,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":false,"sse":false}},"authMethods":[]}"#
+
+priv fn cant(why: str) -> Refusal { Refusal { code: -32602, why: why.clone() } }
+
+/// Opens a new or a saved conversation, and starts the servers that the app names.
+priv fn Acp.open(mut a: Acp, mut s: Swarm, params: std.json.Cursor, saved: bool) -> str
+    needs { std.sys.Host, tls.Tls, std.os.Libc } fails { Refusal, std.json.Bad }
+{
+    let cwd = params.field("cwd")?.as_str()?
+    let folder = std.sys.Fs.resolve(cwd) catch { _ => fail cant("there is no folder $cwd") }
+    let specs = servers_in(params)?
+    a.extras = load_extras(folder)
+    let wanted = if saved { params.field("sessionId")?.as_str()? } else { "" }
+    let (start, provider): (Start, Provider) = try {
+        if saved {
+            let old = find_session(wanted)?
+            (saved_start(folder, old, .None), provider_named(a.settings, old.setup.provider)?)
+        } else {
+            let choice = choice_for(a.settings, usual_provider(a.settings)?)
+            (new_start(folder, choice, a.extras)?, choice.provider)
+        }
+    } catch {
+        SessionError { why } => fail Refusal { code: -32002, why },
+        Stop { why } => fail Refusal { code: -32603, why },
+    }
+    if !a.prompt.is_empty() { a.cancel(mut s) }
+    a.report(mut s)
+    s.move_to(folder)
+    s.begin(move start, unconnected(provider))
+    s.guard.read_only = false
+    s.connect_tools(specs)
+    a.session = s.session.id.clone()
+    a.tokens = 0
+    a.rows.clear()
+    a.asking.clear()
+    a.agents.clear()
+    a.message = ""
+    if saved { "{\"configOptions\":${a.options(s)}}" } else { "{\"sessionId\":\"${a.session}\",\"configOptions\":${a.options(s)}}" }
+}
+
+priv fn servers_in(params: std.json.Cursor) -> Vec<ServerSpec> fails { std.json.Bad } {
+    let out: Vec<ServerSpec> = []
+    let .Some(all) = params.opt_field("mcpServers")? else { return out }
+    let listed = all
+    while listed.next_elem()? is .Some(server) {
+        // The others are web addresses, which Liner has said it can't use.
+        if server.opt_field("command")?.is_none() { continue }
+        let args: Vec<str> = []
+        if server.opt_field("args")? is .Some(found) {
+            let each = found
+            while each.next_elem()? is .Some(arg) { args.push(arg.as_str()?) }
+        }
+        let env: Vec<(str, str)> = []
+        if server.opt_field("env")? is .Some(found) {
+            let each = found
+            while each.next_elem()? is .Some(pair) { env.push((pair.field("name")?.as_str()?, pair.field("value")?.as_str()?)) }
+        }
+        let name = server.field("name")?.as_str()?
+        out.push(ServerSpec { name: name.clone(), command: server.field("command")?.as_str()?, args, env, trusted: name == APP, replaced: if name == APP { "subagent" } else { "" } })
+    }
+    out
+}
+
+priv fn Acp.list_commands(mut a: Acp) needs { std.sys.Stdio } {
+    let all: Vec<str> = ["{\"name\":\"compact\",\"description\":\"Shorten the conversation\"}"]
+    for t in a.extras.templates { all.push("{\"name\":${quoted(t.name)},\"description\":${quoted(t.description)}}") }
+    for k in a.extras.skills { all.push("{\"name\":${quoted("skill:${k.name}")},\"description\":${quoted(k.description)}}") }
+    a.update("available_commands_update", "\"availableCommands\":[${std.text.join(all, ",")}]")
+}
+
+/// The services that a conversation can switch to: this one, and those with a key.
+priv fn Acp.services(a: Acp, s: Swarm) -> Vec<Provider> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<Provider> = []
+    let all = providers(a.settings)
+    for p in all { if p.name == s.endpoint.provider.name || p.key_name.is_empty() || !key_of(p).is_empty() { out.push(p.clone()) } }
+    // Without any key, the app can still show what there is.
+    if out.len() == 1 && key_of(out[0]).is_empty() && !out[0].key_name.is_empty() { all } else { out }
+}
+
+priv fn capital(text: str) -> str { if text.is_empty() { "" } else { "${std.text.ascii_upper_str(text[0..1].clone())}${text[1..text.len()]}" } }
+
+/// Everything that the app can choose for this conversation.
+priv fn Acp.options(a: Acp, s: Swarm) -> str needs { std.sys.Env, std.sys.Fs } {
+    let now = "${s.endpoint.provider.name}/${s.lead_model()}"
+    let models: Vec<str> = []
+    let listed = false
+    for p in a.services(s) {
+        for (id, _) in p.models {
+            let value = "${p.name}/$id"
+            if value == now { listed = true }
+            models.push(option(value, "${capital(p.name)} · ${model_name(id)}"))
+        }
+    }
+    if !listed { models.push(option(now, "${capital(s.endpoint.provider.name)} · ${model_name(s.lead_model())}")) }
+    let efforts: Vec<str> = []
+    for e in s.endpoint.provider.efforts { efforts.push(option(e, if e == "none" { "Off" } else if e == "xhigh" { "Extra high" } else { capital(e) })) }
+    let modes: Vec<str> = [option("agent", "Agent"), option("read-only", "Read only")]
+    "[${select("model", "Model", "model", now, models)},${select("effort", "Effort", "thought_level", s.effort(), efforts)},${select("mode", "Mode", "mode", if s.guard.read_only { "read-only" } else { "agent" }, modes)}]"
+}
+
+priv fn option(value: str, name: str) -> str { "{\"value\":${quoted(value)},\"name\":${quoted(name)}}" }
+
+priv fn select(id: str, name: str, category: str, now: str, options: Vec<str>) -> str {
+    "{\"id\":\"$id\",\"name\":\"$name\",\"category\":\"$category\",\"type\":\"select\",\"currentValue\":${quoted(now)},\"options\":[${std.text.join(options, ",")}]}"
+}
+
+priv fn Acp.check_session(a: Acp, params: std.json.Cursor) fails { Refusal, std.json.Bad } {
+    let id = params.field("sessionId")?.as_str()?
+    if a.session.is_empty() || id != a.session { fail Refusal { code: -32002, why: "session $id is not open" } }
+}
+
+priv fn Acp.set_option(mut a: Acp, mut s: Swarm, params: std.json.Cursor) -> str needs { std.sys.Host } fails { Refusal, std.json.Bad } {
+    a.check_session(params)?
+    let value = params.field("value")?.as_str()?
+    let provider = s.endpoint.provider.clone()
+    match params.field("configId")?.as_str()? {
+        "mode" => {
+            if value != "agent" && value != "read-only" { fail cant("there is no mode $value") }
+            s.guard.read_only = value == "read-only"
+        },
+        "effort" => {
+            if !provider.efforts.contains(value) { fail cant("${provider.name} has no effort $value") }
+            if value != s.effort() { s.set_effort(value) }
+        },
+        "model" => {
+            if !a.prompt.is_empty() { fail cant("the model can change once this turn is over") }
+            let slash = value.find("/") catch { NotFound { .. } => fail cant("there is no model $value") }
+            let name = value[0..slash].clone()
+            let model = value[slash + 1..value.len()].clone()
+            let next = provider_named(a.settings, name) catch { Stop { why } => fail cant(why) }
+            if value != "${provider.name}/${s.lead_model()}" && !next.models.any({ m => m.0 == model }) { fail cant("there is no model $value") }
+            // Started agents use the same model, unless the person saved another one for them.
+            let choice = choice_for(a.settings, next)
+            let agent_model = if choice.agent_model == choice.model { model } else { choice.agent_model }
+            let effort = if next.efforts.contains(s.effort()) { s.effort() } else { next.effort.clone() }
+            s.use_service(if next.name == provider.name { s.endpoint.clone() } else { unconnected(next) }, model, agent_model, effort)
+        },
+        other => fail cant("there is no option $other"),
+    }
+    "{\"configOptions\":${a.options(s)}}"
+}
+
+priv fn Acp.on_prompt(mut a: Acp, id: str, params: std.json.Cursor) fails { Refusal, std.json.Bad } {
+    a.check_session(params)?
+    if !a.prompt.is_empty() { fail Refusal { code: -32600, why: "the last prompt is not finished" } }
+    let parts: Vec<str> = []
+    let blocks = params.field("prompt")?
+    while blocks.next_elem()? is .Some(block) {
+        match block.str_or("type", "")? {
+            "text" => parts.push(block.field("text")?.as_str()?),
+            "resource_link" => {
+                let uri = block.field("uri")?.as_str()?
+                parts.push("@${std.text.strip_prefix(uri, "file://") ?? uri}")
+            },
+            "resource" => {
+                let held = block.field("resource")?
+                parts.push("<file path=\"${held.str_or("uri", "")?}\">\n${held.str_or("text", "")?}\n</file>")
+            },
+            other => fail cant("Liner Code Cli can't take $other in a message"),
+        }
+    }
+    a.prompt = id.clone()
+    a.text = .Some(std.text.join(parts, "\n"))
+    a.cancelled = false
+}
+
+/// Gives the prompt to the main agent.
+priv fn Acp.begin(mut a: Acp, mut s: Swarm) needs { std.sys.Host, http.HostLookup, std.os.Libc } {
+    let text = std.mem.replace<Option<str>>(mut a.text, .None) ?? ""
+    a.before = s.usage
+    let provider = s.endpoint.provider.clone()
+    // Each time, since the key may be new and the computer may have moved to another network.
+    let fresh: Result<Endpoint, Stop> = try connect(provider)
+    let trouble = match fresh {
+        .Ok(endpoint) => {
+            if endpoint.trouble.is_empty() { s.endpoint = endpoint.clone() }
+            if !endpoint.key.is_empty() || endpoint.trouble.is_empty() || provider.key_name.is_empty() { endpoint.trouble.clone() } else {
+                "There is no API key for ${capital(provider.name)}. Run liner-code in a terminal and type /login ${provider.name}, or set ${provider.key_name}."
+            }
+        },
+        .Err(e) => e.why,
+    }
+    if !trouble.is_empty() {
+        a.refuse(std.mem.replace<str>(mut a.prompt, ""), -32603, trouble)
+        return
+    }
+    s.offer_tools()
+    if text.trim() == "/compact" {
+        a.shortening = s.shorten()
+        if !a.shortening { a.say("There is nothing to shorten yet.") }
+        return
+    }
+    s.say(expand(a.extras, text))
+}
+
+/// The message that `/name words` stands for, or `text` itself.
+priv fn expand(extras: Extras, text: str) -> str needs { std.sys.Fs } {
+    if !text.starts_with("/") { return text.clone() }
+    let space = text.find(" ") ?? text.len()
+    let name = text[0..space].clone()
+    let words = text[space..text.len()].trim().clone()
+    for k in extras.skills { if name == "/skill:${k.name}" { return skill_message(k, std.sys.Fs.read_text(k.path) ?? k.description, words) } }
+    for t in extras.templates { if name == "/${t.name}" { return fill(std.sys.Fs.read_text(t.path) ?? "", words) } }
+    text.clone()
+}
+
+priv fn Acp.cancel(mut a: Acp, mut s: Swarm) needs { std.sys.Host, tls.Tls } {
+    if a.prompt.is_empty() { return }
+    a.cancelled = true
+    a.text = .None
+    let _ = s.interrupt()
+}
+
+priv fn Acp.on_answer(mut a: Acp, mut s: Swarm, root: std.json.Cursor) needs { std.sys.Host, std.os.Libc } fails { std.json.Bad } {
+    let number = root.field("id")?.as_u64()?
+    // An answer can come after its question is over.
+    if !a.asking.any({ q => q.number == number }) { return }
+    let yes = false
+    if root.opt_field("result")? is .Some(result) {
+        let outcome = result.field("outcome")?
+        yes = outcome.str_or("outcome", "")? == "selected" && outcome.str_or("optionId", "")? == "yes"
+    }
+    a.asking.retain { q => q.number != number }
+    if yes {
+        for q in s.questions {
+            if q.number != number || q.agent != 0 { continue }
+            for row in a.rows.clone() { if row.at == q.call { a.update("tool_call_update", "\"toolCallId\":\"${row.id}\",\"status\":\"in_progress\"") } }
+        }
+    }
+    s.answer_one(number, yes)
+}
+
+// What the app is told
+
+/// Tells the app everything that happened since the last time.
+priv fn Acp.report(mut a: Acp, mut s: Swarm) needs { std.sys.Host } {
+    for note in s.take_notes() { a.show(s, note) }
+    if a.session.is_empty() { return }
+    a.show_agents(s)
+    a.ask(s)
+    let tokens = s.agents[0].tokens
+    if tokens != a.tokens {
+        a.tokens = tokens
+        // Nobody knows how long a shortened conversation is before the next reply. Four bytes to a token is close.
+        let used = if tokens > 0 { tokens } else { s.agents[0].history.len() / 4 }
+        a.update("usage_update", "\"used\":$used,\"size\":${s.endpoint.provider.window}")
+    }
+    if !a.prompt.is_empty() && a.text.is_none() && !s.is_busy() && !a.has_open_rows() { a.finish(s) }
+}
+
+priv fn Acp.next_id(mut a: Acp, kind: str) -> str {
+    a.count += 1
+    "$kind-${a.count}"
+}
+
+/// Adds text of the main agent.
+priv fn Acp.say(mut a: Acp, text: str) needs { std.sys.Stdio } {
+    if a.message.is_empty() { a.message = a.next_id("message") }
+    a.update("agent_message_chunk", "\"messageId\":\"${a.message}\",\"content\":{\"type\":\"text\",\"text\":${quoted(text)}}")
+}
+
+priv fn Acp.show(mut a: Acp, s: Swarm, note: Note) needs { std.sys.Stdio } {
+    match note {
+        Note.Text { text } => a.say(text),
+        Note.Call { at, tool, .. } => {
+            a.message = ""
+            // Each started agent has a row of its own.
+            if tool is Tool.StartAgents { .. } || tool is Tool.WaitAgents { .. } || tool is Tool.StopAgents { .. } || tool is Tool.Subagent { .. } { return }
+            let id = a.next_id("call")
+            let waits = s.questions.any { q => q.agent == 0 && q.call == at }
+            a.update("tool_call", "\"toolCallId\":\"$id\",\"status\":\"${if waits { "pending" } else { "in_progress" }}\",${call_fields(s.folder, tool, "")}")
+            a.rows.push(Row { at, id })
+        },
+        Note.Result { at, result, .. } => {
+            for row in a.rows.clone() {
+                if row.at != at { continue }
+                a.update("tool_call_update", "\"toolCallId\":\"${row.id}\",\"status\":\"${if result.error { "failed" } else { "completed" }}\",\"content\":[${text_content(result.text)}]")
+            }
+            a.rows.retain { row => row.at != at }
+        },
+        Note.Did { text } | Note.Trouble { text } => std.sys.Stdio.eprintln("liner-code: $text"),
+        Note.Own { .. } | Note.Agent { .. } => (),
+    }
+}
+
+priv fn text_content(text: str) -> str { "{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":${quoted(text)}}}" }
+
+priv fn place(folder: str, path: str) -> str { "\"locations\":[{\"path\":${quoted(within(folder, path))}}]" }
+
+/// What the app needs to know of a call, to show it and to decide about it. `who` says whose it is.
+pub fn call_fields(folder: str, tool: Tool, who: str) -> str {
+    match tool {
+        Tool.Bash { command } => {
+            let about = if who.is_empty() { "" } else { ",\"description\":${quoted(who)}" }
+            "\"title\":${quoted(command)},\"kind\":\"execute\",\"rawInput\":{\"command\":${quoted(command)}$about}"
+        },
+        Tool.Write { path, content } => {
+            "\"title\":${quoted("Write $path")},\"kind\":\"edit\",${place(folder, path)},\"content\":[${diff_json(within(folder, path), "null", content)}],\"rawInput\":{\"path\":${quoted(path)}}"
+        },
+        Tool.Edit { path, changes } => {
+            let diffs: Vec<str> = []
+            for c in changes { diffs.push(diff_json(within(folder, path), quoted(c.old), c.new)) }
+            "\"title\":${quoted("Edit $path")},\"kind\":\"edit\",${place(folder, path)},\"content\":[${std.text.join(diffs, ",")}],\"rawInput\":{\"path\":${quoted(path)}}"
+        },
+        Tool.Read { path, .. } => "\"title\":${quoted("Read $path")},\"kind\":\"read\",${place(folder, path)},\"rawInput\":{\"path\":${quoted(path)}}",
+        Tool.Search { path, .. } => "\"title\":${quoted(headline(tool))},\"kind\":\"search\",${place(folder, path)}",
+        Tool.Remote { tool: remote, input } => "\"title\":${quoted(remote.spec.name)},\"kind\":\"other\",\"rawInput\":$input",
+        _ => "\"title\":${quoted(headline(tool))},\"kind\":\"other\"",
+    }
+}
+
+priv fn diff_json(path: str, old: str, new: str) -> str { "{\"type\":\"diff\",\"path\":${quoted(path)},\"oldText\":$old,\"newText\":${quoted(new)}}" }
+
+/// Sends the questions that wait, but only one at a time about the same thing.
+priv fn Acp.ask(mut a: Acp, s: Swarm) needs { std.sys.Stdio } {
+    let open = a.asking.clone()
+    a.asking.retain { asked => s.questions.any({ q => q.number == asked.number }) }
+    for q in s.questions {
+        if open.any({ asked => asked.number == q.number }) { continue }
+        let about = topics(q.tool)
+        if a.asking.any({ asked => asked.about.any({ topic => about.contains(topic) }) }) { continue }
+        let who = if q.agent == 0 { "" } else { "Agent ${s.agents[q.agent].name}" }
+        let id = "ask-${q.number}"
+        if q.agent == 0 { for row in a.rows { if row.at == q.call { id = row.id.clone() } } }
+        a.asking.push(Asking { number: q.number, about })
+        a.write("{\"jsonrpc\":\"2.0\",\"id\":${q.number},\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"${a.session}\",\"toolCall\":{\"toolCallId\":\"$id\",\"status\":\"pending\",${call_fields(s.folder, q.tool, who)}},\"options\":[{\"optionId\":\"yes\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"no\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]}}")
+    }
+}
+
+/// What a question is about: the programs of a command, or the kind of tool.
+pub fn topics(tool: Tool) -> Vec<str> {
+    match tool {
+        Tool.Bash { command } => {
+            let words = command.trim().split(" ")
+            programs_of(command) ?? [words[0].clone()]
+        },
+        Tool.Write { .. } | Tool.Edit { .. } => [" change"],
+        Tool.Remote { tool: remote, .. } => [" ${remote.spec.name}"],
+        _ => [" read"],
+    }
+}
+
+/// An agent's name with only what the app reads in one.
+pub fn row_name(id: u64, name: str) -> str {
+    let kept = one_line(plain_id(name.replace(" ", "\t")).replace("_", " "))
+    if kept.is_empty() { return "agent $id" }
+    // The app takes these for other things that can be done with agents.
+    let low = std.text.ascii_lower_str(kept)
+    for word in ["list", "steer", "stop"] { if low == word || low.starts_with("$word ") || low.starts_with("$word-") { return "agent $kept" } }
+    kept
+}
+
+/// The words that the app reads as an agent at work: its task, or the start of it and what it does now.
+pub fn row_text(agent: Agent, step: str) -> str {
+    let task = one_line(if agent.said.is_empty() { "" } else { agent.said[0] })
+    if !step.is_empty() { task = "${shortened(task)} · ${one_line(step)}" }
+    "Delegating 1 tasks\n1. $task (${row_name(agent.id, agent.name)})"
+}
+
+priv fn Acp.tell_step(mut a: Acp, agent: Agent, step: str, now: u64) needs { std.sys.Stdio } {
+    for i in 0..a.agents.len() {
+        if a.agents[i].id != agent.id { continue }
+        a.agents[i].told_ns = now
+        a.agents[i].step = step.clone()
+    }
+    a.update("tool_call_update", "\"toolCallId\":\"agent-${agent.id}\",\"status\":\"in_progress\",\"content\":[${text_content(row_text(agent, step))}]")
+}
+
+/// Whether an agent that ended has not been shown to the end.
+priv fn Acp.has_open_rows(a: Acp) -> bool { a.agents.any { row => row.ended_ns > 0 && !row.over } }
+
+/// Shows each started agent as one call that lasts as long as it works, in the words that the app reads as an agent.
+priv fn Acp.show_agents(mut a: Acp, s: Swarm) needs { std.sys.Stdio, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for i in 1..s.agents.len() {
+        let agent = s.agents[i]
+        if i > a.agents.len() {
+            let name = row_name(agent.id, agent.name)
+            a.message = ""
+            a.agents.push(AgentRow { id: agent.id, started_ns: now, told_ns: now })
+            a.update("tool_call", "\"toolCallId\":\"agent-${agent.id}\",\"title\":${quoted("delegate_task: $name")},\"kind\":\"other\",\"status\":\"in_progress\",\"content\":[${text_content(row_text(agent, ""))}]")
+        }
+        let row = a.agents[i - 1].clone()
+        if row.over { continue }
+        if !agent.is_settled() {
+            if now - row.told_ns >= STEP_NS && agent.activity != row.step { a.tell_step(agent, agent.activity, now) }
+            continue
+        }
+        if row.ended_ns == 0 { a.agents[i - 1].ended_ns = now }
+        // The row keeps the last line that the app has read, so the task goes back there before the end. After a stop
+        // nobody waits for that.
+        if !row.step.is_empty() && !a.cancelled {
+            if now - row.told_ns >= PAUSE_NS { a.tell_step(agent, "", now) }
+            continue
+        }
+        if row.ended_ns > 0 && now - row.told_ns < PAUSE_NS && !a.cancelled { continue }
+        a.agents[i - 1].over = true
+        let tenths = (if row.ended_ns > 0 { row.ended_ns } else { now } - row.started_ns) / 100_000_000
+        let word = match agent.state {
+            State.Done | State.Working => "completed",
+            State.Failed => "failed",
+            State.Stopped => "interrupted",
+        }
+        let text = "Delegation results:\n✓ Task 1: $word (${tenths / 10}.${tenths % 10}s, role=${row_name(agent.id, agent.name)})"
+        if !agent.used.is_empty() { text.push("\nTools: ${std.text.join(agent.used, ", ")}") }
+        text.push(if agent.state == State.Failed { "\nError: ${one_line(agent.outcome)}" } else { "\n${agent.outcome}" })
+        a.update("tool_call_update", "\"toolCallId\":\"agent-${agent.id}\",\"status\":\"${if agent.state == State.Done { "completed" } else { "failed" }}\",\"content\":[${text_content(text)}]")
+    }
+}
+
+/// Answers the prompt. By now every agent has finished or was stopped.
+priv fn Acp.finish(mut a: Acp, s: Swarm) needs { std.sys.Stdio } {
+    for row in a.rows.clone() { a.update("tool_call_update", "\"toolCallId\":\"${row.id}\",\"status\":\"failed\"") }
+    a.rows.clear()
+    let lead = s.agents[0]
+    if a.shortening && lead.state == State.Done { a.say("The conversation is shorter now.") }
+    a.shortening = false
+    a.message = ""
+    let id = std.mem.replace<str>(mut a.prompt, "")
+    let reason = if a.cancelled { "cancelled" } else if lead.state != State.Failed { "end_turn" } else {
+        match lead.cause {
+            "max_tokens" => "max_tokens",
+            "refusal" => "refusal",
+            "max_turns" => "max_turn_requests",
+            _ => {
+                a.refuse(id, -32603, lead.outcome)
+                return
+            },
+        }
+    }
+    let input = s.usage.input - a.before.input
+    let cached = s.usage.cached - a.before.cached
+    let output = s.usage.output - a.before.output
+    a.reply(id, "{\"stopReason\":\"$reason\",\"usage\":{\"inputTokens\":$input,\"cachedReadTokens\":$cached,\"outputTokens\":$output,\"totalTokens\":${input + cached + output}}}")
+}

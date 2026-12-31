@@ -1,0 +1,61 @@
+name: Liner Code Cli
+
+# Tests Liner Code Cli on Linux and macOS and keeps the packed programs with the run. It publishes nothing.
+on:
+  push:
+    branches: [main]
+    paths: ['liner/**', '.github/workflows/liner.yml']
+  pull_request:
+    branches: [main]
+    paths: ['liner/**', '.github/workflows/liner.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: liner-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: liner
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '22'
+      - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
+        with:
+          version: 0.0.28
+      - name: Unit tests
+        run: blood test
+      - name: Build and pack
+        run: ./package.sh
+      # The benchmark needs OpenSSL 3 for its certificates, and macOS comes with LibreSSL.
+      - name: Install tools for the benchmark
+        if: runner.os == 'macOS'
+        run: |
+          brew install tmux openssl@3
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+      - name: Agents over HTTPS
+        run: TLS=1 PROVIDER=fireworks node bench/run.mjs 100 4
+      - name: The chat
+        run: node bench/chat.mjs 20
+      - name: Another app
+        run: node bench/acp.mjs 20
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: liner-code-cli-${{ matrix.os }}
+          path: liner/dist/
+          if-no-files-found: error

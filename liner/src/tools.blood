@@ -1,0 +1,301 @@
+/// The tools agents can call, and the ones that only touch files.
+namespace liner
+
+pub const MAX_OUTPUT: u64 = 51_200
+priv const MAX_READ: u64 = 20_000_000
+
+/// How many bytes of files were read and written.
+@derive(Copy)
+pub struct Disk {
+    pub read: u64 = 0,
+    pub written: u64 = 0,
+}
+
+pub struct ToolSpec {
+    pub name: str,
+    pub description: str,
+    /// JSON schema of the input.
+    pub schema: str,
+}
+
+pub struct Task {
+    pub name: str,
+    pub task: str,
+}
+
+priv struct Change {
+    old: str,
+    new: str,
+}
+
+pub enum Tool {
+    Read { path: str, offset: u64, limit: u64 },
+    Write { path: str, content: str },
+    Edit { path: str, changes: Vec<Change> },
+    Bash { command: str },
+    /// Looks for lines, or for names when `pattern` is empty.
+    Search { pattern: str, path: str, glob: str, any_case: bool, limit: u64 },
+    StartAgents { tasks: Vec<Task> },
+    /// No ids means every agent whose result was not given yet.
+    WaitAgents { ids: Vec<u64> },
+    StopAgents { ids: Vec<u64> },
+    /// One agent that the main agent waits for, in the words that the Liner Code app teaches.
+    Subagent { task: Task, reads_only: bool },
+    /// A tool of another program, with the JSON object that goes to it.
+    Remote { tool: RemoteTool, input: str },
+    Bad { why: str },
+}
+
+/// The tools every agent has.
+pub fn file_tools() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "read",
+            description: "Read a text file. Long files are cut at $MAX_OUTPUT bytes: use offset (first line, from 1) and limit (number of lines) to read more.",
+            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}"#,
+        },
+        ToolSpec {
+            name: "write",
+            description: "Create a file or replace all of its contents. Missing folders are created.",
+            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}"#,
+        },
+        ToolSpec {
+            name: "edit",
+            description: "Replace exact text in a file. Each oldText must occur exactly once in the file as it is now, and edits must not overlap.",
+            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"]}}},"required":["path","edits"]}"#,
+        },
+        ToolSpec {
+            name: "bash",
+            description: "Run a shell command in the working folder and return its output. It is stopped after ${COMMAND_LIMIT_NS / 1_000_000_000} seconds.",
+            schema: r#"{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}"#,
+        },
+        ToolSpec {
+            name: "grep",
+            description: "Search file contents for a regular expression, line by line. Skips what .gitignore names. Prefer it to grep or rg in bash.",
+            schema: r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"File or folder, the working folder by default"},"glob":{"type":"string","description":"Only files like this, such as *.ts"},"ignoreCase":{"type":"boolean"},"limit":{"type":"integer"}},"required":["pattern"]}"#,
+        },
+        ToolSpec {
+            name: "find",
+            description: "List files and folders whose name or path matches a glob such as *.ts or src/**/test_*. Skips what .gitignore names. Prefer it to find or ls in bash.",
+            schema: r#"{"type":"object","properties":{"glob":{"type":"string"},"path":{"type":"string","description":"Folder, the working folder by default"},"limit":{"type":"integer"}},"required":["glob"]}"#,
+        },
+    ]
+}
+
+/// The tools of the main agent, which can also run other agents.
+pub fn lead_tools() -> Vec<ToolSpec> {
+    let out = file_tools()
+    out.push(ToolSpec {
+        name: "start_agents",
+        description: "Start agents that work at the same time as you, each with your tools except the ones for agents. They share your working folder but see only their task, so put everything they need in it. Returns their ids at once.",
+        schema: r#"{"type":"object","properties":{"agents":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","description":"A few words"},"task":{"type":"string"}},"required":["name","task"]}}},"required":["agents"]}"#,
+    })
+    out.push(ToolSpec {
+        name: "wait_agents",
+        description: "Wait until agents finish and return their final replies. Without ids, waits for every agent whose reply you have not seen. Agents still running when you end your turn are stopped.",
+        schema: r#"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"integer"}}}}"#,
+    })
+    out.push(ToolSpec {
+        name: "stop_agents",
+        description: "Stop agents and their commands.",
+        schema: r#"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"integer"}}},"required":["ids"]}"#,
+    })
+    out
+}
+
+/// Takes the place of the app's own `subagent`, which starts a whole process for each agent.
+pub fn subagent_tool(most: u64) -> ToolSpec {
+    ToolSpec {
+        name: "subagent",
+        description: "Run one agent on a focused task, wait for it and get its report. It sees only the prompt. Several calls in one reply run at the same time. These agents are light: up to $most can run at once, and a lower limit that you were told of is for heavier ones. For more than a few, use start_agents.",
+        schema: r#"{"type":"object","properties":{"title":{"type":"string","description":"A few words"},"prompt":{"type":"string"},"mode":{"type":"string","enum":["read","write"],"description":"read, the default, changes no files"},"done_when":{"type":"string","description":"How the agent knows that it is done"}},"required":["prompt"]}"#,
+    }
+}
+
+pub fn tool_of(call: ToolCall) -> Tool {
+    let input = std.json.Cursor.new(call.input)
+    try {
+        match call.name {
+            "read" => Tool.Read { path: input.field("path")?.as_str()?, offset: input.u64_or("offset", 1)?, limit: input.u64_or("limit", std.u64.MAX)? },
+            "write" => Tool.Write { path: input.field("path")?.as_str()?, content: input.field("content")?.as_str()? },
+            "edit" => {
+                let changes: Vec<Change> = []
+                let edits = input.field("edits")?
+                while edits.next_elem()? is .Some(edit) {
+                    changes.push(Change { old: edit.field("oldText")?.as_str()?, new: edit.field("newText")?.as_str()? })
+                }
+                Tool.Edit { path: input.field("path")?.as_str()?, changes }
+            },
+            "bash" => Tool.Bash { command: input.field("command")?.as_str()? },
+            "grep" => {
+                let pattern = input.field("pattern")?.as_str()?
+                if pattern.is_empty() { return Tool.Bad { why: "the pattern for grep is empty" } }
+                let any_case = if input.opt_field("ignoreCase")? is .Some(any) { any.as_bool()? } else { false }
+                Tool.Search { pattern, path: input.str_or("path", "")?, glob: input.str_or("glob", "")?, any_case, limit: input.u64_or("limit", 0)? }
+            },
+            "find" => Tool.Search { pattern: "", path: input.str_or("path", "")?, glob: input.field("glob")?.as_str()?, any_case: false, limit: input.u64_or("limit", 0)? },
+            "start_agents" => {
+                let tasks: Vec<Task> = []
+                let agents = input.field("agents")?
+                while agents.next_elem()? is .Some(agent) {
+                    tasks.push(Task { name: agent.str_or("name", "")?, task: agent.field("task")?.as_str()? })
+                }
+                Tool.StartAgents { tasks }
+            },
+            "wait_agents" => Tool.WaitAgents { ids: ids_in(input)? },
+            "stop_agents" => Tool.StopAgents { ids: ids_in(input)? },
+            "subagent" => {
+                let task = input.field("prompt")?.as_str()?
+                let title = input.str_or("title", "")?
+                let done_when = input.str_or("done_when", "")?
+                let reads_only = input.str_or("mode", "read")? != "write"
+                let name = if title.trim().is_empty() { shortened(one_line(task)) } else { title }
+                if !done_when.is_empty() { task.push("\n\nYou are done when: $done_when") }
+                if reads_only { task.push("\n\nOnly look and report. Change no files, also not with commands.") }
+                Tool.Subagent { task: Task { name, task }, reads_only }
+            },
+            _ => Tool.Bad { why: "there is no tool named ${call.name}" },
+        }
+    } catch {
+        std.json.Bad { .. } => Tool.Bad { why: "the input for ${call.name} does not match its schema" },
+    }
+}
+
+priv const ONE_LINE: u64 = 200
+priv const SHORT: u64 = 40
+
+/// `text` on one line that is not too long.
+pub fn one_line(text: str) -> str {
+    let words: Vec<str> = []
+    for word in text.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+    let out = std.text.join(words, " ")
+    if out.len() <= ONE_LINE { out } else { "${out[0..out.floor_char_boundary(ONE_LINE)]}..." }
+}
+
+/// The start of a line, for places with little room.
+pub fn shortened(line: str) -> str { if line.len() <= SHORT { line.clone() } else { "${line[0..line.floor_char_boundary(SHORT)].trim()}..." } }
+
+priv fn ids_in(input: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
+    let out: Vec<u64> = []
+    let .Some(ids) = input.opt_field("ids")? else { return out }
+    while ids.next_elem()? is .Some(id) { out.push(id.as_u64()?) }
+    out
+}
+
+/// Where `path` is for an agent that works in `folder`.
+pub fn within(folder: str, path: str) -> str { if path.is_empty() || path == "." { folder.clone() } else { std.path.join(folder, path) } }
+
+pub fn failed(why: str) -> ToolResult { ToolResult { text: "Error: $why", error: true } }
+
+/// `text` cut to `MAX_OUTPUT` bytes, with a note when it was longer.
+pub fn cut(text: str) -> str {
+    if text.len() <= MAX_OUTPUT { return text.clone() }
+    "${text[0..text.floor_char_boundary(MAX_OUTPUT)]}\n[cut at $MAX_OUTPUT of ${text.len()} bytes]"
+}
+
+pub fn read_file(mut disk: Disk, folder: str, path: str, offset: u64, limit: u64) -> ToolResult needs { std.sys.Fs } {
+    try {
+        let size = std.sys.Fs.stat(within(folder, path))?.len
+        if size > MAX_READ { return failed("$path has $size bytes; use bash to read a part of it") }
+        disk.read += size
+        let text = std.sys.decode_utf8_lossy(std.sys.Fs.read(within(folder, path))?)
+        if offset <= 1 && limit == std.u64.MAX { return ToolResult { text: cut(text) } }
+        let lines = text.split("\n")
+        let from = std.num.min(std.num.max(offset, 1) - 1, lines.len())
+        let to = from + std.num.min(limit, lines.len() - from)
+        ToolResult { text: cut(std.text.join(lines.slice(from, to), "\n")) }
+    } catch { e => failed("$e") }
+}
+
+/// Replaces `path` in one step, so nobody sees half a file. A file that exists keeps its permissions, and a link stays a
+/// link. It does not make the disk flush its cache, which would hold up every agent: only a power cut could undo a write.
+///
+/// `mode` is for new files, in the Unix way.
+pub fn save(path: str, text: str, mode: u32 = 438) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let real = std.sys.Fs.resolve(path)?
+    let bytes = std.bytes.of_str(text)
+    std.os.replace_file_bytes_with_mode(std.bytes.of_str(real).view_of(), bytes.view_of(), std.os.Durability.RenameOnly, mode) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+}
+
+pub fn write_file(mut disk: Disk, folder: str, path: str, content: str) -> ToolResult needs { std.sys.Fs, std.os.Libc } {
+    try {
+        let real = within(folder, path)
+        std.sys.Fs.make_dir_all(std.path.parent(real) ?? "/")?
+        save(real, content)?
+        disk.written += content.len()
+        ToolResult { text: "Wrote ${content.len()} bytes to $path" }
+    } catch { e => failed("$e") }
+}
+
+pub fn edit_file(mut disk: Disk, folder: str, path: str, changes: Vec<Change>) -> ToolResult needs { std.sys.Fs, std.os.Libc } {
+    let before: str = try { std.sys.Fs.read_text(within(folder, path))? } catch {
+        std.Malformed { .. } => return failed("$path is not a text file"),
+        std.sys.IoError { kind, .. } => return failed("could not read $path: $kind"),
+    }
+    disk.read += before.len()
+    let after: str = match (try apply_changes(before, changes)) {
+        .Ok(text) => text,
+        .Err(e) => return failed("${e.why}; $path was not changed"),
+    }
+    try {
+        save(within(folder, path), after)?
+        disk.written += after.len()
+        ToolResult { text: "Made ${changes.len()} edits in $path" }
+    } catch { e => failed("$e") }
+}
+
+priv struct EditRefused { why: str }
+
+/// Every change is matched against `before`, so their order does not matter.
+priv fn apply_changes(before: str, changes: Vec<Change>) -> str fails { EditRefused } {
+    if changes.is_empty() { fail EditRefused { why: "edits is empty" } }
+    let windows = before.contains("\r\n")
+    let spots: Vec<(u64, u64)> = []
+    for i in 0..changes.len() {
+        let old = to_endings(changes[i].old, windows)
+        if old.is_empty() { fail EditRefused { why: "oldText of edit ${i + 1} is empty" } }
+        let at = before.find(old) catch { NotFound { .. } => fail EditRefused { why: "oldText of edit ${i + 1} was not found" } }
+        if (try before.find_from(old, at + 1)) is .Ok(_) {
+            fail EditRefused { why: "oldText of edit ${i + 1} occurs more than once" }
+        }
+        spots.push((at, i))
+    }
+    spots.sort_by_key { spot => spot.0 }
+    let out = ""
+    let done: u64 = 0
+    for (at, i) in spots {
+        if at < done { fail EditRefused { why: "edits overlap" } }
+        out.push(before[done..at])
+        out.push(to_endings(changes[i].new, windows))
+        done = at + to_endings(changes[i].old, windows).len()
+    }
+    out.push(before[done..before.len()])
+    out
+}
+
+/// Models write `\n`. In a file that uses `\r\n`, their text gets the file's line endings.
+priv fn to_endings(text: str, windows: bool) -> str {
+    if windows && !text.contains("\r\n") { text.replace("\n", "\r\n") } else { text.clone() }
+}
+
+/// What a change or a new file does, line by line: `+` for added lines, `-` for removed ones. Lines that stay are left out.
+pub fn diff_of(tool: Tool) -> str {
+    let out: Vec<str> = []
+    if tool is Tool.Write { content, .. } { for line in content.trim_end().split("\n") { out.push("+$line") } }
+    if tool is Tool.Edit { changes, .. } {
+        for c in changes {
+            let old = c.old.split("\n")
+            let new = c.new.split("\n")
+            let same: u64 = 0
+            while same < old.len() && same < new.len() && old[same] == new[same] { same += 1 }
+            let end: u64 = 0
+            while end < old.len() - same && end < new.len() - same && old[old.len() - 1 - end] == new[new.len() - 1 - end] { end += 1 }
+            if !out.is_empty() { out.push(" ...") }
+            for i in same..old.len() - end { out.push("-${old[i]}") }
+            for i in same..new.len() - end { out.push("+${new[i]}") }
+        }
+    }
+    std.text.join(out, "\n")
+}

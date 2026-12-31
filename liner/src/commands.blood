@@ -1,0 +1,146 @@
+/// The pool that limits how many shell commands run at once.
+namespace liner
+
+pub const COMMAND_LIMIT_NS: u64 = 600_000_000_000
+
+/// A shell command waiting for a free slot, or running in one.
+pub struct Job {
+    pub agent: u64,
+    pub call: u64,
+    pub command: str,
+    /// Where it runs.
+    pub folder: str,
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv dropped: u64 = 0,
+    priv started_ns: u64 = 0,
+}
+
+pub fn Job.new(agent: u64, call: u64, folder: str, command: str) -> Job { Job { agent, call, command: command.clone(), folder: folder.clone() } }
+
+pub struct Finished {
+    pub agent: u64,
+    pub call: u64,
+    pub command: str,
+    pub result: ToolResult,
+}
+
+/// Up to `limit` running commands, polled from the event loop.
+pub linear struct CommandPool {
+    pub busy: u64,
+    priv limit: u64,
+    priv children: Vec<Option<std.sys.IoChild>>,
+    priv jobs: Vec<Option<Job>>,
+    priv early: Vec<Finished>,
+}
+
+pub fn CommandPool.new(limit: u64) -> CommandPool {
+    let children = Vec.new_linear<Option<std.sys.IoChild>>()
+    let jobs: Vec<Option<Job>> = []
+    for _ in 0..limit {
+        children.push_linear(.None)
+        jobs.push(.None)
+    }
+    CommandPool { busy: 0, limit, children: move children, jobs: move jobs, early: [] }
+}
+
+priv fn put_child(mut slot: Option<std.sys.IoChild>, move child: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace<Option<std.sys.IoChild>>(mut slot, .Some(move child))
+    if move old is .Some(stale) { stale.abort() }
+}
+
+/// Starts queued commands while there are free slots.
+pub fn CommandPool.start_waiting(mut p: CommandPool, mut waiting: Vec<Job>)
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock }
+{
+    for slot in 0..p.limit {
+        if p.jobs[slot] is .Some(_) { continue }
+        if waiting.is_empty() { return }
+        let job = waiting.remove(0) catch { NotFound { .. } => return }
+        let options = std.sys.SpawnOptions.piped()
+        options.stdin = std.sys.StdinMode.Null
+        options.stderr = std.sys.Stream.MergeStdout
+        let command = std.sys.shell_command(job.command)
+        command.cwd = job.folder.clone()
+        match (try std.sys.spawn_io(command, options)) {
+            .Ok(child) => {
+                job.started_ns = std.sys.Clock.now()
+                put_child(mut p.children[slot], move child)
+                p.jobs[slot] = .Some(move job)
+                p.busy += 1
+            },
+            .Err(e) => p.early.push(Finished { agent: job.agent, call: job.call, command: job.command.clone(), result: failed("$e") }),
+        }
+    }
+}
+
+/// Reads what running commands have printed and returns those that ended, without waiting.
+pub fn CommandPool.collect(mut p: CommandPool) -> Vec<Finished> needs { std.sys.Process, std.sys.Clock } {
+    let done = std.mem.take(mut p.early)
+    for slot in 0..p.limit {
+        let held = std.mem.replace<Option<std.sys.IoChild>>(mut p.children[slot], .None)
+        let .Some(child) = move held else { continue }
+        let job = std.mem.replace<Option<Job>>(mut p.jobs[slot], .None) ?? Job { agent: 0, call: 0, command: "", folder: "" }
+        let ended = drain(mut child, mut job)
+        let expired = std.sys.Clock.now() - job.started_ns > COMMAND_LIMIT_NS
+        if !ended && !expired {
+            put_child(mut p.children[slot], move child)
+            p.jobs[slot] = .Some(move job)
+            continue
+        }
+        p.busy -= 1
+        let text = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move job.out))
+        if job.dropped > 0 { text.push("\n[cut: ${job.dropped} more bytes]") }
+        let error = true
+        if expired && !ended {
+            child.abort()
+            text.push("\n[stopped after ${COMMAND_LIMIT_NS / 1_000_000_000} s]")
+        } else {
+            match (try child.close_exit()) {
+                .Ok(std.sys.Exit.Code { code }) => {
+                    error = code != 0
+                    if error { text.push("\n[exit code $code]") }
+                },
+                .Ok(exit) => text.push("\n[ended by $exit]"),
+                .Err(e) => text.push("\n[error: $e]"),
+            }
+        }
+        done.push(Finished { agent: job.agent, call: job.call, command: job.command.clone(), result: ToolResult { text: move text, error } })
+    }
+    done
+}
+
+/// Keeps the first `MAX_OUTPUT` printed bytes and counts the rest. Returns whether output ended.
+priv fn drain(mut child: std.sys.IoChild, mut job: Job) -> bool {
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let got = child.read_stdout_within(mut chunk, 0) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return false,
+            _ => return true,
+        }
+        if got == 0 { return true }
+        let keep = std.num.min(MAX_OUTPUT - job.out.len(), got)
+        job.out.push_bytes(chunk.view_of()[0..keep])
+        job.dropped += got - keep
+    }
+}
+
+/// Ends `agent`'s running commands.
+pub fn CommandPool.cancel(mut p: CommandPool, agent: u64) needs { std.sys.Process } {
+    for slot in 0..p.limit {
+        let mine = if p.jobs[slot] is .Some(job) { job.agent == agent } else { false }
+        if !mine { continue }
+        p.jobs[slot] = .None
+        p.busy -= 1
+        let held = std.mem.replace<Option<std.sys.IoChild>>(mut p.children[slot], .None)
+        if move held is .Some(child) { child.abort() }
+    }
+}
+
+/// Ends every command that is still running.
+pub fn CommandPool.stop(move p: CommandPool) needs { std.sys.Process } {
+    let CommandPool { children, .. } = move p
+    Vec.drain_with<Option<std.sys.IoChild>>(move children) { move held =>
+        if move held is .Some(child) { child.abort() }
+    }
+}

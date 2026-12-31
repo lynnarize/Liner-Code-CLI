@@ -1,0 +1,1025 @@
+/// The terminal interface: the chat, the list of agents, the message editor and its commands.
+namespace liner
+
+/// How long a key press may wait while agents work.
+priv const BUSY_WAIT_NS: u64 = 30_000_000
+/// The shortest time between two drawings of the screen, since streams change it far more often than anyone can see.
+priv const FRAME_NS: u64 = 50_000_000
+/// A question can't be answered this soon after it appears, since the key was meant for something else.
+priv const READ_FIRST_NS: u64 = 400_000_000
+priv const AGENT_LIST_WIDTH: u16 = 38
+priv const MAX_EDITOR_LINES: u64 = 8
+priv const MAX_MENU_LINES: u64 = 8
+
+/// A line of a menu.
+priv struct Item {
+    value: str,
+    label: str,
+    note: str,
+}
+
+priv fn item(value: str, note: str) -> Item { Item { value: value.clone(), label: value.clone(), note: note.clone() } }
+
+/// What the menu chooses, when it does not follow the editor.
+@derive(Copy, Eq)
+priv enum Picking { Nothing, LeadModel, AgentModel, Effort, Service, Login, Session }
+
+@derive(Copy, Eq)
+priv enum After { GoOn, Quit }
+
+/// The question on screen.
+@derive(Copy)
+priv struct Shown {
+    number: u64 = 0,
+    /// When it can be answered.
+    from_ns: u64 = 0,
+}
+
+pub struct App {
+    pub transcript: Transcript = Transcript {},
+    pub editor: tui.TextInputState = tui.TextInputState.multiline(),
+    priv settings: Settings,
+    priv extras: Extras,
+    priv picking: Picking = Picking.Nothing,
+    /// Everything there is to pick from.
+    priv options: Vec<Item> = [],
+    /// What the menu above the editor offers now.
+    priv menu: Vec<Item> = [],
+    /// Which line of the menu is chosen.
+    priv chosen: u64 = 0,
+    /// Lines of chat on the last drawn screen.
+    priv chat_height: u64 = 10,
+    priv shown: Shown = Shown {},
+    /// The question on screen, and how many lines of it fit.
+    priv question: Transcript = Transcript {},
+    priv question_height: u64 = 0,
+    /// The chat's entries for the tool calls of the main agent's current reply.
+    priv calls: Vec<u64> = [],
+    /// What the person sent, and which of it the editor shows. At the end, it shows something new.
+    priv history: Vec<str> = [],
+    priv recalled: u64 = 0,
+    /// The files to complete `@` with, once needed.
+    priv files: Option<Vec<str>> = .None,
+    /// The service whose key is being typed, and the key so far.
+    priv key_for: Option<Provider> = .None,
+    priv key: str = "",
+    /// Text on its way to the clipboard.
+    priv clip: str = "",
+}
+
+priv fn commands() -> Vec<Item> {
+    [
+        item("/model", "choose the model"),
+        item("/agent-model", "choose another model for the agents it starts"),
+        item("/effort", "choose how hard the models think"),
+        item("/show", "show an agent's last words: /show 3"),
+        item("/stop", "stop an agent, or everything: /stop 3"),
+        item("/ask", "ask before commands, or stop asking: /ask on, /ask off"),
+        item("/new", "start a new conversation"),
+        item("/resume", "go on with an earlier conversation"),
+        item("/name", "name this conversation: /name fix the login"),
+        item("/compact", "shorten this conversation now"),
+        item("/copy", "copy the last answer"),
+        item("/export", "save this conversation as Markdown: /export notes.md"),
+        item("/session", "show this conversation's file, size and tokens"),
+        item("/provider", "start a new conversation with another service"),
+        item("/login", "save an API key"),
+        item("/logout", "forget a saved API key: /logout fireworks"),
+        item("/help", "show the keys and commands"),
+        item("/quit", "leave Liner Code Cli"),
+    ]
+}
+
+priv const HELP: str = "Enter sends, Alt+Enter or Ctrl+J starts a new line.
+Up and Down recall your messages. Page Up and Page Down scroll the chat.
+Ctrl+O shows all of every output and change, or only a few lines.
+Esc stops the agents. Ctrl+C clears the message, then stops the agents, then quits.
+@ finds a file to mention. !command runs a command of yours and tells the agent what it printed. !!command only runs it.
+A message sent while the main agent works reaches it with its next request.
+/ lists the commands, your skills and your saved prompts.
+Agents ask before they run a command, or change a file outside this folder or in .git."
+
+/// Files that `@` offers at most, and how long looking for them may take.
+priv const MAX_FILES: u64 = 20_000
+priv const FILES_NS: u64 = 300_000_000
+priv const MAX_SESSIONS: u64 = 50
+
+pub fn App.new(settings: Settings, extras: Extras) -> App { App { settings: settings.clone(), extras: extras.clone() } }
+
+/// Shows a saved conversation.
+pub fn App.replay(mut a: App, saved: Saved) {
+    let entries: Map<str, u64> = Map.new()
+    for message in saved.shown {
+        for part in parts_in(message) ?? [] {
+            match part {
+                Part.User { text } => {
+                    if text.starts_with(OWN_COMMAND) {
+                        let entry = a.transcript.add_call("you ran a command")
+                        a.transcript.attach(entry, text[OWN_COMMAND.len()..text.len()].trim(), false)
+                    } else { a.transcript.add(Kind.User, short_form(text)) }
+                },
+                Part.Model { text } => a.transcript.add(Kind.Model, text),
+                Part.Call { call } => {
+                    let tool = tool_of(call)
+                    // Another app may have offered tools that this chat does not have.
+                    let entry = a.transcript.add_call(if tool is Tool.Bad { .. } { call.name.clone() } else { headline(tool) })
+                    a.transcript.attach(entry, diff_of(tool), true)
+                    if diff_of(tool).is_empty() { entries.insert(call.id.clone(), entry) }
+                },
+                Part.Result { id, result } => {
+                    let .Some(entry) = entries.lookup(id) else { continue }
+                    if result.error || shows_result(a.transcript.text_of(entry)) { a.transcript.attach(entry, result.text, false) }
+                },
+            }
+        }
+    }
+    for text in saved.said { a.history.push(short_form(text)) }
+    a.recalled = a.history.len()
+}
+
+/// Whether a call with this headline is one whose result the chat shows.
+priv fn shows_result(headline: str) -> bool { headline.starts_with("bash: ") || headline.starts_with("grep ") || headline.starts_with("find ") }
+
+/// Moves what happened into the chat. Returns whether anything did.
+priv fn App.take_notes(mut a: App, mut s: Swarm) -> bool {
+    let notes = s.take_notes()
+    for note in notes {
+        match note {
+            Note.Text { text } => a.transcript.stream(text),
+            Note.Did { text } => a.transcript.add(Kind.Did, text),
+            Note.Call { at, tool, change, .. } => {
+                if at == 0 { a.calls.clear() }
+                let entry = a.transcript.add_call(headline(tool))
+                a.transcript.attach(entry, change, true)
+                a.calls.push(entry)
+            },
+            Note.Result { at, shown, .. } => if at < a.calls.len() { a.transcript.attach(a.calls[at], shown, false) },
+            Note.Own { command, output } => {
+                let entry = a.transcript.add_call("you ran: $command")
+                a.transcript.attach(entry, output, false)
+            },
+            // The list shows how agents do. The chat only mentions those that went wrong.
+            Note.Agent { .. } => (),
+            Note.Trouble { text } => a.transcript.add(Kind.Trouble, text),
+        }
+    }
+    !notes.is_empty()
+}
+
+/// Puts the oldest question on screen.
+priv fn App.show_question(mut a: App, s: Swarm) needs { std.sys.Clock } {
+    if s.questions.is_empty() || s.questions[0].number == a.shown.number { return }
+    let q = s.questions[0].clone()
+    let agent = s.agents[q.agent].clone()
+    let who = if q.agent == 0 { "The main agent" } else { "Agent ${agent.id} (${agent.name})" }
+    match q.tool {
+        Tool.Bash { command } => a.question.ask("$who wants to run:", command),
+        Tool.Write { path, content } => a.question.ask("$who wants to write a file outside this folder, or one of Git's:", "$path\n\n$content"),
+        Tool.Edit { path, changes } => {
+            let detail = path.clone()
+            for c in changes { detail.push("\n\nreplace:\n${c.old}\nwith:\n${c.new}") }
+            a.question.ask("$who wants to change a file outside this folder, or one of Git's:", detail)
+        },
+        _ => (),
+    }
+    a.chosen = 0
+    a.question_height = 0
+    a.shown = Shown { number: q.number, from_ns: std.sys.Clock.now() + READ_FIRST_NS }
+}
+
+priv fn answers(q: Question) -> Vec<(Answer, Item)> {
+    let out: Vec<(Answer, Item)> = [(Answer.Yes, item("Yes", "just this once"))]
+    if q.tool is Tool.Bash { command } {
+        if programs_of(command) is .Some(programs) {
+            out.push((Answer.YesToPrograms, item("Yes to ${std.text.join(programs, ", ")}", "don't ask about ${if programs.len() == 1 { "it" } else { "them" }} again until you quit")))
+        }
+    }
+    out.push((Answer.YesToAll, item("Yes to everything", "stop asking until you quit")))
+    out.push((Answer.No, item("No", "the agent goes on without it")))
+    out
+}
+
+/// Whether the menu shows the answers to a question. A message being typed comes first.
+priv fn App.is_asking(a: App, s: Swarm) -> bool {
+    a.picking == Picking.Nothing && a.key_for.is_none() && a.editor.is_empty() && !s.questions.is_empty() && s.questions[0].number == a.shown.number
+}
+
+/// Where the `@name` that is being typed begins, if there is one.
+priv fn App.mention(a: App) -> Option<u64> {
+    let text = a.editor.text()
+    let caret = std.num.min(a.editor.caret(), text.len())
+    let from = caret
+    while from > 0 && text.byte(from - 1) != ' ' && text.byte(from - 1) != '\n' { from -= 1 }
+    if from < caret && text.byte(from) == '@' { .Some(from) } else { .None }
+}
+
+/// Works out what the menu offers.
+priv fn App.update_menu(mut a: App, s: Swarm) needs { std.sys.Host } {
+    a.menu = []
+    if a.key_for.is_some() { return }
+    let text = a.editor.text().clone()
+    if a.picking != Picking.Nothing {
+        let wanted = std.text.ascii_lower_str(text.trim())
+        for i in a.options { if std.text.ascii_lower_str("${i.label} ${i.note}").contains(wanted) { a.menu.push(i.clone()) } }
+    } else if a.is_asking(s) {
+        for (_, i) in answers(s.questions[0]) { a.menu.push(i.clone()) }
+    } else if text.starts_with("/") && !text.contains(" ") && !text.contains("\n") {
+        for i in commands() { if i.value.starts_with(text) { a.menu.push(i.clone()) } }
+        for t in a.extras.templates { if "/${t.name}".starts_with(text) { a.menu.push(item("/${t.name}", t.description)) } }
+        for k in a.extras.skills { if "/skill:${k.name}".starts_with(text) { a.menu.push(item("/skill:${k.name}", k.description)) } }
+    } else if a.mention() is .Some(from) {
+        if a.files.is_none() { a.files = .Some(files_in(s.folder)) }
+        let query = text[from + 1..std.num.min(a.editor.caret(), text.len())].clone()
+        let files = a.files ?? []
+        let ranked = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
+        if query.is_empty() {
+            for file in files.slice(0, std.num.min(files.len(), MAX_MENU_LINES)) { a.menu.push(item(file, "")) }
+        } else {
+            for found in ranked.rank_lines(query, files.slice(0, files.len()), MAX_MENU_LINES, fuzzy.QueryMode.Fuzzy) { a.menu.push(item(files[found.index], "")) }
+        }
+    } else { a.files = .None }
+    a.chosen = if a.menu.is_empty() { 0 } else { std.num.min(a.chosen, a.menu.len() - 1) }
+}
+
+/// The files and folders under `folder` that Git would not ignore.
+priv fn files_in(folder: str) -> Vec<str> needs { std.sys.Host } {
+    let out: Vec<str> = []
+    let options = walk.Options.from_strs([folder.clone()])
+    options.hidden = true
+    let found = walk.Walk.new(move options)
+    let until = std.sys.Clock.now() + FILES_NS
+    while out.len() < MAX_FILES && std.sys.Clock.now() < until {
+        let .Some(entry) = found.next() else { break }
+        let rel = entry.rel.to_str_lossy()
+        if !rel.is_empty() { out.push(if entry.kind == std.sys.FileKind.Dir { "$rel/" } else { rel }) }
+    }
+    out
+}
+
+// Input
+
+priv fn App.on_event(mut a: App, mut s: Swarm, event: terminal.Event, received: [u8]) -> After
+    needs { std.sys.Host, tls.Tls, std.os.Libc, http.HostLookup }
+{
+    match event {
+        .Paste { span, .. } => {
+            let from = span.off.to_u64()
+            let pasted = std.sys.decode_utf8_lossy(received[from..from + span.len.to_u64()].to_vec())
+            if a.key_for.is_some() { a.key.push(pasted.trim()) } else { let _ = a.editor.paste(pasted) }
+            After.GoOn
+        },
+        .Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { After.GoOn } else { a.on_key(mut s, event, code, mods, kind) },
+        _ => After.GoOn,
+    }
+}
+
+priv fn App.on_key(mut a: App, mut s: Swarm, event: terminal.Event, code: u32, mods: u8, kind: u8) -> After
+    needs { std.sys.Host, tls.Tls, std.os.Libc, http.HostLookup }
+{
+    if a.key_for.is_some() {
+        a.on_key_letter(mut s, event, code)
+        return After.GoOn
+    }
+    if tui.matches_chord(tui.chord('o', terminal.MOD_CTRL), event) {
+        a.transcript.toggle_fold()
+        return After.GoOn
+    }
+    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), event) {
+        if a.picking != Picking.Nothing {
+            a.stop_picking()
+            return After.GoOn
+        }
+        if !a.editor.is_empty() {
+            a.editor.clear()
+            return After.GoOn
+        }
+        if !s.is_active() { return After.Quit }
+        a.interrupt(mut s)
+        return After.GoOn
+    }
+    if tui.matches_chord(tui.chord('d', terminal.MOD_CTRL), event) && a.editor.is_empty() { return After.Quit }
+    if code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN {
+        let up = code == terminal.KEY_PAGE_UP
+        if a.is_asking(s) && a.question.height() > a.question_height {
+            a.question.scroll(up, std.num.max(a.question_height / 2, 1), a.question_height)
+        } else { a.transcript.scroll(up, std.num.max(a.chat_height / 2, 1), a.chat_height) }
+        return After.GoOn
+    }
+    if code == terminal.KEY_ESCAPE {
+        if a.picking != Picking.Nothing {
+            a.stop_picking()
+        } else if s.is_active() {
+            a.interrupt(mut s)
+        } else if !a.menu.is_empty() { a.editor.clear() }
+        return After.GoOn
+    }
+    if !a.menu.is_empty() {
+        let last = a.menu.len() - 1
+        if code == terminal.KEY_UP {
+            a.chosen = if a.chosen == 0 { last } else { a.chosen - 1 }
+            return After.GoOn
+        }
+        if code == terminal.KEY_DOWN {
+            a.chosen = if a.chosen >= last { 0 } else { a.chosen + 1 }
+            return After.GoOn
+        }
+        if a.is_asking(s) && code == terminal.KEY_ENTER {
+            if kind == terminal.KEY_REPEAT || std.sys.Clock.now() < a.shown.from_ns { return After.GoOn }
+            let (answer, choice) = answers(s.questions[0])[a.chosen].clone()
+            a.chosen = 0
+            let q = s.questions[0].clone()
+            let who = if q.agent == 0 { "the main agent" } else { "agent ${s.agents[q.agent].id}" }
+            a.transcript.add(Kind.Did, "you said \"${choice.value}\" to $who: ${headline(q.tool)}")
+            s.answer(answer)
+            return After.GoOn
+        }
+        if !a.is_asking(s) && (code == terminal.KEY_TAB || (code == terminal.KEY_ENTER && mods == 0)) {
+            let value = a.menu[a.chosen].value.clone()
+            a.chosen = 0
+            if a.picking != Picking.Nothing {
+                a.pick(mut s, value)
+                return After.GoOn
+            }
+            if a.mention() is .Some(from) {
+                // A folder stays open, to go on inside it.
+                let end = if value.ends_with("/") { "" } else { " " }
+                let _ = a.editor.replace_range(from, a.editor.caret(), "@$value$end")
+                return After.GoOn
+            }
+            if code == terminal.KEY_TAB {
+                a.editor.set_text("$value ")
+                return After.GoOn
+            }
+            a.editor.clear()
+            a.remember(value)
+            return a.run_command(mut s, value)
+        }
+    }
+    if a.picking != Picking.Nothing && code == terminal.KEY_ENTER {
+        // Any model id works, not only those in the menu.
+        let typed = a.editor.text().trim().clone()
+        if !typed.is_empty() && (a.picking == Picking.LeadModel || a.picking == Picking.AgentModel) { a.pick(mut s, typed) }
+        return After.GoOn
+    }
+    if (code == terminal.KEY_UP || code == terminal.KEY_DOWN) && a.editor.line_count() <= 1 && a.picking == Picking.Nothing {
+        a.recall(code == terminal.KEY_UP)
+        return After.GoOn
+    }
+    let action = a.editor.handle_key(tui.KeyEvent { code, mods, kind })
+    if action is .Changed { a.chosen = 0 }
+    if !(action is .Submit) { return After.GoOn }
+    let text = a.editor.text().trim().clone()
+    if text.is_empty() { return After.GoOn }
+    a.editor.clear()
+    a.transcript.above = 0
+    // A second Enter must not answer a question by accident.
+    a.shown.from_ns = std.sys.Clock.now() + READ_FIRST_NS
+    a.remember(text)
+    if text.starts_with("/") && !text.contains("\n") { return a.run_command(mut s, text) }
+    if text.starts_with("!") {
+        let quiet = text.starts_with("!!")
+        let command = text[if quiet { 2 } else { 1 }..text.len()].trim().clone()
+        if !command.is_empty() { s.run_own(command, quiet) }
+        return After.GoOn
+    }
+    a.send(mut s, text)
+    After.GoOn
+}
+
+priv fn App.remember(mut a: App, text: str) {
+    if a.history.is_empty() || a.history[a.history.len() - 1] != text { a.history.push(text.clone()) }
+    a.recalled = a.history.len()
+}
+
+/// Puts an earlier or a later message in the editor.
+priv fn App.recall(mut a: App, back: bool) {
+    if back {
+        if a.recalled == 0 { return }
+        a.recalled -= 1
+    } else {
+        if a.recalled >= a.history.len() { return }
+        a.recalled += 1
+    }
+    a.editor.set_text(if a.recalled < a.history.len() { a.history[a.recalled].clone() } else { "" })
+}
+
+/// Gives the main agent a message of the person.
+pub fn App.send(mut a: App, mut s: Swarm, text: str) needs { std.sys.Host, tls.Tls, http.HostLookup } {
+    if !s.endpoint.trouble.is_empty() {
+        // The key or the network may have come since.
+        match (try connect(s.endpoint.provider)) {
+            .Ok(endpoint) => s.endpoint = endpoint,
+            .Err(e) => s.endpoint.trouble = e.why,
+        }
+    }
+    if !s.endpoint.trouble.is_empty() {
+        a.transcript.add(Kind.Trouble, if s.endpoint.key.is_empty() { "${s.endpoint.trouble}. Type /login to save one." } else { s.endpoint.trouble.clone() })
+        a.editor.set_text(text.clone())
+        return
+    }
+    a.transcript.add(Kind.User, short_form(text))
+    s.say(text)
+}
+
+/// Keys while an API key is typed. It is never shown, and never part of the conversation.
+priv fn App.on_key_letter(mut a: App, mut s: Swarm, event: terminal.Event, code: u32) needs { std.sys.Host, tls.Tls, std.os.Libc, http.HostLookup } {
+    if code == terminal.KEY_ESCAPE || tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), event) {
+        a.key_for = .None
+        a.key = ""
+        return
+    }
+    if code == terminal.KEY_BACKSPACE {
+        if !a.key.is_empty() { a.key = a.key[0..a.key.floor_char_boundary(a.key.len() - 1)].clone() }
+        return
+    }
+    if code > 32 && code < 127 {
+        a.key.push(std.text.from_scalar(code))
+        return
+    }
+    if code != terminal.KEY_ENTER || a.key.is_empty() { return }
+    let .Some(provider) = a.key_for.clone() else { return }
+    let key = a.key.clone()
+    a.key_for = .None
+    a.key = ""
+    if (try save_key(provider.name, key)) is .Err(e) {
+        a.transcript.add(Kind.Trouble, e.why)
+        return
+    }
+    a.transcript.add(Kind.Info, "Saved the key for ${provider.name}, in a file that only you can read.")
+    if provider.name != s.endpoint.provider.name && !s.is_new() {
+        a.transcript.add(Kind.Info, "/provider ${provider.name} starts a conversation with it.")
+        return
+    }
+    if provider.name != s.endpoint.provider.name { a.use_provider(mut s, provider) } else if (try connect(provider)) is .Ok(endpoint) { s.endpoint = endpoint }
+}
+
+priv fn App.interrupt(mut a: App, mut s: Swarm) needs { std.sys.Host, tls.Tls } {
+    let unsent = s.interrupt()
+    a.take_notes(mut s)
+    a.transcript.add(Kind.Info, "Stopped. Your next message continues from here.")
+    // Messages that never reached the model go back to the editor.
+    if !unsent.is_empty() && a.editor.is_empty() { a.editor.set_text(std.text.join(unsent, "\n")) }
+}
+
+priv fn App.stop_picking(mut a: App) {
+    a.picking = Picking.Nothing
+    a.options.clear()
+    a.editor.clear()
+    a.chosen = 0
+}
+
+priv fn App.start_picking(mut a: App, picking: Picking, move options: Vec<Item>) {
+    a.picking = picking
+    a.options = options
+    a.chosen = 0
+}
+
+/// What the next conversation would use.
+priv fn choice_of(s: Swarm) -> Choice {
+    Choice { provider: s.endpoint.provider.clone(), model: s.lead_model(), agent_model: s.agent_model(), effort: s.effort() }
+}
+
+/// Saves the choice in use as the one to begin with next time.
+priv fn App.save_choice(mut a: App, s: Swarm) needs { std.sys.Host, std.os.Libc } {
+    if (try save_choice(choice_of(s))) is .Err(e) { a.transcript.add(Kind.Trouble, e.why) }
+    a.settings = load_settings() ?? a.settings.clone()
+}
+
+/// Starts a new conversation with a service.
+priv fn App.use_provider(mut a: App, mut s: Swarm, provider: Provider) needs { std.sys.Host, tls.Tls, std.os.Libc, http.HostLookup } {
+    a.begin(mut s, choice_for(a.settings, provider))
+    a.save_choice(s)
+    a.transcript.add(Kind.Info, "New conversation with ${provider.name}, using ${short_name(s.lead_model())}.")
+}
+
+priv fn App.begin(mut a: App, mut s: Swarm, choice: Choice) needs { std.sys.Host, tls.Tls, http.HostLookup } {
+    // Files may have changed since the last conversation began.
+    a.extras = load_extras(s.folder)
+    try {
+        let endpoint = connect(choice.provider)?
+        s.begin(new_start(s.folder, choice, a.extras)?, endpoint)
+        a.transcript.clear()
+        a.calls.clear()
+    } catch {
+        Stop { why } => a.transcript.add(Kind.Trouble, why),
+        SessionError { why } => a.transcript.add(Kind.Trouble, why),
+    }
+}
+
+priv fn App.resume(mut a: App, mut s: Swarm, id: str) needs { std.sys.Host, tls.Tls, http.HostLookup } {
+    try {
+        let saved = load_session(session_folder(s.folder), id)?
+        let provider = provider_named(a.settings, saved.setup.provider)?
+        let endpoint = connect(provider)?
+        s.begin(saved_start(s.folder, saved, .None), endpoint)
+        a.transcript.clear()
+        a.calls.clear()
+        a.replay(saved)
+    } catch {
+        Stop { why } => a.transcript.add(Kind.Trouble, why),
+        SessionError { why } => a.transcript.add(Kind.Trouble, why),
+    }
+}
+
+priv fn App.pick(mut a: App, mut s: Swarm, value: str) needs { std.sys.Host, tls.Tls, std.os.Libc, http.HostLookup } {
+    let picking = a.picking
+    a.stop_picking()
+    match picking {
+        Picking.LeadModel => {
+            // Agents follow the main agent until they get a model of their own.
+            let both = s.agent_model() == s.lead_model()
+            s.set_lead_model(value)
+            if both { s.set_agent_model(value) }
+            a.transcript.add(Kind.Info, "Now using ${short_name(value)}.")
+            a.save_choice(s)
+        },
+        Picking.AgentModel => {
+            s.set_agent_model(value)
+            a.transcript.add(Kind.Info, "New agents now use ${short_name(value)}.")
+            a.save_choice(s)
+        },
+        Picking.Effort => {
+            s.set_effort(value)
+            a.transcript.add(Kind.Info, "The effort is now $value.")
+            a.save_choice(s)
+        },
+        Picking.Service | Picking.Login => {
+            let provider = provider_named(a.settings, value) catch {
+                e => {
+                    a.transcript.add(Kind.Trouble, e.why)
+                    return
+                },
+            }
+            if picking == Picking.Login { a.key_for = .Some(provider) } else { a.use_provider(mut s, provider) }
+        },
+        Picking.Session => a.resume(mut s, value),
+        Picking.Nothing => (),
+    }
+}
+
+priv fn models_of(s: Swarm) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for (id, note) in s.endpoint.provider.models { out.push(Item { value: id.clone(), label: short_name(id), note: note.clone() }) }
+    out
+}
+
+priv fn App.services(a: App) -> Vec<Item> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<Item> = []
+    for p in providers(a.settings) { out.push(item(p.name, if key_of(p).is_empty() { "no key yet" } else { "has a key" })) }
+    out
+}
+
+/// How long ago something was, in a word or two.
+priv fn age(ns: i64) -> str needs { std.sys.Clock } {
+    let minutes = std.num.max(std.sys.Clock.wall().ns - ns, 0) / 60_000_000_000
+    if minutes < 60 { "$minutes min ago" } else if minutes < 2880 { "${minutes / 60} h ago" } else { "${minutes / 1440} days ago" }
+}
+
+priv fn App.run_command(mut a: App, mut s: Swarm, text: str) -> After needs { std.sys.Host, tls.Tls, std.os.Libc, http.HostLookup } {
+    let space = text.find(" ") ?? text.len()
+    let name = text[0..space].clone()
+    let rest = text[space..text.len()].trim().clone()
+    let id: Option<u64> = try std.num.parse_u64(rest)
+    match name {
+        "/quit" => return After.Quit,
+        "/help" => a.transcript.add(Kind.Info, HELP),
+        "/model" => a.offer(mut s, Picking.LeadModel, models_of(s), rest),
+        "/agent-model" => a.offer(mut s, Picking.AgentModel, models_of(s), rest),
+        "/effort" => {
+            let levels: Vec<Item> = []
+            for e in s.endpoint.provider.efforts { levels.push(item(e, if e == s.effort() { "now" } else if e == "none" { "leave it to the model" } else { "" })) }
+            a.offer(mut s, Picking.Effort, levels, rest)
+        },
+        "/provider" => a.offer(mut s, Picking.Service, a.services(), rest),
+        "/login" => a.offer(mut s, Picking.Login, a.services(), rest),
+        "/logout" => {
+            let removed: Result<(), Stop> = try {
+                let provider = provider_named(a.settings, if rest.is_empty() { s.endpoint.provider.name } else { rest })?
+                save_key(provider.name, "")?
+                .Ok(())
+            } catch { e => .Err(e) }
+            match removed {
+                .Ok(_) => a.transcript.add(Kind.Info, "Forgot the saved key. This run goes on with it until you quit."),
+                .Err(e) => a.transcript.add(Kind.Trouble, e.why),
+            }
+        },
+        "/resume" => {
+            let options: Vec<Item> = []
+            for info in list_sessions(session_folder(s.folder), MAX_SESSIONS) {
+                if !rest.is_empty() && info.title == rest { rest = info.id.clone() }
+                if info.id != s.session.id { options.push(Item { value: info.id.clone(), label: first_words(info.title), note: age(info.used_ns) }) }
+            }
+            if options.is_empty() && rest.is_empty() { a.transcript.add(Kind.Info, "There is no other conversation in this folder.") } else { a.offer(mut s, Picking.Session, options, rest) }
+        },
+        "/name" => {
+            if rest.is_empty() {
+                a.transcript.add(Kind.Trouble, "say the name, such as /name fix the login")
+            } else {
+                match (try s.session.rename(rest)) {
+                    .Ok(_) => a.transcript.add(Kind.Info, "This conversation is now called \"$rest\"."),
+                    .Err(e) => a.transcript.add(Kind.Trouble, "could not save the name: $e"),
+                }
+            }
+        },
+        "/compact" => if !s.shorten() { a.transcript.add(Kind.Trouble, if s.is_busy() { "stop the agents first, with Esc" } else { "there is nothing to shorten yet" }) },
+        "/copy" => {
+            if a.transcript.latest.is_empty() {
+                a.transcript.add(Kind.Trouble, "there is no answer to copy yet")
+            } else {
+                a.clip = a.transcript.latest.clone()
+                a.transcript.add(Kind.Info, "Copied the last answer.")
+            }
+        },
+        "/export" => a.export(s, rest),
+        "/session" => {
+            let u = s.usage
+            a.transcript.add(Kind.Info, "File: ${if s.session.is_empty() { "none before the first message" } else { s.session.path.clone() }}
+Id: ${s.session.id}
+Service: ${s.endpoint.provider.name}, ${s.lead_model()}
+Length now: ${count_text(s.agents[0].tokens)} tokens
+Used by all agents since it opened: ${count_text(u.input)} in, ${count_text(u.cached)} cached, ${count_text(u.output)} out
+Disk, without what commands did: ${s.disk_use()}")
+        },
+        "/show" => {
+            let shown = if id is .Some(number) { s.outcome_of(number) } else { Option<str>.None }
+            if shown is .Some(outcome) {
+                a.transcript.add(Kind.Info, "Agent $rest: $outcome")
+            } else {
+                a.transcript.add(Kind.Trouble, "say which agent, such as /show 3")
+            }
+        },
+        "/stop" => {
+            if rest.is_empty() {
+                if s.is_active() { a.interrupt(mut s) }
+            } else if id is .Some(number) {
+                if !s.stop_agent(number) { a.transcript.add(Kind.Trouble, "there is no agent $rest") }
+            } else {
+                a.transcript.add(Kind.Trouble, "say which agent, such as /stop 3")
+            }
+        },
+        "/ask" => match rest {
+            "on" => {
+                s.guard.ask_again()
+                a.transcript.add(Kind.Info, "Agents ask before they run a command.")
+            },
+            "off" => {
+                s.guard.rule = Rule.Allow
+                s.release_allowed()
+                a.transcript.add(Kind.Info, "Agents run commands and change files anywhere without asking.")
+            },
+            _ => a.transcript.add(Kind.Trouble, "say /ask on or /ask off"),
+        },
+        "/new" => a.begin(mut s, choice_of(s)),
+        _ => a.use_extra(mut s, name, rest),
+    }
+    After.GoOn
+}
+
+/// Opens a menu, or takes what came with the command.
+priv fn App.offer(mut a: App, mut s: Swarm, picking: Picking, move options: Vec<Item>, rest: str) needs { std.sys.Host, tls.Tls, std.os.Libc, http.HostLookup } {
+    a.start_picking(picking, move options)
+    if !rest.is_empty() { a.pick(mut s, rest) }
+}
+
+/// Sends a skill or a saved prompt.
+priv fn App.use_extra(mut a: App, mut s: Swarm, name: str, words: str) needs { std.sys.Host, tls.Tls, http.HostLookup } {
+    for k in a.extras.skills {
+        if name != "/skill:${k.name}" { continue }
+        let found: Option<str> = try std.sys.Fs.read_text(k.path)
+        if found is .Some(text) { a.send(mut s, skill_message(k, text, words)) } else { a.transcript.add(Kind.Trouble, "could not read ${k.path}") }
+        return
+    }
+    for t in a.extras.templates {
+        if name != "/${t.name}" { continue }
+        let found: Option<str> = try std.sys.Fs.read_text(t.path)
+        if found is .Some(text) { a.send(mut s, fill(text, words)) } else { a.transcript.add(Kind.Trouble, "could not read ${t.path}") }
+        return
+    }
+    a.transcript.add(Kind.Trouble, "there is no command $name; /help lists them")
+}
+
+/// Writes the whole conversation to a file, also what was shortened since.
+priv fn App.export(mut a: App, s: Swarm, path: str) needs { std.sys.Host, std.os.Libc } {
+    if s.session.is_empty() {
+        a.transcript.add(Kind.Trouble, "there is nothing to save yet")
+        return
+    }
+    let to = if path.is_empty() { "liner-code-${s.session.id[0..13]}.md" } else { path.clone() }
+    if std.sys.Fs.exists(within(s.folder, to)) ?? false {
+        a.transcript.add(Kind.Trouble, "$to exists already; give another name")
+        return
+    }
+    let saved = load_session(std.path.parent(s.session.path) ?? ".", s.session.id) catch {
+        e => {
+            a.transcript.add(Kind.Trouble, e.why)
+            return
+        },
+    }
+    let disk = Disk {}
+    let written = write_file(mut disk, s.folder, to, as_markdown(saved.shown))
+    a.transcript.add(if written.error { Kind.Trouble } else { Kind.Info }, if written.error { written.text.clone() } else { "Saved this conversation in $to." })
+}
+
+pub fn as_markdown(messages: Vec<str>) -> str {
+    let out = "# Liner Code Cli conversation\n"
+    for message in messages {
+        for part in parts_in(message) ?? [] {
+            match part {
+                Part.User { text } => out.push("\n## You\n\n$text\n"),
+                Part.Model { text } => out.push("\n$text\n"),
+                Part.Call { call } => out.push("\n- ${headline(tool_of(call))}\n"),
+                Part.Result { result, .. } => if !result.text.trim().is_empty() {
+                    let fence = if result.text.contains("```") { "~~~~" } else { "```" }
+                    out.push("\n$fence\n${result.text.trim_end()}\n$fence\n")
+                },
+            }
+        }
+    }
+    out
+}
+
+// Drawing
+
+/// The last part of a model id such as `accounts/fireworks/routers/name`.
+priv fn short_name(model: str) -> str {
+    let parts = model.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// The start of a title that fits a menu.
+priv fn first_words(text: str) -> str { if text.len() <= 60 { text.clone() } else { "${text[0..text.floor_char_boundary(60)]}..." } }
+
+priv fn count_text(n: u64) -> str {
+    if n < 1000 { "$n" } else if n < 1_000_000 { "${n / 1000}k" } else { "${n / 1_000_000}.${n / 100_000 % 10}M" }
+}
+
+pub fn App.draw(mut a: App, s: Swarm, mut v: tui.View<u8>) {
+    let cols = v.width().to_u64()
+    let rows = v.height().to_u64()
+    let menu_rows = std.num.min(a.menu.len(), MAX_MENU_LINES)
+    let editor_lines = std.num.min(std.num.max(a.editor.line_count(), 1), MAX_EDITOR_LINES)
+    let agents = s.agents.len() - 1
+    let beside = agents > 0 && cols >= 90
+    let below: u64 = if agents > 0 && !beside { std.num.min(agents + 1, 6) } else { 0 }
+    let asking = a.is_asking(s)
+    if asking { a.question.set_width(if cols > 5 { cols - 4 } else { 1 }) }
+    let question_rows = if asking { std.num.min(a.question.height(), std.num.max(rows / 2, 7) - 4) } else { 0 }
+    // A long question starts at its beginning.
+    if asking && a.question_height == 0 { a.question.scroll(true, a.question.height(), question_rows) }
+    if asking { a.question_height = question_rows }
+    let used = menu_rows + editor_lines + 2 + 2 + below + question_rows
+    let height = if rows > used + 1 { rows - used } else { 1 }
+    let chat_cols = if beside { cols - AGENT_LIST_WIDTH.to_u64() } else { cols }
+    a.chat_height = height
+    a.transcript.set_width(if chat_cols > 4 { chat_cols - 3 } else { 1 })
+    a.editor.sync_scroll(std.num.max(cols, 5).to_u16() - 4, editor_lines.to_u16())
+    let th = v.theme.clone()
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .Fixed { cells: height.to_u16() }, clip: true }) { mut v =>
+            v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v => a.draw_chat(s, th, chat_cols, height, mut v) }
+            if beside {
+                v.col(tui.Box { width: .Fixed { cells: AGENT_LIST_WIDTH }, height: .Fill, padding: tui.Insets { left: 1 }, clip: true }) { mut v =>
+                    draw_agents(s, th, height, mut v)
+                }
+            }
+        }
+        if below > 0 {
+            v.col(tui.Box { width: .Fill, height: .Fixed { cells: below.to_u16() }, clip: true }) { mut v => draw_agents(s, th, below, mut v) }
+        }
+        if question_rows > 0 {
+            v.col(tui.Box { width: .Fill, height: .Fixed { cells: question_rows.to_u16() }, clip: true }) { mut v => draw_lines(a.question.visible(question_rows), th, mut v) }
+        }
+        let first = if a.chosen >= menu_rows { a.chosen - menu_rows + 1 } else { 0 }
+        for i in first..std.num.min(first + menu_rows, a.menu.len()) {
+            let mark = if i == a.chosen { "> " } else { "  " }
+            v.text_untrusted("$mark${a.menu[i].label}  ${a.menu[i].note}", tui.TextOptions { width: .Fill, height: .Fixed { cells: 1 }, bold: i == a.chosen, foreground: if i == a.chosen { th.title.foreground } else { th.quiet.foreground } })
+        }
+        let look = tui.TextInputOptions {
+            height: .Fixed { cells: (editor_lines + 2).to_u16() },
+            border: .Rounded,
+            padding: tui.Insets { left: 1, right: 1 },
+        }
+        if a.key_for is .Some(provider) {
+            let dots = tui.TextInputState.single_line()
+            dots.set_text("*".repeat(a.key.len()))
+            tui.text_input_themed(mut v, "key", mut dots, "Paste the API key for ${provider.name}, then Enter. Esc leaves", look)
+        } else { tui.text_input_themed(mut v, "editor", mut a.editor, a.hint(s), look) }
+        draw_status(a, s, th, mut v)
+    }
+}
+
+/// What the empty editor says.
+priv fn App.hint(a: App, s: Swarm) -> str {
+    let more = if s.questions.is_empty() { 0 } else { s.questions.len() - 1 }
+    match a.picking {
+        Picking.LeadModel => "Choose the model: Up, Down, Enter, or type its id",
+        Picking.AgentModel => "Choose the model for new agents: Up, Down, Enter, or type its id",
+        Picking.Effort => "Choose the effort: Up, Down, Enter",
+        Picking.Service => "Choose the service: Up, Down, Enter",
+        Picking.Login => "Whose key do you want to save? Up, Down, Enter",
+        Picking.Session => "Choose the conversation: Up, Down, Enter, or type to search",
+        Picking.Nothing => if !a.is_asking(s) {
+            "Say what to do, or / for commands"
+        } else if more == 0 { "Up, Down and Enter answer. You can also type a message" } else { "Up, Down and Enter answer. $more more waiting. You can also type a message" },
+    }
+}
+
+priv fn App.draw_chat(a: App, s: Swarm, th: tui.Theme, cols: u64, height: u64, mut v: tui.View<u8>) {
+    let lines = a.transcript.visible(height)
+    if !lines.is_empty() {
+        draw_lines(lines, th, mut v)
+        return
+    }
+    let quiet = th.quiet.foreground
+    let told: Vec<(str, ui.tokens.PackedColor)> = [(s.folder.clone(), th.text.foreground)]
+    told.push((if s.guard.rule == Rule.Ask { "Agents ask before they run a command." } else { "Agents run commands and change files anywhere without asking." }, quiet))
+    let extras = a.extras.skills.len() + a.extras.templates.len()
+    if extras > 0 { told.push(("Skills: ${a.extras.skills.len()}, saved prompts: ${a.extras.templates.len()}. Type / to see them.", quiet)) }
+    told.push(("", quiet))
+    if s.endpoint.key.is_empty() && !s.endpoint.trouble.is_empty() {
+        told.push(("No API key for ${s.endpoint.provider.name} yet. Type /login to save one.", th.warn.foreground))
+    } else { told.push(("Try: start 10 agents that each review one part of this project", quiet)) }
+    told.push(("/ commands   @ files   ! your own command   /help keys", th.faint.foreground))
+    draw_welcome(told, th, cols, height, mut v)
+}
+
+priv fn style_of(look: Look, th: tui.Theme) -> tui.Style {
+    match look {
+        Look.Strong => tui.Style { foreground: th.text.foreground, bold: true },
+        Look.Emphasis => tui.Style { foreground: th.text.foreground, italic: true },
+        Look.Code => tui.Style { foreground: th.accent.foreground },
+        Look.Heading => tui.Style { foreground: th.title.foreground, bold: true },
+        Look.Link => tui.Style { foreground: th.link.foreground, underline: true },
+        Look.Quiet => tui.Style { foreground: th.faint.foreground },
+        Look.Added => tui.Style { foreground: th.ok.foreground },
+        Look.Removed => tui.Style { foreground: th.danger.foreground },
+    }
+}
+
+priv fn draw_lines(lines: Vec<ShownLine>, th: tui.Theme, mut v: tui.View<u8>) {
+    for line in lines {
+        let mark = if !line.first { "   " } else if line.kind == Kind.User { " > " } else if line.kind == Kind.Did { " - " } else if line.kind == Kind.Question { " ? " } else { "   " }
+        let color = match line.kind {
+            Kind.User => th.title.foreground,
+            Kind.Question => th.warn.foreground,
+            Kind.Model => th.text.foreground,
+            Kind.Did | Kind.Agent | Kind.Info => th.quiet.foreground,
+            Kind.Trouble => th.danger.foreground,
+        }
+        let whole = tui.TextOptions { width: .Fill, height: .Fixed { cells: 1 }, foreground: color, bold: line.kind == Kind.User }
+        if line.spans.is_empty() {
+            v.text("$mark${line.text}", whole)
+            continue
+        }
+        let plain = tui.Style { foreground: color }
+        let g = v.open_rich(whole)
+        v.span(mark, plain)
+        let at: u64 = 0
+        for span in line.spans {
+            if span.start > at { v.span(line.text[at..span.start], plain) }
+            v.span(line.text[span.start..span.end], style_of(span.look, th))
+            at = span.end
+        }
+        if at < line.text.len() { v.span(line.text[at..line.text.len()], plain) }
+        v.end_rich(move g)
+    }
+}
+
+/// The agents of this conversation in `height` lines: a summary, then those that work, went wrong and finished.
+priv fn draw_agents(s: Swarm, th: tui.Theme, height: u64, mut v: tui.View<u8>) {
+    let total = s.agents.len() - 1
+    let counts = [0u64, 0, 0, 0]
+    for i in 1..s.agents.len() { counts[rank(s.agents[i].state)] += 1 }
+    let text = "${counts[0]} working, ${counts[3]} done"
+    if counts[1] > 0 { text.push(", ${counts[1]} failed") }
+    if counts[2] > 0 { text.push(", ${counts[2]} stopped") }
+    v.text(text, tui.TextOptions { width: .Fill, foreground: th.title.foreground, bold: true })
+    let room = height - 1
+    // The last line says how many did not fit.
+    let shown = if total > room && room > 0 { room - 1 } else { room }
+    let drawn: u64 = 0
+    for wanted in 0..4 {
+        if counts[wanted] == 0 { continue }
+        for i in 1..s.agents.len() {
+            if drawn >= shown { break }
+            let agent = s.agents[i]
+            if rank(agent.state) != wanted { continue }
+            drawn += 1
+            let (mark, color) = match agent.state {
+                State.Working => ("*", th.text.foreground),
+                State.Failed => ("!", th.danger.foreground),
+                State.Stopped => ("x", th.warn.foreground),
+                State.Done => ("+", th.ok.foreground),
+            }
+            let what = if agent.state == State.Working { if agent.activity.is_empty() { "queued" } else { agent.activity.clone() } } else { state_name(agent.state) }
+            v.text_untrusted("$mark ${agent.id} ${agent.name}: $what", tui.TextOptions { width: .Fill, height: .Fixed { cells: 1 }, foreground: color })
+        }
+    }
+    if total > drawn { v.text("  and ${total - drawn} more", tui.TextOptions { width: .Fill, foreground: th.quiet.foreground }) }
+}
+
+priv fn rank(state: State) -> u64 {
+    match state {
+        State.Working => 0,
+        State.Failed => 1,
+        State.Stopped => 2,
+        State.Done => 3,
+    }
+}
+
+priv fn draw_status(a: App, s: Swarm, th: tui.Theme, mut v: tui.View<u8>) {
+    let left = " ${short_name(s.lead_model())} (${s.effort()})"
+    if s.agent_model() != s.lead_model() { left.push(", agents ${short_name(s.agent_model())}") }
+    if s.guard.rule == Rule.Allow { left.push(", not asking") }
+    let u = s.usage
+    // The part of the limit that the conversation has reached.
+    let full = if s.agents[0].tokens > 0 && s.compact_at() > 0 { "${std.num.min(s.agents[0].tokens * 100 / s.compact_at(), 100)}% full, " } else { "" }
+    let right = "$full${count_text(u.input + u.cached)} in, ${count_text(u.output)} out "
+    let middle = if a.is_asking(s) && a.question.above > 0 {
+        "${a.question.above} more lines: Page Down"
+    } else if a.transcript.above > 0 {
+        "${a.transcript.above} lines below"
+    } else if !s.questions.is_empty() {
+        "${s.questions.len()} waiting for your answer"
+    } else if s.is_busy() {
+        "${s.agents[0].activity}, Esc stops"
+    } else if s.is_active() {
+        "running your command, Esc stops it"
+    } else { "" }
+    v.text(" Disk: ${s.disk_use()}", tui.TextOptions { width: .Fill, height: .Fixed { cells: 1 }, foreground: th.quiet.foreground })
+    v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 2 }) { mut v =>
+        v.text(left, tui.TextOptions { foreground: th.quiet.foreground })
+        v.text_untrusted(middle, tui.TextOptions { width: .Fill, foreground: th.title.foreground })
+        v.text(right, tui.TextOptions { foreground: th.quiet.foreground })
+    }
+}
+
+// The loop
+
+/// Shows the interface until the person leaves.
+pub fn run_app(mut s: Swarm, mut a: App) -> u8
+    needs { std.sys.Host, tls.Tls, std.os.Libc, http.HostLookup, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
+    fails { std.sys.IoError }
+{
+    // Without mouse reports the terminal's own text selection keeps working.
+    let config = tui.RunConfig { mouse: false, title: "Liner Code Cli" }
+    let rt = tui.Runtime.new<u8>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let host = tui.open_host(config)
+    defer { let _ = terminal.Host.close(move host) }
+    let size = host.size()
+    if size.ws_col > 0 && size.ws_row > 0 {
+        rt.resize(size.ws_col, size.ws_row)
+        rt.note_host_size(size)
+    }
+    let scratch: [u8; 4096] = [0; 4096]
+    let events: Vec<terminal.Event> = []
+    let next_frame: u64 = 0
+    while host.is_tty() {
+        if s.is_active() { s.step(BUSY_WAIT_NS)? }
+        if a.take_notes(mut s) || s.is_active() { rt.mark_dirty() }
+        a.show_question(s)
+        if rt.is_dirty() { a.update_menu(s) }
+        if !a.clip.is_empty() {
+            copy(mut host, a.clip)
+            a.clip = ""
+        }
+        if rt.modes.want != 0 { let _ = host.apply(mut rt.modes) }
+        let now = host.now()
+        if rt.is_dirty() && now >= next_frame {
+            let _ = rt.render(now, { mut v => a.draw(s, mut v) })
+            if !rt.flush(mut host) { return 1 }
+            next_frame = now + FRAME_NS
+        }
+        rt.compact_rx()
+        // While agents work, `step` does the waiting.
+        let until: u64 = if s.is_active() { 1 } else if rt.is_dirty() { next_frame } else { 0 }
+        let ready = rt.poll_host(mut host, wake, rt.keys.wait_deadline(until), mut scratch)
+        if ready < 0 { return 1 }
+        events.clear()
+        rt.step_bytes(scratch[0..0], host.now(), mut events)
+        for event in events {
+            if rt.route_event(event) is .Some(_) { continue }
+            if a.on_event(mut s, event, rt.rx.view_of()) == After.Quit { return 0 }
+            a.show_question(s)
+            a.update_menu(s)
+            rt.mark_dirty()
+        }
+    }
+    0
+}
+
+/// Puts text on the clipboard. macOS has a program for it, which works in every terminal. Elsewhere the terminal does it,
+/// also over SSH.
+priv fn copy(mut host: terminal.Host, text: str) needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+    if std.os.target_os() == 1u8 {
+        if (try std.sys.spawn_stdin(std.sys.command("/usr/bin/pbcopy"))) is .Ok(child) {
+            let sent = try child.write_all(std.bytes.of_str(text).view_of())
+            let _ = try child.close_exit()
+            if sent is .Ok(_) { return }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    if terminal.write_clipboard_target(mut out, terminal.ClipboardTarget.Clipboard, std.bytes.of_str(text).view_of(), terminal.caps_from_env().mux) { let _ = host.write(out.view_of()) }
+}

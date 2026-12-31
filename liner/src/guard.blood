@@ -1,0 +1,130 @@
+/// What agents may do without asking: anything but commands, and file changes outside the working folder.
+namespace liner
+
+@derive(Copy, Eq)
+pub enum Rule {
+    /// The person decides each time.
+    Ask,
+    Allow,
+    /// Nobody is there to ask.
+    Refuse,
+    /// Another program decides, each time: about every command and every change, and about reading what is private.
+    Each,
+}
+
+/// What the person says to one question.
+@derive(Copy, Eq)
+pub enum Answer { Yes, YesToPrograms, YesToAll, No }
+
+pub struct Guard {
+    pub rule: Rule,
+    /// Whether no file may change, whatever the rule.
+    pub read_only: bool = false,
+    /// The working folder, with every link resolved.
+    priv folder: str,
+    /// Programs whose plain commands the person has allowed.
+    priv programs: Vec<str> = [],
+}
+
+/// Something that waits for the person's answer.
+pub struct Question {
+    pub number: u64,
+    /// The position of the agent that asks.
+    pub agent: u64,
+    pub call: u64,
+    pub tool: Tool,
+}
+
+/// `folder` has every link resolved.
+pub fn Guard.new(rule: Rule, folder: str) -> Guard { Guard { rule, folder: folder.clone() } }
+
+pub fn Guard.allows(g: Guard, tool: Tool) -> bool needs { std.sys.Fs } {
+    if g.rule == Rule.Allow { return true }
+    if g.rule == Rule.Each {
+        return match tool {
+            Tool.Bash { .. } | Tool.Write { .. } | Tool.Edit { .. } => false,
+            Tool.Read { path, .. } | Tool.Search { path, .. } => is_inside(g.folder, within(g.folder, path)) && !is_secret(std.sys.Fs.resolve(within(g.folder, path)) ?? path) && !is_secret(path),
+            Tool.Remote { tool, .. } => tool.trusted,
+            _ => true,
+        }
+    }
+    match tool {
+        Tool.Bash { command } => {
+            let .Some(programs) = programs_of(command) else { return false }
+            !programs.any { program => !g.programs.contains(program) }
+        },
+        Tool.Write { path, .. } | Tool.Edit { path, .. } => is_inside(g.folder, within(g.folder, path)),
+        Tool.Remote { tool, .. } => tool.trusted,
+        _ => true,
+    }
+}
+
+/// Whether `path` is a file that usually holds keys.
+pub fn is_secret(path: str) -> bool { (std.path.file_name(path) ?? "").starts_with(".env") }
+
+/// Remembers what `answer` says about later commands like `tool`.
+pub fn Guard.learn(mut g: Guard, tool: Tool, answer: Answer) {
+    if answer == Answer.YesToAll { g.rule = Rule.Allow }
+    if answer != Answer.YesToPrograms { return }
+    if tool is Tool.Bash { command } {
+        for program in programs_of(command) ?? [] { if !g.programs.contains(program) { g.programs.push(program.clone()) } }
+    }
+}
+
+pub fn Guard.ask_again(mut g: Guard) {
+    g.rule = Rule.Ask
+    g.programs.clear()
+}
+
+/// First words that say nothing about what runs: programs that run what their arguments say, and the shell's own words.
+priv const NOT_PROGRAMS: [str; 38] = [
+    "sh", "bash", "zsh", "dash", "fish", "ksh", "env", "sudo", "doas", "su", "xargs", "eval", "exec", "source", ".", "command", "builtin", "nohup", "time",
+    "timeout", "for", "do", "done", "if", "then", "elif", "else", "fi", "while", "until", "case", "esac", "in", "select", "function", "coproc", "alias", "trap",
+]
+
+/// The programs that a command runs, or `None` unless it is plain enough to tell: programs with their arguments, joined
+/// by `&&`, `||`, `|`, `;` or new lines. `cd` does not count.
+pub fn programs_of(command: str) -> Option<Vec<str>> {
+    let text = command.trim().replace(" 2>&1", " ").replace(" 2>/dev/null", " ").replace("&&", "\n").replace("|", "\n").replace(";", "\n")
+    if text.is_empty() { return .None }
+    for sign in ["&", "<", ">", "$", "`", "(", ")", "{", "}", "\\", "\r"] { if text.contains(sign) { return .None } }
+    let out: Vec<str> = []
+    // This also splits inside quotes. That only makes pieces that are asked about, since the shell splits nowhere else.
+    for line in text.split("\n") {
+        let piece = line.trim()
+        if piece.is_empty() { continue }
+        let program = piece[0..piece.find(" ") ?? piece.len()].clone()
+        // Quotes, tabs and `NAME=value` before the program are rare, and hard to show clearly.
+        for b in std.bytes.of_str(program).view_of() {
+            let plain = match b {
+                '.' | '_' | '-' | '+' | '/' => true,
+                _ => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9'),
+            }
+            if !plain { return .None }
+        }
+        let name = std.path.file_name(program) ?? program
+        for word in NOT_PROGRAMS { if name == word { return .None } }
+        if program != "cd" && !out.contains(program) { out.push(program) }
+    }
+    .Some(out)
+}
+
+/// Whether a write to `path` stays in `folder`. Git's own files don't count, since Git runs programs that they name.
+pub fn is_inside(folder: str, path: str) -> bool needs { std.sys.Fs } {
+    if folder.is_empty() { return false }
+    for part in path.split("/") { if part == ".." || std.text.ascii_lower_str(part) == ".git" { return false } }
+    let at = path.clone()
+    loop {
+        if (try std.sys.Fs.resolve(at)) is .Ok(real) {
+            if real != folder && folder != "/" && !real.starts_with("$folder/") { return false }
+            let rest = real[folder.len()..real.len()].clone()
+            for part in rest.split("/") { if std.text.ascii_lower_str(part) == ".git" { return false } }
+            return true
+        }
+        // A link to something that is missing would still be followed by the write.
+        if (try std.sys.Fs.lstat(at)) is .Ok(_) { return false }
+        let up = std.path.parent(at) ?? ""
+        if up == at { return false }
+        at = if up.is_empty() { "." } else { up }
+    }
+}

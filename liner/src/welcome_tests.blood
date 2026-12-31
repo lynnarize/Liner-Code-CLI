@@ -1,0 +1,10 @@
+namespace liner
+
+test "the name is as large as the window allows" {
+    assert logo_for(120, 30, 7) == Logo.Beside
+    assert logo_for(80, 17, 7) == Logo.Beside
+    assert logo_for(60, 30, 7) == Logo.Stacked
+    assert logo_for(60, 20, 7) == Logo.Small
+    assert logo_for(120, 12, 7) == Logo.Small
+    assert logo_for(30, 50, 7) == Logo.Small
+}

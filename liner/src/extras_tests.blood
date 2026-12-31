@@ -1,0 +1,38 @@
+namespace liner
+
+test "saved prompts take words" {
+    let prompt = "---\ndescription: x\n---\nFix $1 in $2, please. All: $@. Cost: $5 or $$y"
+    assert fill(prompt, "a b") == "Fix a in b, please. All: a b. Cost:  or $$y"
+    assert fill("Just do it", "now") == "Just do it\n\nnow"
+    assert fill("Just do it", "") == "Just do it"
+}
+
+test "front matter gives names and descriptions" {
+    let text = "---\nname: \"my skill\"\ndescription: >\n  two\n  lines\nother: 1\n---\nBody\n"
+    assert header_of(text, "name") == .Some("my skill")
+    assert header_of(text, "description") == .Some("two lines")
+    assert header_of(text, "missing") == .None && header_of("name: x", "name") == .None
+    assert body_of(text) == "Body\n" && body_of("plain") == "plain"
+}
+
+test "a skill shows as its command" {
+    let skill = Skill { name: "haiku", description: "d", path: "/s/haiku/SKILL.md" }
+    assert short_form(skill_message(skill, "---\nname: haiku\n---\ntext", "of rain")) == "/skill:haiku of rain"
+    assert short_form("hello") == "hello"
+}
+
+test "settings keep what Liner does not know" {
+    let text = with_text(with_text("{ \"other\": {\"a\": [1, 2]}, \"model\": \"old\" }", "model", "new")?, "effort", "low")?
+    assert text == "{\n  \"other\": {\"a\": [1, 2]},\n  \"model\": \"new\",\n  \"effort\": \"low\"\n}\n"
+    let read = settings_from(text)?
+    assert read.model == "new" && read.effort == "low" && read.ask && read.max_agents == 100
+    assert with_text("{\"k\": \"v\"}", "k", "")? == "{}\n"
+}
+
+test "settings can add a service" {
+    let read = settings_from("{\"ask\": false, \"providers\": {\"local\": {\"url\": \"http://localhost:11434\", \"models\": [\"m1\", \"m2\"]}}}")?
+    assert !read.ask && read.own.len() == 1 && read.own[0].models[1].0 == "m2" && !read.own[0].bearer
+    assert (provider_named(read, "local") ?? default_of_all()).url == "http://localhost:11434"
+    assert (try settings_from("{\"max_agents\": \"ten\"}")) is .Err(_)
+    assert (try settings_from("{} x")) is .Err(_)
+}

@@ -1,0 +1,77 @@
+namespace liner
+
+priv fn shown(t: Transcript) -> str {
+    let out = ""
+    for line in t.visible(100) { out.push("${line.text}|") }
+    out
+}
+
+test "text breaks into the same lines whether it streams or not" {
+    let pieces: Vec<str> = ["one t", "wo", " ", "three four\n", "\nfive  s", "ix\nseven", "eightnine", " te", "n é", "日本"]
+    let text = std.text.join(pieces, "")
+    let whole = Transcript {}
+    whole.set_width(9)
+    whole.stream(text)
+    let streamed = Transcript {}
+    streamed.set_width(9)
+    for piece in pieces { streamed.stream(piece) }
+    assert shown(whole) == shown(streamed)
+    whole.set_width(20)
+    streamed.set_width(20)
+    assert shown(whole) == shown(streamed)
+}
+
+test "control codes never reach the terminal" {
+    let t = Transcript {}
+    t.add(Kind.Did, "a\u{1b}[2Jb")
+    assert !shown(t).contains("\u{1b}")
+}
+
+test "new text does not move a view that was scrolled up" {
+    let t = Transcript {}
+    t.add(Kind.Model, "1\n2\n3\n4\n5\n6")
+    t.scroll(true, 2, 3)
+    let before = t.visible(3)[0].text.clone()
+    t.stream("\n7\n8")
+    assert t.visible(3)[0].text == before
+    t.scroll(false, 100, 3)
+    assert t.visible(3)[2].text == "8"
+}
+
+test "a question hides nothing" {
+    let t = Transcript {}
+    t.ask("Run?", "ls\u{1b}]0;x\u{07}\n\trm 'a\\b'")
+    assert t.height() == 3
+    let lines = t.visible(3)
+    assert lines[1].text.contains("\\e]0;x\\x07") && lines[2].text == "    rm 'a\\b'"
+}
+
+test "Markdown looks the same whether it streams or not" {
+    let text = "# T\n\nsome **bold text** that wraps\n\n| a | b |\n|--|--|\n| cc | d |\n\n```\ncode **x**\n```\n- `i` end\n"
+    let whole = Transcript {}
+    whole.set_width(12)
+    whole.stream(text)
+    let streamed = Transcript {}
+    streamed.set_width(12)
+    for i in 0..text.len() { streamed.stream(text[i..i + 1]) }
+    assert shown(whole) == shown(streamed)
+    streamed.set_width(13)
+    whole.set_width(13)
+    assert shown(whole) == shown(streamed)
+    assert streamed.latest == text
+}
+
+test "a long output folds to its end, and a change to its start" {
+    let long = ""
+    for i in 1..21 { long.push("+$i\n") }
+    let t = Transcript {}
+    let first = t.add_call("bash: x")
+    let second = t.add_call("edit y")
+    t.attach(second, long, true)
+    t.attach(first, long, false)
+    let text = shown(t)
+    assert text.starts_with("bash: x|... 12 more lines, Ctrl+O shows them|+13|") && text.contains("|+20|edit y|+1|")
+    assert text.ends_with("|+8|... 12 more lines, Ctrl+O shows them|")
+    t.toggle_fold()
+    assert t.height() == 42
+}

@@ -1,0 +1,60 @@
+namespace liner
+
+test "lines are whole however the bytes are split" {
+    for step in [1u64, 3, 100] {
+        let rest = std.bytes.Bytes.new()
+        let lines: Vec<str> = []
+        let bytes = std.bytes.of_str("{\"a\":1}\n\né\nrest")
+        let at: u64 = 0
+        while at < bytes.len() {
+            let to = std.num.min(at + step, bytes.len())
+            add_lines(mut rest, bytes.view_of()[at..to], mut lines)
+            at = to
+        }
+        assert std.text.join(lines, "|") == "{\"a\":1}||é"
+        assert (rest.to_str() ?? "") == "rest"
+    }
+}
+
+test "an agent's name has only what the app reads in one" {
+    assert row_name(3, "Fix the (login) page, é") == "Fix the login page"
+    assert row_name(3, "…") == "agent 3"
+    // These words would make it something else than an agent.
+    assert row_name(3, "list files") == "agent list files"
+    assert row_name(3, "Stop") == "agent Stop"
+    assert row_name(3, "listing files") == "listing files"
+}
+
+test "questions about the same program wait for each other" {
+    assert topics(Tool.Bash { command: "cd a && npm test" }) == ["npm"]
+    assert topics(Tool.Bash { command: "npm run x > out.txt" }) == ["npm"]
+    assert topics(Tool.Write { path: "a", content: "" }) == topics(Tool.Edit { path: "b", changes: [] })
+}
+
+test "the app gets whole paths, commands and changes" {
+    let edit = call_fields("/work", Tool.Edit { path: "a.txt", changes: [Change { old: "x", new: "\"y\"" }] }, "")
+    assert edit == r#""title":"Edit a.txt","kind":"edit","locations":[{"path":"/work/a.txt"}],"content":[{"type":"diff","path":"/work/a.txt","oldText":"x","newText":"\"y\""}],"rawInput":{"path":"a.txt"}"#
+    let bash = call_fields("/work", Tool.Bash { command: "ls\npwd" }, "Agent one")
+    assert bash == r#""title":"ls\npwd","kind":"execute","rawInput":{"command":"ls\npwd","description":"Agent one"}"#
+}
+
+test "a message for another service has no thinking, and only plain ids" {
+    let said = r#"{"role":"assistant","content":[{"type":"thinking","thinking":"hm","signature":"s"},{"type":"text","text":"hi"},{"type":"tool_use","id":"bash:0","name":"bash","input":{"command": "ls"}}]}"#
+    assert (portable(said) ?? "") == r#"{"role":"assistant","content":[{"type":"text","text":"hi"},{"type":"tool_use","id":"bash_0","name":"bash","input":{"command": "ls"}}]}"#
+    let result = results_message([ToolCall { id: "bash:0", name: "bash", input: "{}" }], [failed("no")])
+    assert (portable(result) ?? "") == r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"bash_0","is_error":true,"content":"Error: no"}]}"#
+    assert portable(r#"{"role":"assistant","content":[{"type":"thinking","thinking":"hm","signature":"s"}]}"#).is_none()
+    assert (portable(user_message("hello")) ?? "") == user_message("hello")
+}
+
+test "another app is asked about every command, every change and what is private" {
+    provide { std.sys.Host } {
+        let folder = std.sys.Fs.resolve(".") ?? ""
+        let g = Guard.new(Rule.Each, folder)
+        assert !g.allows(Tool.Bash { command: "ls" })
+        assert !g.allows(Tool.Write { path: "a.txt", content: "" })
+        assert g.allows(Tool.Read { path: "package.blood", offset: 1, limit: 1 })
+        assert !g.allows(Tool.Read { path: "/etc/hosts", offset: 1, limit: 1 })
+        assert !g.allows(Tool.Read { path: ".env.local", offset: 1, limit: 1 })
+    }
+}

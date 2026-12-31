@@ -1,0 +1,187 @@
+# Liner Code Cli
+
+A light coding agent for the terminal that runs many subagents at once. It is a rewrite of the [Pi](https://github.com/earendil-works/pi) CLI in [Blood](https://github.com/anomalyco/blood): one program of a few megabytes, without Node.js.
+
+This is the full guide. The [main README](../README.md) is the short introduction.
+
+`liner-code` opens a chat for the current folder. The main agent can start other agents, wait for them and stop them, and a list shows what each one is doing. `liner-code --prompt` does one job without the chat, and `liner-code acp` lets another app drive it.
+
+## Build and test
+
+Needs Blood 0.0.28 and Clang 16 or newer.
+
+```sh
+blood test
+blood build -o liner-code
+```
+
+The first build downloads Blood's HTTPS library from `anoma.ly`.
+
+`./package.sh` builds a program for any x86-64 or Apple Silicon processor and packs it in `dist/`. The packed Linux program needs glibc 2.34 or newer (Ubuntu 22.04), and the Mac one macOS 15. `.github/workflows/liner.yml` tests and packs both for every pull request and every change to `main` that touches this folder, and keeps the archives with its run. The Mac program is not signed by Apple, so a copy downloaded with a browser needs `xattr -d com.apple.quarantine liner-code` once.
+
+## Run
+
+```sh
+export FIREWORKS_API_KEY=...   # or ANTHROPIC_API_KEY, or type /login in the chat
+./liner-code                   # the chat
+./liner-code -c                # the chat, going on with this folder's newest conversation
+./liner-code --allow-commands -p "Find the slowest test in this project and make it faster"
+```
+
+`./liner-code --help` lists the options. With `--prompt`, the main agent's text goes to standard output and everything else to standard error.
+
+In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up and Down go through your earlier messages, Page Up and Page Down scroll, and Ctrl+O shows or hides long output. The line at the bottom counts what Liner Code Cli has read from disk and written to it, sessions included. It can't see what commands do. A message sent while the main agent works reaches it with its next request.
+
+| Type | To |
+|---|---|
+| `@` | name a file or folder |
+| `!command` | run a command yourself and tell the agent what it printed; `!!command` keeps it to yourself |
+| `/model`, `/agent-model`, `/effort` | choose the main agent's model, the one of the agents it starts, and how hard they think |
+| `/provider`, `/login`, `/logout` | choose a service, and save or forget its key |
+| `/show 3`, `/stop 3` | read what agent 3 said, or stop it |
+| `/ask off`, `/ask on` | stop or start the questions before commands |
+| `/new`, `/resume`, `/name` | start a conversation, go back to one, or name this one |
+| `/compact` | replace a long conversation by notes |
+| `/copy`, `/export`, `/session` | copy the last reply, save the conversation as Markdown, or see what it has used |
+
+### From a second terminal
+
+While agents work, in the chat, with `--prompt` or in another app, these commands reach them from the same folder:
+
+```sh
+liner-code agents           # what each agent does now
+liner-code agents watch     # the same, again every second until all have ended
+liner-code agents stop 3    # stop agent 3, and let the others go on
+```
+
+They use a socket in `~/.liner-code-cli/run` that only you can open. It is there only while the main agent works.
+
+## Services and settings
+
+| Provider | Default model | Default effort |
+|---|---|---|
+| `fireworks` | `accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast` | low |
+| `anthropic` | `claude-opus-5-6` | medium |
+
+Without a choice, Liner Code Cli uses the first provider that has a key. It has run 100 agents on the real Fireworks API. It has not been tried against Anthropic's API yet.
+
+What you choose in the chat is saved in `~/.liner-code-cli/settings.json`, which you can also edit. Keys from `/login` are in `auth.json` next to it, which only you can read. `LINER_CODE_CLI_HOME` names another folder.
+
+```json
+{
+  "provider": "mine",
+  "ask": true,
+  "max_agents": 100,
+  "max_commands": 4,
+  "max_turns": 200,
+  "compact_at": 150000,
+  "providers": {
+    "mine": {
+      "url": "https://example.com/api",
+      "key_name": "MY_API_KEY",
+      "key_header": "authorization",
+      "models": ["model-a", "model-b"],
+      "effort": "none",
+      "context": 200000
+    }
+  }
+}
+```
+
+A service of your own has to speak Claude's Messages format at `<url>/v1/messages`. `key_header` is `authorization` for a Bearer key or `x-api-key`, and plain HTTP works only for this computer.
+
+## Instructions, skills and saved prompts
+
+- **Instructions:** the `AGENTS.md`, or else `CLAUDE.md`, of `~/.liner-code-cli`, the working folder and every folder above it.
+- **Skills:** folders with a `SKILL.md` that has a `name` and a `description`, in `.liner-code/skills` or `.agents/skills` of the project, `~/.liner-code-cli/skills` or `~/.agents/skills`. The agent reads one when a task calls for it, and `/skill:name` uses it at once.
+- **Saved prompts:** `name.md` in `.liner-code/prompts` or `~/.liner-code-cli/prompts`, used as `/name words`. `$1` to `$9` stand for the words and `$@` for all of them.
+
+## Use it from another app
+
+`liner-code acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com) on standard input and output. In the Liner Code app, add an agent with the command `/path/to/liner-code acp`. Save the key with `/login` first, since an app that was not started from a terminal does not see its variables.
+
+- The app is asked about every command, every change of a file, and reading outside the project or in an `.env` file. It gets one question at a time about each program, so one answer that the app remembers can cover many agents.
+- Each started agent is one call named `delegate_task: <name>` for as long as it works. The Liner Code app shows it as an agent, and says about once a second what it does now.
+- The Liner Code app has a tool `subagent` that starts a whole process for each agent. Liner Code Cli leaves that one out and runs its own light agents under the same name, so nothing in the app has to change. An agent that was started only to read can't use `write` or `edit`, but a command that you allow can still change files.
+- To stop one agent and not the whole turn, use `liner-code agents stop` in a terminal. The app has no button for that.
+- The app can choose the model, the effort and a read-only mode, stop a turn, and continue a conversation from any folder.
+- MCP servers that the app names are started, and the main agent gets their tools as `<server>_<tool>`. Those of the server `liner` don't ask. Only servers that are commands work, not web addresses.
+
+An app should start one process for each conversation.
+
+## Permission
+
+Agents ask before they run a command, and before they change a file outside the working folder or in a `.git` folder. The chat shows the whole command and offers:
+
+- **Yes**, this once.
+- **Yes to `python3`**, or whichever programs the command runs: no more questions about those until you quit. Commands where the shell does more than run programs, such as `$(...)` or writing to a file with `>`, are always asked about.
+- **Yes to everything** until you quit. `/ask on` starts the questions again.
+- **No**: the agent is told, and goes on without it.
+
+One answer also settles the same question from other agents. `--allow-commands` never asks. With `--prompt` nobody is there to answer, so without that option such commands are refused.
+
+This is not a sandbox. What you allow runs with your permissions, and a program such as `python3` can do anything you can. In the chat, reading files never asks, and what agents read goes to the provider.
+
+## Design
+
+- **One process, one thread.** An event loop owns every model stream and every running command. An agent that is waiting costs its conversation and a socket, not a process.
+- **Conversations are stored as ready-to-send JSON.** Each turn appends to that text and nothing is encoded twice. A started agent's conversation is freed when it finishes.
+- **Commands are limited.** `--max-commands` (default 4) shell commands run at once, and the rest wait in a queue. Their memory is not Liner Code Cli's, so this limit protects the computer.
+- **Requests that fail for a passing reason are tried again,** up to 8 times with growing pauses. When the API answers with a rate limit and says how long to wait, no agent asks before then.
+- **Long conversations are shortened.** Once one reaches `--compact-at` tokens (150,000 unless you say otherwise), its agent writes notes, and goes on from those and the messages it was given. This also limits how much memory an agent can use. The session file keeps everything.
+- **Sessions are saved as they happen,** one JSON object per line, in `~/.liner-code-cli/sessions/`. Continuing a session continues the main agent only.
+
+| File | Contents |
+|---|---|
+| `src/main.blood` | Options and start-up |
+| `src/swarm.blood` | The event loop, retries, and the tools that start, wait for and stop agents |
+| `src/app.blood` | The chat: keys, commands, drawing and its loop |
+| `src/transcript.blood`, `src/markdown.blood` | The chat's text, how it looks and where its lines break |
+| `src/welcome.blood` | What an empty chat shows |
+| `src/acp.blood` | Being driven by another app |
+| `src/door.blood` | `liner-code agents`, and the socket behind it |
+| `src/mcp.blood` | Tools of other programs |
+| `src/once.blood` | Running one prompt and printing what happens |
+| `src/api.blood` | Claude's Messages format, which both providers speak |
+| `src/provider.blood` | The providers, their models, and how they differ |
+| `src/config.blood` | Saved settings and keys |
+| `src/extras.blood` | Instructions, skills and saved prompts |
+| `src/start.blood` | How a conversation begins, new or saved |
+| `src/agent.blood` | One agent's conversation and state |
+| `src/tools.blood`, `src/search.blood` | The tools, with `read`, `write` and `edit`, and `grep` and `find` |
+| `src/guard.blood` | What needs a yes, and which commands a yes covers |
+| `src/commands.blood` | The command queue behind `bash` |
+| `src/session.blood` | Session files |
+| `src/prompts.blood` | What agents are told |
+| `bench/` | A fake API and the benchmark |
+
+## Benchmark
+
+```sh
+TLS=1 node bench/run.mjs 100 8
+```
+
+A main agent starts 101 agents, stops one and waits for the others, which use every tool. The fake API refuses any request whose conversation is not exactly right and fails some on purpose, so a `PASS` also checks the agent loop and the retries. It then checks `--continue`, Ctrl-C and `--resume`. Only the program's own memory and CPU are counted. `COMPACT_AT=50000` also shortens conversations. On macOS the memory is sampled, not the exact peak.
+
+Results over HTTPS on 4 cores of a 2.1 GHz Xeon, with all agents streaming at the same time and 8 commands at once:
+
+| Agents | Largest conversation | Peak RAM | CPU, share of one core | Threads |
+|---|---|---|---|---|
+| 50 | 55 KB | 14 MB | 3% | 1 |
+| 100 | 55 KB | 18 MB | 5% | 1 |
+| 100 | 405 KB | 70 MB | 7% | 1 |
+| 100 | 207 KB, shortened at 50,000 tokens | 42 MB | 7% | 1 |
+
+`PROVIDER=fireworks` makes the fake API behave like Fireworks. The last two rows are `READ_FILE=<48 KB file> TURNS=20`.
+
+`node bench/chat.mjs 100` uses the chat in tmux as a person would, and `node bench/acp.mjs 100` drives it as another app would, both with the same fake API over plain HTTP. Both peaked at 13 MB with 100 agents and used 4% of one core. An idle chat used no measurable CPU.
+
+With 100 agents it wrote 6.3 MB to disk in 25 seconds, of which 5.3 MB is the session file. It replaces files in one step but does not make the disk flush its cache, so a power cut can undo the last few writes.
+
+On the real Fireworks API, a chat with 100 agents that each wrote and ran a small script peaked at 8 MB. Its HTTPS was not part of that run, because the test machine only allows traffic through a proxy.
+
+## Not in it
+
+From Pi: images, themes, branching a conversation (`/tree`, `/fork`), TypeScript extensions and packages, updating itself, signing in with a subscription, and services that don't speak Claude's format.
+
+Also missing: a sandbox, HTTP proxies, MCP servers in the chat, continuing started agents after a restart, streaming tool input early (`eager_input_streaming`), and switching to another model when Claude declines a request (`fallbacks`).

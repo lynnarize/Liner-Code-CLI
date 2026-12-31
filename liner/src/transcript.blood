@@ -1,0 +1,262 @@
+/// What the chat view shows: every entry, and where its lines break at the current width.
+///
+/// Lines point into the entries instead of copying them, and new text only breaks the unfinished end again, so a long
+/// conversation costs little more than its text.
+namespace liner
+
+/// Lines of a tool's output or a change that show until the person asks for all.
+priv const FEW: u64 = 8
+/// The most that is kept of an output. The session file and the model have the rest.
+priv const MAX_DETAIL: u64 = 20_000
+/// `Line.start` of an empty line before an entry, and of the line that stands for hidden ones.
+priv const GAP: u64 = std.u64.MAX
+priv const FOLD: u64 = std.u64.MAX - 1
+
+@derive(Copy, Eq)
+pub enum Kind { User, Model, Did, Agent, Trouble, Info, Question }
+
+/// Which part of a long entry shows while it is folded, besides its first line.
+@derive(Copy, Eq)
+pub enum Keep { All, First, Last }
+
+priv struct Entry {
+    kind: Kind,
+    text: str,
+    spans: Vec<Span> = [],
+    keep: Keep = Keep.All,
+}
+
+/// The model's text that is still coming in, and what is already final of it.
+priv struct Tail {
+    raw: str = "",
+    done: Rich = Rich {},
+}
+
+/// Bytes `start..end` of an entry's text. For `FOLD`, `end` is the number of hidden lines.
+@derive(Copy)
+priv struct Line {
+    entry: u64,
+    start: u64,
+    end: u64,
+}
+
+pub struct ShownLine {
+    pub kind: Kind,
+    pub text: str,
+    /// Whether it begins its entry.
+    pub first: bool,
+    pub spans: Vec<Span> = [],
+}
+
+pub struct Transcript {
+    priv entries: Vec<Entry> = [],
+    priv lines: Vec<Line> = [],
+    priv width: u64 = 80,
+    /// How many lines the view is above the end. 0 follows new text.
+    pub above: u64 = 0,
+    /// The model's latest text as it wrote it.
+    pub latest: str = "",
+    priv tail: Tail = Tail {},
+    priv unfolded: bool = false,
+}
+
+/// Text from models and commands without the control codes that could take over the terminal.
+priv fn tame(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    terminal.push_sanitized(mut out, text.replace("\t", "    "), true)
+    out.to_str() ?? ""
+}
+
+pub fn Transcript.add(mut t: Transcript, kind: Kind, text: str) {
+    if kind != Kind.Model {
+        t.begin(Entry { kind, text: tame(text.trim()) })
+        return
+    }
+    let rich = Rich {}
+    let _ = rich.feed(tame(text.trim()), true)
+    t.latest = text.trim().clone()
+    t.begin(Entry { kind, text: rich.text.clone(), spans: rich.spans.clone() })
+    t.tail = Tail { raw: "", done: rich }
+}
+
+priv fn Transcript.begin(mut t: Transcript, move entry: Entry) {
+    t.entries.push(move entry)
+    let had = t.lines.len()
+    t.wrap_entry(t.entries.len() - 1)
+    t.hold_view(had)
+}
+
+/// Adds a note of something the main agent did and returns its number, for `attach`.
+pub fn Transcript.add_call(mut t: Transcript, text: str) -> u64 {
+    t.add(Kind.Did, text)
+    t.entries.len() - 1
+}
+
+/// Puts output or a change below a note. In a change, the first letter of each line says what happened to it.
+pub fn Transcript.attach(mut t: Transcript, number: u64, text: str, is_change: bool) {
+    if number >= t.entries.len() || text.trim().is_empty() { return }
+    let kept = if text.len() <= MAX_DETAIL {
+        text.clone()
+    } else if is_change {
+        "${text[0..text.floor_char_boundary(MAX_DETAIL)]}\n..."
+    } else { "...\n${text[text.floor_char_boundary(text.len() - MAX_DETAIL)..text.len()]}" }
+    let rich = Rich { text: t.entries[number].text.clone(), spans: t.entries[number].spans.clone() }
+    for line in tame(kept).trim_end().split("\n") {
+        let look = if !is_change { Look.Quiet } else if line.starts_with("+") { Look.Added } else if line.starts_with("-") { Look.Removed } else { Look.Quiet }
+        rich.text.push("\n")
+        rich.push(line, look)
+    }
+    t.entries[number].text = rich.text
+    t.entries[number].spans = rich.spans
+    t.entries[number].keep = if is_change { Keep.First } else { Keep.Last }
+    // Entries after it, such as notes of other calls, move down.
+    let had = t.lines.len()
+    let from = t.lines.len()
+    while from > 0 && t.lines[from - 1].entry >= number { from -= 1 }
+    t.lines.truncate(from)
+    for i in number..t.entries.len() { t.wrap_entry(i) }
+    t.hold_view(had)
+}
+
+/// Shows all of every output and change, or only a few lines again.
+pub fn Transcript.toggle_fold(mut t: Transcript) {
+    t.unfolded = !t.unfolded
+    t.wrap_all()
+}
+
+/// Replaces everything by a question. Characters that a terminal would hide are spelled out, so nothing in `detail`
+/// goes unnoticed.
+pub fn Transcript.ask(mut t: Transcript, title: str, detail: str) {
+    t.clear()
+    let lines: Vec<str> = []
+    for line in detail.split("\n") {
+        let shown = line.replace("\t", "    ")
+        lines.push(if terminal.has_term_hazard(shown) { terminal.sanitize_visible(shown) } else { shown })
+    }
+    t.begin(Entry { kind: Kind.Question, text: "${tame(title)}\n${std.text.join(lines, "\n")}" })
+}
+
+/// The first line of an entry.
+pub fn Transcript.text_of(t: Transcript, number: u64) -> str { t.entries[number].text.split("\n")[0].clone() }
+
+pub fn Transcript.height(t: Transcript) -> u64 { t.lines.len() }
+
+/// Adds to the model's text, or begins a new entry with it.
+pub fn Transcript.stream(mut t: Transcript, text: str) {
+    let last = t.entries.len()
+    if last == 0 || t.entries[last - 1].kind != Kind.Model {
+        // Replies often begin with empty lines.
+        if text.trim().is_empty() { return }
+        t.entries.push(Entry { kind: Kind.Model, text: "" })
+        t.wrap_entry(last)
+        t.tail = Tail {}
+        t.latest = ""
+        t.stream(text.trim_start())
+        return
+    }
+    let at = last - 1
+    t.latest.push(text)
+    t.tail.raw.push(tame(text))
+    let had = t.lines.len()
+    let kept = t.tail.done.text.len()
+    let begun = t.tail.done.begun
+    let taken = t.tail.done.feed(t.tail.raw, false)
+    if taken > 0 { t.tail.raw = t.tail.raw[taken..t.tail.raw.len()].clone() }
+    let now = t.tail.done.clone()
+    let _ = now.feed(t.tail.raw, true)
+    t.entries[at].text = now.text
+    t.entries[at].spans = now.spans
+    // Lines that end before the unfinished part stay as they are.
+    let stay = t.lines.len()
+    while stay > 0 && t.lines[stay - 1].entry == at && t.lines[stay - 1].start != GAP && (!begun || t.lines[stay - 1].start > kept) { stay -= 1 }
+    t.lines.truncate(stay)
+    if !begun { t.wrap_from(at, 0) } else if t.entries[at].text.len() > kept { t.wrap_from(at, kept + 1) }
+    t.hold_view(had)
+}
+
+pub fn Transcript.clear(mut t: Transcript) {
+    t.entries.clear()
+    t.lines.clear()
+    t.above = 0
+    t.latest = ""
+    t.tail = Tail {}
+}
+
+/// Keeps what is on screen in place when the person has scrolled up.
+priv fn Transcript.hold_view(mut t: Transcript, had: u64) {
+    if t.above > 0 && t.lines.len() > had { t.above += t.lines.len() - had }
+}
+
+pub fn Transcript.set_width(mut t: Transcript, width: u64) {
+    if width == t.width { return }
+    t.width = width
+    t.wrap_all()
+}
+
+priv fn Transcript.wrap_all(mut t: Transcript) {
+    t.lines.clear()
+    for i in 0..t.entries.len() { t.wrap_entry(i) }
+}
+
+priv fn Transcript.wrap_entry(mut t: Transcript, entry: u64) {
+    // Runs of short notes stay together. Everything else gets an empty line before it.
+    let kind = t.entries[entry].kind
+    if entry > 0 {
+        let small = kind == Kind.Did || kind == Kind.Agent
+        if !small || t.entries[entry - 1].kind != kind { t.lines.push(Line { entry, start: GAP, end: 0 }) }
+    }
+    let from = t.lines.len()
+    t.wrap_from(entry, 0)
+    let keep = t.entries[entry].keep
+    let count = t.lines.len() - from
+    if keep == Keep.All || t.unfolded || count <= FEW + 2 { return }
+    let hidden = Line { entry, start: FOLD, end: count - 1 - FEW }
+    if keep == Keep.First {
+        t.lines.truncate(from + 1 + FEW)
+        t.lines.push(hidden)
+        return
+    }
+    let last: Vec<Line> = []
+    for i in t.lines.len() - FEW..t.lines.len() { last.push(t.lines[i]) }
+    t.lines.truncate(from + 1)
+    t.lines.push(hidden)
+    for line in last { t.lines.push(line) }
+}
+
+priv fn Transcript.wrap_from(mut t: Transcript, entry: u64, start: u64) {
+    let at = start
+    while at <= t.entries[entry].text.len() {
+        let line = ui.tokens.next_wrapped_line(t.entries[entry].text, std.num.max(t.width, 1), mut at)
+        t.lines.push(Line { entry, start: line.start, end: line.end })
+    }
+}
+
+pub fn Transcript.scroll(mut t: Transcript, up: bool, by: u64, height: u64) {
+    let most = if t.lines.len() > height { t.lines.len() - height } else { 0 }
+    t.above = if up { std.num.min(t.above + by, most) } else if t.above > by { t.above - by } else { 0 }
+}
+
+/// The lines in a view of `height` lines.
+pub fn Transcript.visible(t: Transcript, height: u64) -> Vec<ShownLine> {
+    let end = t.lines.len() - std.num.min(t.above, t.lines.len())
+    let out: Vec<ShownLine> = []
+    for i in (end - std.num.min(end, height))..end {
+        let Line { entry, start, end: stop } = t.lines[i]
+        let kind = t.entries[entry].kind
+        if start == GAP {
+            out.push(ShownLine { kind, text: "", first: false })
+        } else if start == FOLD {
+            let text = "... $stop more lines, Ctrl+O shows them"
+            out.push(ShownLine { kind, text: text.clone(), first: false, spans: [Span { start: 0, end: text.len(), look: Look.Emphasis }] })
+        } else {
+            let spans: Vec<Span> = []
+            for span in t.entries[entry].spans {
+                if span.end <= start { continue }
+                if span.start >= stop { break }
+                spans.push(Span { start: std.num.max(span.start, start) - start, end: std.num.min(span.end, stop) - start, look: span.look })
+            }
+            out.push(ShownLine { kind, text: t.entries[entry].text[start..stop].clone(), first: start == 0, spans })
+        }
+    }
+    out
+}

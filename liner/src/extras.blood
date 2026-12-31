@@ -1,0 +1,165 @@
+/// What the person and the project add in files: instructions, skills and saved prompts.
+namespace liner
+
+/// Instructions that the main agent reads when a task calls for them.
+pub struct Skill {
+    pub name: str,
+    pub description: str,
+    pub path: str,
+}
+
+/// A saved prompt, used as `/name words`.
+pub struct Template {
+    pub name: str,
+    pub description: str,
+    pub path: str,
+}
+
+pub struct Extras {
+    pub skills: Vec<Skill> = [],
+    pub templates: Vec<Template> = [],
+}
+
+/// The project's own folder for skills and prompts.
+priv const PROJECT: str = ".liner-code"
+
+/// Finds the skills and prompts for work in `folder`. The first of a name wins, and the project's come first.
+pub fn load_extras(folder: str) -> Extras needs { std.sys.Env, std.sys.Fs } {
+    let out = Extras {}
+    let home = std.sys.Env.var("HOME") ?? "."
+    for base in [std.path.join(folder, "$PROJECT/skills"), std.path.join(folder, ".agents/skills"), std.path.join(home_folder(), "skills"), std.path.join(home, ".agents/skills")] {
+        for name in names_in(base) {
+            let path = std.path.join(std.path.join(base, name), "SKILL.md")
+            let found: Option<str> = try std.sys.Fs.read_text(path)
+            let .Some(text) = found else { continue }
+            let title = header_of(text, "name") ?? name.clone()
+            let .Some(description) = header_of(text, "description") else { continue }
+            if !out.skills.any({ s => s.name == title }) { out.skills.push(Skill { name: title, description, path }) }
+        }
+    }
+    for base in [std.path.join(folder, "$PROJECT/prompts"), std.path.join(home_folder(), "prompts")] {
+        for file in names_in(base) {
+            if !file.ends_with(".md") { continue }
+            let name = file[0..file.len() - 3].clone()
+            let path = std.path.join(base, file)
+            let found: Option<str> = try std.sys.Fs.read_text(path)
+            let .Some(text) = found else { continue }
+            let first = body_of(text).trim().split("\n")[0].clone()
+            if !out.templates.any({ t => t.name == name }) { out.templates.push(Template { name, description: header_of(text, "description") ?? first, path }) }
+        }
+    }
+    out
+}
+
+priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(folder) ?? [] { if !entry.name.starts_with(".") { out.push(entry.name.clone()) } }
+    out.sort()
+    out
+}
+
+/// Where the text after the front matter begins, and where the front matter ends. Both are 0 without one.
+priv fn parts_of(text: str) -> (u64, u64) {
+    if !text.starts_with("---\n") { return (0, 0) }
+    let end = text.find_from("\n---", 3) catch { NotFound { .. } => return (0, 0) }
+    let after = text.find_from("\n", end + 1) catch { NotFound { .. } => return (text.len(), end) }
+    (after + 1, end)
+}
+
+pub fn body_of(text: str) -> str {
+    let (from, _) = parts_of(text)
+    text[from..text.len()].clone()
+}
+
+/// The value of `name` in the front matter. Indented lines below it belong to it.
+pub fn header_of(text: str, name: str) -> Option<str> {
+    let (_, end) = parts_of(text)
+    if end == 0 { return .None }
+    let found = false
+    let value = ""
+    for line in text[4..end + 1].clone().split("\n") {
+        if found {
+            if !line.starts_with(" ") { break }
+            value.push(" ${line.trim()}")
+        } else if line.starts_with("$name:") {
+            found = true
+            value = line[name.len() + 1..line.len()].trim().clone()
+            if value == ">" || value == "|" || value == ">-" || value == "|-" { value = "" }
+        }
+    }
+    value = value.trim().clone()
+    for quote in ["\"", "'"] { if value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote) { value = value[1..value.len() - 1].clone() } }
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+/// The message that a saved prompt stands for. `$1` to `$9` are its words, and `$@` and `$ARGUMENTS` all of them. Words
+/// that the prompt has no place for go at its end.
+pub fn fill(template: str, words: str) -> str {
+    let body = body_of(template).trim().clone()
+    let list: Vec<str> = []
+    for word in words.split(" ") { if !word.is_empty() { list.push(word.clone()) } }
+    let out = ""
+    let used = false
+    let at: u64 = 0
+    while at < body.len() {
+        let next = body.find_from("$", at) catch { NotFound { .. } => body.len() }
+        out.push(body[at..next])
+        if next == body.len() { break }
+        let rest = body[next + 1..body.len()].clone()
+        at = next + 1
+        if rest.starts_with("ARGUMENTS") || rest.starts_with("@") {
+            out.push(words)
+            used = true
+            at += if rest.starts_with("@") { 1 } else { 9 }
+        } else if !rest.is_empty() && rest.byte(0) >= '1' && rest.byte(0) <= '9' {
+            let n = rest.byte(0).to_u64() - 49
+            if n < list.len() { out.push(list[n]) }
+            used = true
+            at += 1
+        } else { out.push("$") }
+    }
+    if used || words.is_empty() { out } else { "$out\n\n$words" }
+}
+
+priv const SKILL_NOTE: str = "Use this skill."
+
+/// How the chat shows a message: a skill by its command, and all else as it is.
+pub fn short_form(text: str) -> str {
+    if !text.starts_with(SKILL_NOTE) { return text.clone() }
+    let from = text.find("<skill name=\"") catch { NotFound { .. } => return text.clone() }
+    let to = text.find_from("\">", from) catch { NotFound { .. } => return text.clone() }
+    let end = text.find("\n</skill>") catch { NotFound { .. } => return text.clone() }
+    "/skill:${text[from + 13..to]} ${text[end + 9..text.len()].trim()}".trim().clone()
+}
+
+/// The message that `/skill:name words` stands for.
+pub fn skill_message(skill: Skill, text: str, words: str) -> str {
+    let out = "$SKILL_NOTE Its files are in ${std.path.parent(skill.path) ?? "."}.\n\n<skill name=\"${skill.name}\">\n${body_of(text).trim()}\n</skill>"
+    if !words.is_empty() { out.push("\n\n$words") }
+    out
+}
+
+/// Instructions for every project, then those of each folder from the top down to `folder`.
+pub fn instructions(folder: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let folders: Vec<str> = []
+    let at = folder.clone()
+    loop {
+        folders.push(at.clone())
+        let up = std.path.parent(at) ?? ""
+        if up.is_empty() || up == at { break }
+        at = up
+    }
+    folders.push(home_folder())
+    folders.reverse()
+    let out = ""
+    for place in folders {
+        for name in ["AGENTS.md", "CLAUDE.md"] {
+            let path = std.path.join(place, name)
+            let found: Option<str> = try std.sys.Fs.read_text(path)
+            let .Some(text) = found else { continue }
+            out.push("\n\nInstructions from $path:\n\n${text.trim()}")
+            break
+        }
+    }
+    out
+}

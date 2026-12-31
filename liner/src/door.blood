@@ -1,0 +1,274 @@
+/// A way in for a second terminal: while agents work, Liner answers on a socket that only the person can open.
+/// `liner-code agents` lists them, `liner-code agents watch` keeps the list current, and `liner-code agents stop 3` stops one.
+///
+/// A caller sends one line, `list` or `stop <id>`, and gets the answer up to the end of the stream.
+namespace liner
+
+/// How often the loop looks for a caller, and how long one may take.
+priv const LOOK_NS: u64 = 50_000_000
+priv const CALL_NS: u64 = 3_000_000_000
+priv const LONGEST_REQUEST: u64 = 100
+
+pub linear struct Door {
+    /// Where the socket is, or empty while it is closed.
+    path: str,
+    listener: Option<std.os.Fd>,
+    /// Who is being answered.
+    caller: Option<std.os.Fd>,
+    since_ns: u64,
+    looked_ns: u64,
+    request: std.bytes.Bytes,
+    answer: std.bytes.Bytes,
+    sent: u64,
+}
+
+/// What a caller learns of one agent.
+pub struct AgentInfo {
+    pub id: u64,
+    pub state: str,
+    pub turns: u64,
+    pub name: str,
+    pub activity: str,
+}
+
+priv fn door_folder() -> str needs { std.sys.Env } { std.path.join(home_folder(), "run") }
+
+pub fn Door.closed() -> Door {
+    Door { path: "", listener: .None, caller: .None, since_ns: 0, looked_ns: 0, request: std.bytes.Bytes.new(), answer: std.bytes.Bytes.new(), sent: 0 }
+}
+
+/// Opens the door, unless it is open. Without one everything else works, so nobody is told when it can't be opened.
+pub fn Door.open(mut d: Door) needs { std.sys.Host } {
+    if !d.path.is_empty() { return }
+    let folder = door_folder()
+    let _ = try std.sys.Fs.make_dir_all(home_folder())
+    let _ = try std.sys.Fs.create_dir_mode(folder, 448)
+    let path = std.path.join(folder, "${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000}.sock")
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.listen_with_mode(path, 8, 384)
+    let .Ok(fd) = move opened else { return }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let old = std.mem.replace<Option<std.os.Fd>>(mut d.listener, .Some(move fd))
+    if move old is .Some(stale) { std.sys.Net.close_quiet(move stale) }
+    d.path = path
+}
+
+pub fn Door.shut(mut d: Door) needs { std.sys.Host } {
+    d.hang_up()
+    let old = std.mem.replace<Option<std.os.Fd>>(mut d.listener, .None)
+    if move old is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    if !d.path.is_empty() { let _ = try std.sys.Fs.remove(d.path) }
+    d.path = ""
+}
+
+pub fn Door.discard(move d: Door) needs { std.sys.Host } {
+    d.shut()
+    let Door { listener, caller, .. } = move d
+    if move listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    if move caller is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn Door.hang_up(mut d: Door) needs { std.sys.Host } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut d.caller, .None)
+    if move old is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    d.request.clear()
+    d.answer.clear()
+    d.sent = 0
+}
+
+/// Looks after callers without waiting for them. Returns a request that needs an answer.
+pub fn Door.look(mut d: Door, now: u64) -> Option<str> needs { std.sys.Host } {
+    if d.path.is_empty() || now - d.looked_ns < LOOK_NS { return .None }
+    d.looked_ns = now
+    if d.caller.is_none() {
+        let came: Result<std.os.Fd, std.sys.IoError> = if d.listener is .Some(listener) { try std.sys.Unix.accept(listener) } else { return .None }
+        let .Ok(fd) = move came else { return .None }
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let old = std.mem.replace<Option<std.os.Fd>>(mut d.caller, .Some(move fd))
+        if move old is .Some(stale) { std.sys.Net.close_quiet(move stale) }
+        d.since_ns = now
+    }
+    if now - d.since_ns > CALL_NS {
+        d.hang_up()
+        return .None
+    }
+    if !d.answer.is_empty() {
+        d.send()
+        return .None
+    }
+    let got: Result<u64, std.sys.IoError> = if d.caller is .Some(fd) { try std.sys.Net.recv_upto(fd, mut d.request, LONGEST_REQUEST) } else { return .None }
+    let text = d.request.to_str() ?? ""
+    if text.ends_with("\n") { return .Some(text.trim().clone()) }
+    let over = match got {
+        .Ok(n) => n == 0 || d.request.len() > LONGEST_REQUEST,
+        .Err(e) => !(e.kind is .WouldBlock),
+    }
+    if over { d.hang_up() }
+    .None
+}
+
+/// Answers the request that `look` returned.
+pub fn Door.reply(mut d: Door, text: str) needs { std.sys.Host } {
+    d.answer.push_str(text)
+    d.send()
+}
+
+/// Sends what the socket takes now. The rest goes the next time.
+priv fn Door.send(mut d: Door) needs { std.sys.Host } {
+    while d.sent < d.answer.len() {
+        let went: Result<u64, std.sys.IoError> = if d.caller is .Some(fd) { try std.sys.Net.send_from(fd, d.answer, d.sent) } else { return }
+        match went {
+            .Ok(n) => d.sent += n,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { d.hang_up() }
+                return
+            },
+        }
+    }
+    d.hang_up()
+}
+
+/// The answer to `list`: the folder, then a line for each agent.
+pub fn list_text(folder: str, agents: Vec<AgentInfo>) -> str {
+    let out = "$folder\n"
+    for a in agents { out.push("${a.id}\t${a.state}\t${a.turns}\t${one_line(a.name)}\t${one_line(a.activity)}\n") }
+    out
+}
+
+/// Reads what `list_text` wrote. Lines that don't fit, as from another version, are left out.
+pub fn agents_in(text: str) -> (str, Vec<AgentInfo>) {
+    let lines = text.split("\n")
+    let out: Vec<AgentInfo> = []
+    for at in 1..lines.len() {
+        let parts = lines[at].split("\t")
+        if parts.len() != 5 { continue }
+        let id = std.num.parse_u64(parts[0]) catch { _ => continue }
+        out.push(AgentInfo { id, state: parts[1].clone(), turns: std.num.parse_u64(parts[2]) ?? 0, name: parts[3].clone(), activity: parts[4].clone() })
+    }
+    (lines[0].clone(), out)
+}
+
+// The second terminal
+
+/// A running Liner that answered.
+priv struct Running {
+    path: str,
+    pid: str,
+    folder: str,
+    agents: Vec<AgentInfo>,
+}
+
+/// Sends `request` to the Liner at `path` and returns its answer.
+priv fn call_door(path: str, request: str) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("$request\n").view_of())?
+    let out = std.bytes.Bytes.new()
+    std.sys.Net.set_nonblocking(fd, true)?
+    let until = std.sys.Clock.now() + CALL_NS
+    loop {
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut out, 16_384)
+        match got {
+            .Ok(0) => break,
+            .Ok(_) => (),
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) || std.sys.Clock.now() > until { fail e.clone() }
+                std.sys.Clock.sleep(std.time.millis(5))
+            },
+        }
+    }
+    std.sys.decode_utf8_lossy(out.view_of().to_vec())
+}
+
+priv fn running() -> Vec<Running> needs { std.sys.Host } {
+    let out: Vec<Running> = []
+    let folder = door_folder()
+    for entry in std.sys.Fs.list(folder) ?? [] {
+        if !entry.name.ends_with(".sock") { continue }
+        let path = std.path.join(folder, entry.name)
+        match (try call_door(path, "list")) {
+            .Ok(text) => {
+                let (where, agents) = agents_in(text)
+                if !where.is_empty() { out.push(Running { path, pid: entry.name[0..entry.name.find("-") ?? 0].clone(), folder: where, agents }) }
+            },
+            // Its Liner ended without removing it.
+            .Err(std.sys.IoError { kind: .Other { code }, .. }) if code == std.os.ECONNREFUSED => { let _ = try std.sys.Fs.remove(path) },
+            .Err(_) => (),
+        }
+    }
+    out
+}
+
+/// The list for the person. With several Liners in a folder, an agent's number starts with its Liner's.
+priv fn list_of(here: Vec<Running>) -> str {
+    let out = ""
+    for r in here {
+        let working: u64 = 0
+        for a in r.agents { if a.state == "working" { working += 1 } }
+        if !out.is_empty() { out.push("\n") }
+        if here.len() > 1 { out.push("liner-code ${r.pid}: ") }
+        out.push("$working working, ${r.agents.len() - working} ended\n")
+        for a in r.agents {
+            if a.state != "working" { continue }
+            let number = if here.len() > 1 { "${r.pid}.${a.id}" } else { "${a.id}" }
+            out.push("  $number  ${a.name}: ${if a.activity.is_empty() { "starting" } else { a.activity }} (turn ${a.turns})\n")
+        }
+    }
+    out
+}
+
+/// `text` without the control characters that an agent could have put into its name or commands.
+priv fn clean(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    terminal.push_sanitized(mut out, text, true)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Whether these words are for the agents of another Liner, and not a message.
+pub fn is_agents_command(words: Vec<str>) -> bool {
+    if words.is_empty() || words[0] != "agents" { return false }
+    words.len() == 1 || (words.len() == 2 && words[1] == "watch") || (words.len() > 1 && words[1] == "stop")
+}
+
+/// `liner-code agents`, with `watch` or `stop` and numbers after it.
+pub fn run_agents(words: Vec<str>, folder: str) -> u8 needs { std.sys.Host } fails { Stop } {
+    let what = if words.len() > 1 { words[1].clone() } else { "" }
+    let shown = false
+    loop {
+        let all = running()
+        let here: Vec<Running> = []
+        let elsewhere: Vec<str> = []
+        for r in all { if r.folder == folder { here.push(r.clone()) } else if !elsewhere.contains(r.folder) { elsewhere.push(r.folder.clone()) } }
+        if here.is_empty() {
+            let _ = try std.sys.Stdio.write_out(if shown { "Every agent has ended.\n" } else { "No agents work in this folder.\n" })
+            if !shown && !elsewhere.is_empty() { let _ = try std.sys.Stdio.write_out("Some do in ${std.text.join(elsewhere, ", ")}.\n") }
+            return if shown || what != "stop" { 0 } else { 1 }
+        }
+        if what == "stop" { return stop_these(here, words.slice(2, words.len()))? }
+        let clear = if what == "watch" && std.sys.Stdio.is_tty(1) { "\x1b[H\x1b[J" } else { "" }
+        if (try std.sys.Stdio.write_out("$clear${clean(list_of(here))}")) is .Err(_) || what != "watch" { return 0 }
+        shown = true
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+}
+
+priv fn stop_these(here: Vec<Running>, numbers: Vec<str>) -> u8 needs { std.sys.Host } fails { Stop } {
+    if numbers.is_empty() { fail Stop { why: "say which agent, such as: liner-code agents stop 3" } }
+    let status: u8 = 0
+    for number in numbers {
+        let dot = number.find(".") ?? 0
+        let pid = number[0..dot].clone()
+        let id = std.num.parse_u64(if dot > 0 { number[dot + 1..number.len()] } else { number }) catch { _ => fail Stop { why: "$number is not the number of an agent" } }
+        if pid.is_empty() && here.len() > 1 { fail Stop { why: "several liner-code work in this folder, so write the whole number, such as ${here[0].pid}.$id" } }
+        let said = "There is no agent $number."
+        for r in here {
+            if !pid.is_empty() && r.pid != pid { continue }
+            said = call_door(r.path, "stop $id") ?? "liner-code ${r.pid} did not answer."
+        }
+        if !said.starts_with("Stopped") { status = 1 }
+        let _ = try std.sys.Stdio.write_out("${clean(said.trim())}\n")
+    }
+    status
+}

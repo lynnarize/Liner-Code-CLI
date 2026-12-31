@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.png binary
+
+# GitHub doesn't know Blood yet. Without these lines it would call this a JavaScript project, because of the benchmarks.
+liner/bench/** linguist-detectable=false
+liner/package.sh linguist-detectable=false

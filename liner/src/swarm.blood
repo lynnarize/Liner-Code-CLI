@@ -1,0 +1,1008 @@
+/// The event loop: one thread that owns every model stream, every command and every agent.
+namespace liner
+
+priv const COMMAND_TICK_NS: u64 = 10_000_000
+priv const READ_CHUNK: u64 = 16_384
+priv const SECOND_NS: u64 = 1_000_000_000
+priv const MAX_TRIES: u64 = 8
+priv const MAX_WAIT_NS: u64 = 60_000_000_000
+priv const LEAD: u64 = 0
+/// Stands for the person in the command queue.
+priv const PERSON: u64 = std.u64.MAX
+/// How long searches may run before the loop looks at everything else.
+priv const SEARCH_NS: u64 = 4_000_000
+/// The smallest conversation worth shortening, in tokens.
+pub const LEAST_COMPACT_AT: u64 = 10_000
+
+@derive(Copy)
+pub struct Limits {
+    pub max_agents: u64,
+    pub max_commands: u64,
+    pub max_turns: u64,
+    /// A conversation of this many tokens is replaced by notes. 0 never does it.
+    pub compact_at: u64,
+}
+
+pub struct Endpoint {
+    pub provider: Provider,
+    pub url: str,
+    pub addrs: Vec<str>,
+    pub key: str,
+    pub config: http.ClientReactorConfig,
+    /// Why it can't take requests, or empty.
+    pub trouble: str = "",
+}
+
+/// An agent that waits before it asks the model again.
+@derive(Copy)
+priv struct Nap {
+    id: u64,
+    until_ns: u64,
+}
+
+/// A `wait_agents` call of the main agent.
+priv struct Wait {
+    call: u64,
+    ids: Vec<u64>,
+}
+
+/// Something to show the person, in the order it happened.
+pub enum Note {
+    /// The next piece of the main agent's text.
+    Text { text: str },
+    /// Something that happened to the main agent.
+    Did { text: str },
+    /// The main agent calls a tool. `at` counts the calls of one reply. `change` is what it does to a file.
+    Call { at: u64, call: ToolCall, tool: Tool, change: str },
+    /// What came of it. `shown` is empty when the call says it all.
+    Result { at: u64, result: ToolResult, shown: str },
+    /// What a command of the person printed.
+    Own { command: str, output: str },
+    /// Something another agent went through.
+    Agent { text: str },
+    Trouble { text: str },
+}
+
+pub linear struct Swarm {
+    pub notes: Vec<Note>,
+    pub agents: Vec<Agent>,
+    pub usage: Usage,
+    /// What agents have read and written, without what commands did and without the session.
+    pub disk: Disk,
+    pub peak_requests: u64,
+    pub session: Session,
+    /// Where agents work, with every link resolved.
+    pub folder: str,
+    pub guard: Guard,
+    /// What waits for the person, oldest first.
+    pub questions: Vec<Question>,
+    priv asked: u64,
+    pub refused: u64,
+    priv first_id: u64,
+    priv lead: Setup,
+    priv worker: Setup,
+    pub endpoint: Endpoint,
+    priv limits: Limits,
+    /// Trusted certificates, shared by every connection.
+    priv roots: std.sync.Shared<tls.TrustStore>,
+    priv core: http.ClientReactorCore,
+    /// Each agent's open response.
+    priv bodies: Vec<Option<http.BodyHandle>>,
+    /// Which agent each reactor slot works for.
+    priv owners: Map<u32, u64>,
+    priv pool: CommandPool,
+    priv jobs: Vec<Job>,
+    pub mcp: Connections,
+    priv door: Door,
+    priv ready: std.VecDeque<u64>,
+    priv naps: Vec<Nap>,
+    priv waits: Vec<Wait>,
+    /// What the person said while the main agent was working.
+    priv pending: Vec<str>,
+    /// Commands of the person that the model has not heard of.
+    priv heard: Vec<str>,
+    /// Commands of the person that still run.
+    priv own_running: u64,
+    priv searches: Vec<Search>,
+    /// Whether the main agent rests once its conversation is shorter.
+    priv rests: bool,
+    /// No request starts before this time, after the server asked for a pause.
+    priv hold_ns: u64,
+    priv jitter: std.rand.Rng,
+    priv requests: u64,
+}
+
+pub struct Start {
+    pub lead: Setup,
+    pub worker: Setup,
+    pub session: Session,
+    /// The conversation so far, already in the session file.
+    pub messages: Vec<str>,
+    /// What the person said in it.
+    pub said: Vec<str>,
+    /// What the model has to hear before the person's next message.
+    pub news: Vec<str>,
+    /// Ids below this belong to agents of earlier runs.
+    pub first_id: u64,
+}
+
+pub fn Swarm.open(move start: Start, endpoint: Endpoint, limits: Limits, rule: Rule, folder: str, move roots: tls.TrustStore) -> Swarm
+    needs { std.sys.Host, tls.Tls } fails { std.sys.IoError }
+{
+    // Every request has its own say about plain HTTP and local addresses, in its endpoint.
+    let core = http.ClientReactorCore.open(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true))?
+    let s = Swarm {
+        agents: [],
+        usage: Usage {},
+        disk: Disk {},
+        peak_requests: 0,
+        notes: [],
+        pending: [],
+        heard: [],
+        own_running: 0,
+        searches: [],
+        rests: false,
+        session: start.session.clone(),
+        folder: folder.clone(),
+        guard: Guard.new(rule, folder),
+        questions: [],
+        asked: 0,
+        refused: 0,
+        first_id: start.first_id,
+        lead: start.lead.clone(),
+        worker: start.worker.clone(),
+        endpoint: endpoint.clone(),
+        limits,
+        roots: std.sync.Shared.new<tls.TrustStore>(move roots),
+        core: move core,
+        bodies: Vec.new_linear<Option<http.BodyHandle>>(),
+        owners: Map.new(),
+        pool: CommandPool.new(std.num.max(limits.max_commands, 1)),
+        jobs: [],
+        mcp: Connections.open([], folder),
+        door: Door.closed(),
+        ready: std.VecDeque.new<u64>(),
+        naps: [],
+        waits: [],
+        hold_ns: 0,
+        jitter: std.rand.seeded(std.sys.Clock.now()),
+        requests: 0,
+    }
+    s.add_agent("main")
+    s.agents[LEAD].state = State.Done
+    s.begin(move start, endpoint)
+    s
+}
+
+/// Goes to another conversation, new or saved. Everything in the old one stops.
+pub fn Swarm.begin(mut s: Swarm, move start: Start, endpoint: Endpoint) needs { std.sys.Host, tls.Tls } {
+    let _ = s.interrupt()
+    s.heard = start.news.clone()
+    s.notes.clear()
+    s.usage = Usage {}
+    s.disk = Disk {}
+    s.first_id = start.first_id
+    s.lead = start.lead
+    s.worker = start.worker
+    s.session = start.session
+    s.endpoint = endpoint.clone()
+    s.agents.truncate(1)
+    let bodies = std.mem.replace<Vec<Option<http.BodyHandle>>>(mut s.bodies, Vec.new_linear<Option<http.BodyHandle>>())
+    Vec.drain_with<Option<http.BodyHandle>>(move bodies) { move held =>
+        if move held is .Some(body) { let _ = try s.core.submit_close(move body, .Abort, std.sys.Clock.now()) }
+    }
+    s.bodies.push_linear(.None)
+    s.agents[LEAD] = Agent { id: 0, name: "main" }
+    for message in start.messages { s.agents[LEAD].add_message(message) }
+    s.agents[LEAD].said = start.said.clone()
+    // An interrupted run can leave calls without results, which the model would refuse.
+    if start.messages.len() > 0 {
+        let calls = calls_in(start.messages[start.messages.len() - 1]) ?? []
+        if !calls.is_empty() {
+            let lost: Vec<ToolResult> = []
+            for _ in 0..calls.len() { lost.push(failed("Liner was stopped before this finished")) }
+            s.record(LEAD, results_message(calls, lost))
+        }
+    }
+    s.agents[LEAD].state = State.Done
+}
+
+priv fn Swarm.tell(mut s: Swarm, move note: Note) { s.notes.push(move note) }
+
+pub fn Swarm.take_notes(mut s: Swarm) -> Vec<Note> {
+    if !s.session.trouble.is_empty() {
+        s.tell(Note.Trouble { text: s.session.trouble.clone() })
+        s.session.trouble = ""
+    }
+    std.mem.replace<Vec<Note>>(mut s.notes, [])
+}
+
+/// What Liner itself has read and written for this conversation. Nobody counts what commands do.
+pub fn Swarm.disk_use(s: Swarm) -> str {
+    "${bytes_text(s.disk.read)} read, ${bytes_text(s.disk.written + s.session.written)} written"
+}
+
+priv fn bytes_text(n: u64) -> str {
+    if n < 1000 { "$n B" } else if n < 1_000_000 { "${n / 1000} KB" } else if n < 1_000_000_000 { "${n / 1_000_000}.${n / 100_000 % 10} MB" } else { "${n / 1_000_000_000}.${n / 100_000_000 % 10} GB" }
+}
+
+/// Whether the main agent works.
+pub fn Swarm.is_busy(s: Swarm) -> bool { !s.agents[LEAD].is_settled() }
+
+/// Whether `step` has anything to do.
+pub fn Swarm.is_active(s: Swarm) -> bool { s.is_busy() || s.own_running > 0 }
+
+/// Whether the conversation has nothing in it yet.
+pub fn Swarm.is_new(s: Swarm) -> bool { s.agents[LEAD].history.is_empty() }
+
+pub fn Swarm.lead_model(s: Swarm) -> str { s.lead.model.clone() }
+pub fn Swarm.agent_model(s: Swarm) -> str { s.worker.model.clone() }
+pub fn Swarm.compact_at(s: Swarm) -> u64 { s.limits.compact_at }
+pub fn Swarm.effort(s: Swarm) -> str { s.lead.effort.clone() }
+
+pub fn Swarm.set_lead_model(mut s: Swarm, model: str) needs { std.sys.Host } {
+    s.lead.model = model.clone()
+    s.session.model_changed(model)
+}
+
+/// Goes on with another service, or with the same one after its key or address changed. Only between two messages.
+pub fn Swarm.use_service(mut s: Swarm, endpoint: Endpoint, model: str, agent_model: str, effort: str) needs { std.sys.Host } {
+    if endpoint.provider.name != s.lead.provider {
+        s.lead.provider = endpoint.provider.name.clone()
+        s.worker.provider = endpoint.provider.name.clone()
+        s.make_portable()
+        s.session.provider_changed(endpoint.provider.name)
+    }
+    s.endpoint = endpoint.clone()
+    if model != s.lead.model { s.set_lead_model(model) }
+    s.worker.model = agent_model.clone()
+    if effort != s.lead.effort { s.set_effort(effort) }
+}
+
+/// Takes the main agent's thinking out of its conversation, since it does not fit after what comes before it changed.
+priv fn Swarm.make_portable(mut s: Swarm) {
+    let messages: Vec<str> = []
+    let all = std.json.Cursor.new("[${s.agents[LEAD].history.to_str() ?? ""}]")
+    while (all.next_elem() ?? .None) is .Some(message) { messages.push(std.bytes.to_str(message.raw() ?? []) ?? "") }
+    s.agents[LEAD].history = std.bytes.Bytes.new()
+    for message in all_portable(messages) { s.agents[LEAD].add_message(message) }
+}
+
+/// Works in another folder. Only before `begin`.
+pub fn Swarm.move_to(mut s: Swarm, folder: str) {
+    s.folder = folder.clone()
+    s.guard = Guard.new(s.guard.rule, folder)
+}
+
+/// Starts these servers in place of the ones before. `offer_tools` gives their tools to the main agent.
+pub fn Swarm.connect_tools(mut s: Swarm, specs: Vec<ServerSpec>) needs { std.sys.Host } {
+    let old = std.mem.replace<Connections>(mut s.mcp, Connections.open(specs, s.folder))
+    old.close()
+}
+
+/// Gives the main agent all of its tools, also the ones that servers have listed since.
+pub fn Swarm.offer_tools(mut s: Swarm) needs { std.sys.Host } {
+    let specs = lead_tools()
+    if s.mcp.replaces { specs.push(subagent_tool(s.limits.max_agents)) }
+    for spec in s.mcp.specs() { specs.push(spec.clone()) }
+    let tools = tools_json(specs)
+    if tools == s.lead.tools { return }
+    s.lead.tools = tools.clone()
+    s.make_portable()
+    s.session.tools_changed(tools)
+}
+
+/// Changes how hard every agent thinks from its next request on.
+pub fn Swarm.set_effort(mut s: Swarm, effort: str) needs { std.sys.Host } {
+    s.lead.effort = effort.clone()
+    s.worker.effort = effort.clone()
+    s.session.effort_changed(effort)
+}
+
+pub fn Swarm.set_agent_model(mut s: Swarm, model: str) { s.worker.model = model.clone() }
+
+/// Gives the main agent a message. While it works, the message goes along with its next request.
+pub fn Swarm.say(mut s: Swarm, text: str) needs { std.sys.Host } {
+    if s.is_busy() {
+        s.pending.push(text.clone())
+        return
+    }
+    s.agents[LEAD].revive()
+    s.rests = false
+    s.send_heard()
+    s.hear(LEAD, text)
+    s.ready.push_back(LEAD)
+}
+
+/// Runs a command of the person. The model hears of it with their next message, unless `quiet`.
+pub fn Swarm.run_own(mut s: Swarm, command: str, quiet: bool) {
+    s.own_running += 1
+    s.jobs.push(Job.new(PERSON, if quiet { 1 } else { 0 }, s.folder, command))
+}
+
+priv fn Swarm.finish_own(mut s: Swarm, done: Finished) {
+    s.own_running -= 1
+    if done.call == 0 { s.heard.push(own_command_message(done.command, done.result.text)) }
+    s.tell(Note.Own { command: done.command.clone(), output: done.result.text.clone() })
+}
+
+priv fn Swarm.send_heard(mut s: Swarm) needs { std.sys.Host } {
+    for text in std.mem.replace<Vec<str>>(mut s.heard, []) { s.record(LEAD, user_message(text)) }
+}
+
+/// Has the main agent replace its conversation by notes. Returns whether there is anything to shorten.
+pub fn Swarm.shorten(mut s: Swarm) -> bool {
+    if s.is_busy() || s.is_new() { return false }
+    s.agents[LEAD].revive()
+    s.agents[LEAD].compacting = true
+    s.rests = true
+    s.ready.push_back(LEAD)
+    true
+}
+
+/// Stops everything and leaves the conversation ready for the next message. Returns the messages that were not sent.
+pub fn Swarm.interrupt(mut s: Swarm) -> Vec<str> needs { std.sys.Host, tls.Tls } {
+    let unsent = std.mem.replace<Vec<str>>(mut s.pending, [])
+    if s.own_running > 0 {
+        s.pool.cancel(PERSON)
+        s.jobs.retain { job => job.agent != PERSON }
+        s.own_running = 0
+    }
+    if !s.is_busy() { return unsent }
+    s.waits.clear()
+    s.release(LEAD)
+    s.agents[LEAD].give_up_results("the user stopped this before it finished")
+    if s.agents[LEAD].take_results() is .Some(message) { s.record(LEAD, message) }
+    s.settle(LEAD, State.Stopped, "stopped")
+    unsent
+}
+
+pub fn Swarm.close(move s: Swarm) needs { std.sys.Host, tls.Tls } {
+    let Swarm { roots, core, bodies, pool, mcp, door, .. } = move s
+    door.discard()
+    pool.stop()
+    mcp.close()
+    Vec.drain_with<Option<http.BodyHandle>>(move bodies) { move held =>
+        if move held is .Some(body) { let _ = try core.submit_close(move body, .Abort, std.sys.Clock.now()) }
+    }
+    core.shutdown()
+    std.sync.Shared.release<tls.TrustStore>(move roots)
+}
+
+/// The id people and the model see. Only the main agent's is 0.
+priv fn Swarm.public_id(s: Swarm, i: u64) -> u64 { if i == LEAD { 0 } else { s.first_id + i - 1 } }
+
+priv fn Swarm.index_of(s: Swarm, id: u64) -> Option<u64> {
+    if id < s.first_id || id - s.first_id + 1 >= s.agents.len() { .None } else { .Some(id - s.first_id + 1) }
+}
+
+priv fn Swarm.add_agent(mut s: Swarm, name: str) -> u64 {
+    let i = s.agents.len()
+    s.agents.push(Agent { id: if i == LEAD { 0 } else { s.first_id + i - 1 }, name: name.clone() })
+    s.bodies.push_linear(.None)
+    i
+}
+
+/// Adds `message` to an agent's conversation and to the session file.
+priv fn Swarm.record(mut s: Swarm, i: u64, message: str) needs { std.sys.Host } {
+    s.agents[i].add_message(message)
+    s.session.message(s.public_id(i), message)
+}
+
+/// Gives an agent a message from whoever it works for.
+priv fn Swarm.hear(mut s: Swarm, i: u64, text: str) needs { std.sys.Host } {
+    s.agents[i].said.push(text.clone())
+    s.record(i, user_message(text))
+}
+
+/// Does what is due and waits at most `max_wait_ns` for more.
+pub fn Swarm.step(mut s: Swarm, max_wait_ns: u64) needs { std.sys.Host, tls.Tls, std.os.Libc } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    s.wake(now)
+    if s.door.look(now) is .Some(request) { s.answer_door(request) }
+    while now >= s.hold_ns && s.ready.pop_front() is .Some(i) { s.ask(i) }
+    s.pool.start_waiting(mut s.jobs)
+    let _ = s.core.poll_once(.Some(std.num.min(max_wait_ns, s.next_wait(std.sys.Clock.now()))))?
+    let events = s.core.take_events()
+    Vec.drain_with<http.ReactorEvent>(move events) { move event => s.on_event(move event) }
+    for done in s.pool.collect() {
+        if done.agent == PERSON {
+            s.finish_own(done)
+            continue
+        }
+        s.give(done.agent, done.call, done.result, done.result.text)
+        s.resume(done.agent)
+    }
+    for done in s.mcp.collect() {
+        s.give(done.agent, done.call, done.result, done.result.text)
+        s.resume(done.agent)
+    }
+    for why in std.mem.replace<Vec<str>>(mut s.mcp.troubles, []) { s.tell(Note.Trouble { text: why.clone() }) }
+    s.search()
+}
+
+/// Gives an agent the result of a call. `shown` is what the person sees of it.
+priv fn Swarm.give(mut s: Swarm, i: u64, at: u64, result: ToolResult, shown: str) {
+    if i == LEAD { s.tell(Note.Result { at, result: result.clone(), shown: if result.error { result.text.clone() } else { shown.clone() } }) }
+    s.agents[i].set_result(at, result.clone())
+}
+
+/// Goes on with the searches for a moment.
+priv fn Swarm.search(mut s: Swarm) needs { std.sys.Host } {
+    let until = std.sys.Clock.now() + SEARCH_NS
+    while s.searches.len() > 0 && std.sys.Clock.now() < until {
+        let search = s.searches.remove(0) catch { NotFound { .. } => return }
+        // Everyone gets a turn, so a small search never waits for a large one.
+        match search.advance(std.num.min(until, std.sys.Clock.now() + SEARCH_NS / 4)) {
+            .Some(result) => {
+                s.disk.read += search.read
+                s.give(search.agent, search.call, result, result.text)
+                s.resume(search.agent)
+            },
+            .None => s.searches.push(move search),
+        }
+    }
+}
+
+/// How long the loop may sleep when nothing arrives.
+priv fn Swarm.next_wait(s: Swarm, now: u64) -> u64 needs { std.sys.Clock } {
+    if s.searches.len() > 0 { return 0 }
+    let wait: u64 = if s.pool.busy > 0 || s.mcp.is_waiting() { COMMAND_TICK_NS } else { std.u64.MAX }
+    if !s.ready.is_empty() { wait = std.num.min(wait, if s.hold_ns > now { s.hold_ns - now } else { 0 }) }
+    for nap in s.naps { wait = std.num.min(wait, if nap.until_ns > now { nap.until_ns - now } else { 0 }) }
+    wait
+}
+
+priv fn Swarm.wake(mut s: Swarm, now: u64) {
+    let at: u64 = 0
+    while at < s.naps.len() {
+        if s.naps[at].until_ns > now {
+            at += 1
+            continue
+        }
+        s.ready.push_back(s.naps[at].id)
+        let _ = try s.naps.swap_remove(at)
+    }
+}
+
+/// Sends an agent's whole conversation as its next request.
+priv fn Swarm.ask(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
+    // An agent that was stopped and told to go on can be in the queue twice.
+    if s.agents[i].is_settled() || s.agents[i].ticket.is_some() { return }
+    if s.agents[i].tries == 0 {
+        if s.agents[i].turns >= s.limits.max_turns {
+            s.agents[i].cause = "max_turns"
+            s.settle(i, State.Failed, "it used all ${s.limits.max_turns} turns")
+            return
+        }
+        s.agents[i].turns += 1
+    }
+    if s.limits.compact_at > 0 && s.agents[i].tokens >= s.limits.compact_at && !s.agents[i].compacting {
+        s.agents[i].compacting = true
+        if i == LEAD { s.tell(Note.Did { text: "shortening a long conversation" }) }
+    }
+    s.agents[i].begin_request()
+    s.agents[i].activity = if s.agents[i].compacting { "shortening its conversation" } else { "thinking" }
+    let setup = if i == LEAD { s.lead.clone() } else { s.worker.clone() }
+    let body = if s.agents[i].compacting {
+        let asked = s.agents[i].history.clone()
+        asked.push_str(",")
+        asked.push_str(user_message(NOTES_PLEASE))
+        request_body(s.endpoint.provider, setup, asked)
+    } else { request_body(s.endpoint.provider, setup, s.agents[i].history) }
+    let plain = http.ClientRequest.post(s.endpoint.url).with_json_body(body).with_timeout(http.ClientTimeout.streaming())
+    let .Ok(req) = try request_headers(move plain, s.endpoint.provider, s.endpoint.key, "${s.session.id}-${s.public_id(i)}") else {
+        s.settle(i, State.Failed, "${s.endpoint.provider.key_name} has characters that a header can't hold")
+        return
+    }
+    let sent: Result<http.ReactorTicket, http.ClientError> = try {
+        let prep = s.endpoint.config.prepare_request_shared(move req, .Some(s.roots.share()), s.endpoint.addrs)?
+        .Ok(s.core.submit_open(move prep, std.sys.Clock.now())?)
+    } catch { e => .Err(e) }
+    match move sent {
+        .Ok(ticket) => {
+            s.owners.insert(ticket.slot, i)
+            s.agents[i].ticket = .Some(ticket)
+            s.requests += 1
+            s.peak_requests = std.num.max(s.peak_requests, s.requests)
+        },
+        .Err(e) => s.settle(i, State.Failed, e.describe()),
+    }
+}
+
+/// The agent an event is for, unless that agent has moved on.
+priv fn Swarm.owner(s: Swarm, slot: u32, gen: u32) -> Option<u64> {
+    let .Some(i) = s.owners.lookup(slot) else { return .None }
+    let .Some(ticket) = s.agents[i].ticket else { return .None }
+    if ticket.slot == slot && ticket.gen == gen { .Some(i) } else { .None }
+}
+
+priv fn Swarm.take_body(mut s: Swarm, i: u64) -> Option<http.BodyHandle> {
+    std.mem.replace<Option<http.BodyHandle>>(mut s.bodies[i], .None)
+}
+
+/// Lets go of an agent's request, cancelling it if it is not over.
+priv fn Swarm.drop_request(mut s: Swarm, i: u64, mode: http.ClientReactorCore.CloseMode) needs { std.sys.Host, tls.Tls } {
+    let held = s.take_body(i)
+    let .Some(ticket) = s.agents[i].ticket else {
+        if move held is .Some(body) { let _ = try s.core.submit_close(move body, .Abort, std.sys.Clock.now()) }
+        return
+    }
+    s.agents[i].ticket = .None
+    s.requests -= 1
+    let _ = s.owners.remove(ticket.slot)
+    match move held {
+        .Some(body) => { let _ = try s.core.submit_close(move body, mode, std.sys.Clock.now()) },
+        .None => { let _ = s.core.submit_cancel(ticket, std.sys.Clock.now()) },
+    }
+}
+
+priv fn Swarm.on_event(mut s: Swarm, move event: http.ReactorEvent) needs { std.sys.Host, tls.Tls, std.os.Libc } {
+    match move event {
+        .Opened { slot, gen, response } => {
+            let (status, headers, body) = http.OpenedResponse.into_parts(move response)
+            let .Some(i) = s.owner(slot, gen) else {
+                let _ = try s.core.submit_close(move body, .Abort, std.sys.Clock.now())
+                return
+            }
+            s.agents[i].status = status
+            s.agents[i].retry_after = try std.num.parse_u64(headers.get("retry-after") ?? "")
+            s.agents[i].retry_advice = headers.get("x-should-retry") ?? ""
+            let reading = try s.core.submit_read(body, READ_CHUNK, std.sys.Clock.now())
+            let old = std.mem.replace<Option<http.BodyHandle>>(mut s.bodies[i], .Some(move body))
+            if move old is .Some(stale) { let _ = try s.core.submit_close(move stale, .Abort, std.sys.Clock.now()) }
+            if reading is .Err(e) { s.request_failed(i, e) }
+        },
+        .ReadDone { slot, gen, chunk } => {
+            let .Some(i) = s.owner(slot, gen) else { return }
+            let text = s.agents[i].feed(chunk.data.view_of())
+            if !text.is_empty() && !s.agents[i].compacting {
+                if s.agents[i].activity != "writing" { s.agents[i].activity = "writing" }
+                if i == LEAD { s.tell(Note.Text { text }) }
+            }
+            if chunk.done {
+                s.drop_request(i, .Graceful)
+                s.finish_reply(i)
+                return
+            }
+            let reading: Result<(), http.ClientError> = if s.bodies[i] is .Some(body) {
+                try s.core.submit_read(body, READ_CHUNK, std.sys.Clock.now())
+            } else { .Ok(()) }
+            if reading is .Err(e) { s.request_failed(i, e) }
+        },
+        .ReadFailed { slot, gen, err } | .OpenFailed { slot, gen, err, .. } => {
+            if s.owner(slot, gen) is .Some(i) { s.request_failed(i, err) }
+        },
+        .Closed { .. } => (),
+    }
+}
+
+priv fn Swarm.request_failed(mut s: Swarm, i: u64, e: http.ClientError) needs { std.sys.Host, tls.Tls } {
+    // A connection that broke may work again. A bad certificate or address will not.
+    let lasting = match e {
+        http.ClientError.Request { kind: .Tls { kind, .. }, .. } => match kind {
+            .Closed | .Protocol | .Handshake => false,
+            .Disabled | .BadCert | .UnknownCa | .HostnameMismatch | .Expired => true,
+        },
+        http.ClientError.Request { kind: .Insecure | .PrivateAddress { .. }, .. } => true,
+        _ => false,
+    }
+    s.drop_request(i, .Abort)
+    if lasting { s.settle(i, State.Failed, e.describe()) } else { s.retry(i, e.describe()) }
+}
+
+priv fn Swarm.finish_reply(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Libc } {
+    s.usage.input += s.agents[i].reply.usage.input
+    s.usage.cached += s.agents[i].reply.usage.cached
+    s.usage.output += s.agents[i].reply.usage.output
+    if s.agents[i].compacting {
+        match s.agents[i].ending() {
+            Ending.Retry { why } => s.retry(i, why),
+            Ending.Failed { why } => s.settle(i, State.Failed, "could not shorten the conversation: $why"),
+            Ending.Done | Ending.Tools => s.compact(i),
+        }
+        return
+    }
+    let used = s.agents[i].reply.usage
+    s.agents[i].tokens = used.input + used.cached + used.output
+    match s.agents[i].ending() {
+        Ending.Retry { why } => s.retry(i, why),
+        Ending.Failed { why } => {
+            s.agents[i].cause = s.agents[i].reply.stop_reason()
+            s.settle(i, State.Failed, why)
+        },
+        Ending.Done => {
+            if s.agents[i].reply.message() is .Some(message) { s.record(i, message) }
+            if i == LEAD && !s.pending.is_empty() {
+                s.agents[i].tries = 0
+                s.send_pending()
+                s.ready.push_back(i)
+                return
+            }
+            let last = s.agents[i].reply.text.clone()
+            s.settle(i, State.Done, last)
+        },
+        Ending.Tools => {
+            s.agents[i].tries = 0
+            if s.agents[i].reply.message() is .Some(message) { s.record(i, message) }
+            s.act(i)
+        },
+    }
+}
+
+/// Replaces a conversation by the notes that its agent has just written.
+priv fn Swarm.compact(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
+    let notes = s.agents[i].reply.all_text()
+    if notes.is_empty() {
+        s.retry(i, "the model wrote no notes to shorten the conversation with")
+        return
+    }
+    s.agents[i].tries = 0
+    s.agents[i].tokens = 0
+    s.agents[i].compacting = false
+    s.agents[i].history = std.bytes.Bytes.new()
+    s.agents[i].add_message(notes_message(s.agents[i].said, notes))
+    s.session.compacted(s.public_id(i), notes)
+    if i == LEAD { s.tell(Note.Did { text: "the conversation is shorter now" }) }
+    if i == LEAD && s.rests && s.pending.is_empty() {
+        s.settle(i, State.Done, "")
+        return
+    }
+    if i == LEAD { s.send_pending() }
+    s.ready.push_back(i)
+}
+
+/// Asks again after a pause that doubles with every failure, or that the server chose.
+priv fn Swarm.retry(mut s: Swarm, i: u64, why: str) needs { std.sys.Host, tls.Tls } {
+    s.agents[i].tries += 1
+    let tries = s.agents[i].tries
+    if tries > MAX_TRIES {
+        s.settle(i, State.Failed, "$why (after $MAX_TRIES retries)")
+        return
+    }
+    let doubled = std.num.min(SECOND_NS << (tries - 1), MAX_WAIT_NS)
+    // Different pauses keep many agents from coming back at the same moment.
+    let pause = doubled / 2 + s.jitter.below(doubled / 2)
+    let now = std.sys.Clock.now()
+    if s.agents[i].retry_after is .Some(seconds) {
+        let asked = std.num.min(seconds, 3600) * SECOND_NS
+        pause = asked + s.jitter.below(SECOND_NS)
+        // A rate limit is for the whole account, so nobody asks until it is over.
+        if s.agents[i].status == 429 { s.hold_ns = std.num.max(s.hold_ns, now + asked) }
+    }
+    s.agents[i].activity = "retrying"
+    if i == LEAD { s.tell(Note.Trouble { text: "retrying in ${pause / SECOND_NS + 1} s: $why" }) }
+    s.naps.push(Nap { id: i, until_ns: now + pause })
+}
+
+/// Ends an agent's work and tells whoever waits for it. The main agent takes the others with it.
+priv fn Swarm.settle(mut s: Swarm, i: u64, state: State, outcome: str) needs { std.sys.Host, tls.Tls } {
+    s.agents[i].settle(state, outcome)
+    if i == LEAD {
+        if state == State.Failed { s.tell(Note.Trouble { text: outcome.clone() }) }
+        for other in 1..s.agents.len() { s.stop(other) }
+        s.door.shut()
+        return
+    }
+    // The session file still has it.
+    s.agents[i].history = std.bytes.Bytes.new()
+    s.tell(Note.Agent { text: "agent ${s.agents[i].id} (${s.agents[i].name}): ${state_name(state)}" })
+    s.answer_waits()
+}
+
+/// Takes back an agent's request, commands and pauses.
+priv fn Swarm.release(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
+    s.drop_request(i, .Abort)
+    s.pool.cancel(i)
+    s.mcp.cancel(i)
+    s.questions.retain { q => q.agent != i }
+    s.jobs.retain { job => job.agent != i }
+    s.searches.retain { search => search.agent != i }
+    s.naps.retain { nap => nap.id != i }
+}
+
+priv fn Swarm.stop(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
+    if s.agents[i].is_settled() { return }
+    s.release(i)
+    s.settle(i, State.Stopped, "It was stopped before it finished.")
+}
+
+/// Stops one agent for the person. Returns whether there is such an agent.
+pub fn Swarm.stop_agent(mut s: Swarm, id: u64) -> bool needs { std.sys.Host, tls.Tls } {
+    let .Some(i) = s.index_of(id) else { return false }
+    if s.agents[i].is_settled() { return true }
+    s.release(i)
+    s.settle(i, State.Stopped, STOPPED_BY_USER)
+    true
+}
+
+/// Answers a second terminal.
+priv fn Swarm.answer_door(mut s: Swarm, request: str) needs { std.sys.Host, tls.Tls } {
+    if (try std.text.strip_prefix(request, "stop ")) is .Ok(number) {
+        let id = std.num.parse_u64(number) ?? 0
+        let said = if s.index_of(id) is .Some(i) { if s.agents[i].is_settled() { "Agent $id has already ended." } else { "Stopped agent $id (${s.agents[i].name})." } } else { "There is no agent $id." }
+        let _ = s.stop_agent(id)
+        s.door.reply(said)
+        return
+    }
+    let agents: Vec<AgentInfo> = []
+    for i in 1..s.agents.len() {
+        let a = s.agents[i]
+        agents.push(AgentInfo { id: a.id, state: state_name(a.state), turns: a.turns, name: a.name.clone(), activity: a.activity.clone() })
+    }
+    s.door.reply(list_text(s.folder, agents))
+}
+
+/// What an agent said last, or `None` if there is no such agent.
+pub fn Swarm.outcome_of(s: Swarm, id: u64) -> Option<str> {
+    let .Some(i) = s.index_of(id) else { return .None }
+    .Some(if s.agents[i].is_settled() { s.agents[i].outcome.clone() } else { "It is still working (${s.agents[i].activity})." })
+}
+
+/// Adds what the person said meanwhile to the main agent's conversation.
+priv fn Swarm.send_pending(mut s: Swarm) needs { std.sys.Host } {
+    s.send_heard()
+    for text in std.mem.replace<Vec<str>>(mut s.pending, []) { s.hear(LEAD, text) }
+}
+
+pub fn state_name(state: State) -> str {
+    match state {
+        State.Working => "working",
+        State.Done => "done",
+        State.Failed => "failed",
+        State.Stopped => "stopped",
+    }
+}
+
+/// Runs the tools of a finished reply. Commands and waits answer later, the rest at once.
+priv fn Swarm.act(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Libc } {
+    s.agents[i].expect_results()
+    let calls = s.agents[i].reply.calls.clone()
+    for at in 0..calls.len() {
+        let tool = if s.mcp.tool_named(calls[at].name) is .Some(tool) { Tool.Remote { tool, input: calls[at].input.clone() } } else { tool_of(calls[at]) }
+        s.agents[i].activity = headline(tool)
+        if i == LEAD { s.tell(Note.Call { at, call: calls[at].clone(), tool: tool.clone(), change: diff_of(tool) }) }
+        if (s.guard.read_only || s.agents[i].reads_only) && (tool is Tool.Write { .. } || tool is Tool.Edit { .. }) {
+            s.give(i, at, failed(if s.guard.read_only { READ_ONLY } else { READS_ONLY }), "")
+            continue
+        }
+        if !s.guard.allows(tool) {
+            if s.guard.rule == Rule.Refuse {
+                s.refused += 1
+                s.tell(Note.Trouble { text: "refused: ${headline(tool)}" })
+                s.give(i, at, failed(NOT_ALLOWED), "")
+            } else {
+                s.asked += 1
+                s.questions.push(Question { number: s.asked, agent: i, call: at, tool: tool.clone() })
+                s.agents[i].activity = "needs your answer"
+            }
+            continue
+        }
+        let result: ToolResult = match tool {
+            Tool.Bash { command } => {
+                s.jobs.push(Job.new(i, at, s.folder, command))
+                continue
+            },
+            Tool.Search { pattern, path, glob, any_case, limit } => {
+                match (try Search.new(i, at, s.folder, path, pattern, glob, any_case, limit)) {
+                    .Ok(search) => {
+                        s.searches.push(move search)
+                        continue
+                    },
+                    .Err(e) => failed(e.why),
+                }
+            },
+            Tool.Read { path, offset, limit } => read_file(mut s.disk, s.folder, path, offset, limit),
+            Tool.Write { path, content } => write_file(mut s.disk, s.folder, path, content),
+            Tool.Edit { path, changes } => edit_file(mut s.disk, s.folder, path, changes),
+            Tool.Bad { why } => failed(why),
+            _ if i != LEAD => failed("only the main agent has ${calls[at].name}"),
+            Tool.StartAgents { tasks } => s.start_agents(tasks),
+            Tool.StopAgents { ids } => s.stop_agents(ids),
+            Tool.Subagent { task, reads_only } => {
+                let first = s.agents.len()
+                let started = s.start_agents([task])
+                if !started.error {
+                    s.agents[first].reads_only = reads_only
+                    s.waits.push(Wait { call: at, ids: [first] })
+                    continue
+                }
+                started
+            },
+            Tool.Remote { tool, input } => {
+                s.mcp.call(i, at, tool, input)
+                continue
+            },
+            Tool.WaitAgents { ids } => {
+                let .Some(refused) = s.wait_for(at, ids) else { continue }
+                refused
+            },
+        }
+        s.give(i, at, result, "")
+    }
+    if i == LEAD { s.answer_waits() }
+    s.resume(i)
+}
+
+/// Answers the oldest question, and every other that the answer covers.
+pub fn Swarm.answer(mut s: Swarm, answer: Answer) needs { std.sys.Host, std.os.Libc } {
+    let q = s.questions.remove(0) catch { NotFound { .. } => return }
+    s.guard.learn(q.tool, answer)
+    if answer == Answer.No {
+        s.give(q.agent, q.call, failed(NOT_ALLOWED), "")
+        s.resume(q.agent)
+    } else { s.carry_out(q) }
+    s.release_allowed()
+}
+
+/// Answers one question for another program.
+pub fn Swarm.answer_one(mut s: Swarm, number: u64, yes: bool) needs { std.sys.Host, std.os.Libc } {
+    for q in s.questions.clone() {
+        if q.number != number { continue }
+        s.questions.retain { other => other.number != number }
+        if yes {
+            s.carry_out(q)
+        } else {
+            s.give(q.agent, q.call, failed(NOT_ALLOWED), "")
+            s.resume(q.agent)
+        }
+        return
+    }
+}
+
+/// Goes on with whatever no longer needs an answer.
+pub fn Swarm.release_allowed(mut s: Swarm) needs { std.sys.Host, std.os.Libc } {
+    for q in std.mem.replace<Vec<Question>>(mut s.questions, []) {
+        if s.guard.allows(q.tool) { s.carry_out(q) } else { s.questions.push(q.clone()) }
+    }
+}
+
+priv fn Swarm.carry_out(mut s: Swarm, q: Question) needs { std.sys.Host, std.os.Libc } {
+    s.agents[q.agent].activity = headline(q.tool)
+    let result = match q.tool {
+        Tool.Bash { command } => {
+            s.jobs.push(Job.new(q.agent, q.call, s.folder, command))
+            return
+        },
+        Tool.Remote { tool, input } => {
+            s.mcp.call(q.agent, q.call, tool, input)
+            return
+        },
+        Tool.Search { pattern, path, glob, any_case, limit } => {
+            match (try Search.new(q.agent, q.call, s.folder, path, pattern, glob, any_case, limit)) {
+                .Ok(search) => {
+                    s.searches.push(move search)
+                    return
+                },
+                .Err(e) => failed(e.why),
+            }
+        },
+        Tool.Read { path, offset, limit } => read_file(mut s.disk, s.folder, path, offset, limit),
+        // The rule may have changed while this waited.
+        Tool.Write { .. } | Tool.Edit { .. } if s.guard.read_only => failed(READ_ONLY),
+        Tool.Write { path, content } => write_file(mut s.disk, s.folder, path, content),
+        Tool.Edit { path, changes } => edit_file(mut s.disk, s.folder, path, changes),
+        _ => return,
+    }
+    s.give(q.agent, q.call, result, "")
+    s.resume(q.agent)
+}
+
+/// Continues an agent once every tool result is in.
+priv fn Swarm.resume(mut s: Swarm, i: u64) needs { std.sys.Host } {
+    if s.agents[i].is_settled() { return }
+    let .Some(message) = s.agents[i].take_results() else { return }
+    s.record(i, message)
+    if i == LEAD { s.send_pending() }
+    s.ready.push_back(i)
+}
+
+pub fn headline(tool: Tool) -> str {
+    match tool {
+        Tool.Read { path, .. } => "read $path",
+        Tool.Write { path, .. } => "write $path",
+        Tool.Edit { path, .. } => "edit $path",
+        Tool.Bash { command } => "bash: ${first_line(command)}",
+        Tool.Search { pattern, path, glob, .. } => {
+            let place = if path.is_empty() || path == "." { "" } else { " in $path" }
+            if pattern.is_empty() { "find $glob$place" } else { "grep $pattern$place${if glob.is_empty() { "" } else { " ($glob)" }}" }
+        },
+        Tool.StartAgents { tasks } => "starting ${agent_count(tasks.len())}",
+        Tool.WaitAgents { .. } => "waiting for agents",
+        Tool.StopAgents { ids } => "stopping ${agent_count(ids.len())}",
+        Tool.Subagent { task, .. } => "waiting for ${task.name}",
+        Tool.Remote { tool, .. } => tool.spec.name.clone(),
+        Tool.Bad { why } => "bad tool call: $why",
+    }
+}
+
+priv fn agent_count(n: u64) -> str { if n == 1 { "1 agent" } else { "$n agents" } }
+
+priv fn first_line(text: str) -> str {
+    let end = std.num.min(text.find("\n") ?? text.len(), 100)
+    let head = text[0..text.floor_char_boundary(end)]
+    if head.len() == text.len() { text.clone() } else { "$head ..." }
+}
+
+// Tools of the main agent
+
+priv fn Swarm.start_agents(mut s: Swarm, tasks: Vec<Task>) -> ToolResult needs { std.sys.Host } {
+    if tasks.is_empty() { return failed("agents is empty") }
+    let running: u64 = 0
+    for i in 1..s.agents.len() { if !s.agents[i].is_settled() { running += 1 } }
+    if running + tasks.len() > s.limits.max_agents {
+        return failed("at most ${s.limits.max_agents} agents can run at once and $running are running; none were started")
+    }
+    s.door.open()
+    let text = "Started:"
+    for task in tasks {
+        let i = s.add_agent(first_line(task.name))
+        s.session.agent_started(s.public_id(i), s.agents[i].name)
+        s.hear(i, task.task)
+        s.ready.push_back(i)
+        text.push("\n${s.public_id(i)}: ${s.agents[i].name}")
+    }
+    ToolResult { text }
+}
+
+priv fn Swarm.stop_agents(mut s: Swarm, ids: Vec<u64>) -> ToolResult needs { std.sys.Host, tls.Tls } {
+    let indexes: Vec<u64> = []
+    for id in ids {
+        let .Some(i) = s.index_of(id) else { return failed("there is no agent $id; none were stopped") }
+        indexes.push(i)
+    }
+    for i in indexes {
+        s.stop(i)
+        s.agents[i].reported = true
+    }
+    ToolResult { text: "Stopped ${indexes.len()} agents" }
+}
+
+/// Registers a wait. Returns a result only if there is nothing to wait for.
+priv fn Swarm.wait_for(mut s: Swarm, call: u64, ids: Vec<u64>) -> Option<ToolResult> {
+    let indexes: Vec<u64> = []
+    for id in ids {
+        let .Some(i) = s.index_of(id) else { return .Some(failed("there is no agent $id")) }
+        indexes.push(i)
+    }
+    if ids.is_empty() {
+        for i in 1..s.agents.len() { if !s.agents[i].reported { indexes.push(i) } }
+        if indexes.is_empty() { return .Some(ToolResult { text: "No agents are running, and you have seen every reply." }) }
+    }
+    s.waits.push(Wait { call, ids: indexes })
+    .None
+}
+
+/// Answers each wait whose agents are all settled.
+priv fn Swarm.answer_waits(mut s: Swarm) needs { std.sys.Host } {
+    let at: u64 = 0
+    while at < s.waits.len() {
+        if s.waits[at].ids.any({ i => !s.agents[i].is_settled() }) {
+            at += 1
+            continue
+        }
+        let wait = s.waits.swap_remove(at) catch { NotFound { .. } => return }
+        let text = s.replies(wait.ids)
+        s.give(LEAD, wait.call, ToolResult { text }, "")
+        s.resume(LEAD)
+    }
+}
+
+/// The last words of `ids`, sharing `MAX_OUTPUT` between them.
+priv fn Swarm.replies(mut s: Swarm, ids: Vec<u64>) -> str {
+    let share = MAX_OUTPUT / std.num.max(ids.len(), 1)
+    let text = ""
+    for i in ids {
+        let a = s.agents[i].clone()
+        s.agents[i].reported = true
+        if !text.is_empty() { text.push("\n\n") }
+        text.push("## Agent ${a.id} (${a.name}): ${state_name(a.state)}\n")
+        if a.outcome.len() <= share {
+            text.push(a.outcome)
+        } else {
+            text.push(a.outcome[0..a.outcome.floor_char_boundary(share)])
+            text.push("\n[cut at $share of ${a.outcome.len()} bytes; wait for fewer agents at once to see more]")
+        }
+    }
+    text
+}
