@@ -1,4 +1,5 @@
-/// What agents may do without asking: anything but commands, and file changes outside the working folder.
+/// What agents may do without asking: anything but commands, and file changes outside the working folder. Git commands
+/// that others would suffer from are asked about even after a yes to everything.
 namespace liner
 
 @derive(Copy, Eq)
@@ -8,6 +9,8 @@ pub enum Rule {
     Allow,
     /// Nobody is there to ask.
     Refuse,
+    /// Nobody watches, and no command is refused but those that change what others see: pushes, and changes on GitHub.
+    Alone,
     /// Another program decides, each time: about every command and every change, and about reading what is private.
     Each,
 }
@@ -20,6 +23,8 @@ pub struct Guard {
     pub rule: Rule,
     /// Whether no file may change, whatever the rule.
     pub read_only: bool = false,
+    /// Whether somebody is there to ask.
+    pub attended: bool = true,
     /// The working folder, with every link resolved.
     priv folder: str,
     /// Programs whose plain commands the person has allowed.
@@ -39,7 +44,13 @@ pub struct Question {
 pub fn Guard.new(rule: Rule, folder: str) -> Guard { Guard { rule, folder: folder.clone() } }
 
 pub fn Guard.allows(g: Guard, tool: Tool) -> bool needs { std.sys.Fs } {
-    if g.rule == Rule.Allow { return true }
+    if tool is Tool.Bash { command } {
+        let harm = harm_in(command)
+        if g.rule == Rule.Alone { return harm == Harm.None || harm == Harm.OwnWork }
+        if harm == Harm.Shared { return false }
+        if harm == Harm.OwnWork && g.rule == Rule.Ask { return false }
+    }
+    if g.rule == Rule.Allow || g.rule == Rule.Alone { return true }
     if g.rule == Rule.Each {
         return match tool {
             Tool.Bash { .. } | Tool.Write { .. } | Tool.Edit { .. } => false,
@@ -126,5 +137,106 @@ pub fn is_inside(folder: str, path: str) -> bool needs { std.sys.Fs } {
         let up = std.path.parent(at) ?? ""
         if up == at { return false }
         at = if up.is_empty() { "." } else { up }
+    }
+}
+
+// Git
+
+/// The worst that a command could do with Git or GitHub.
+@derive(Copy, Eq)
+pub enum Harm {
+    None,
+    /// It throws away work on this computer: changes, commits or branches.
+    OwnWork,
+    /// It changes what others see, in a way that can be put right.
+    Published,
+    /// It overwrites or deletes what others see.
+    Shared,
+}
+
+priv fn worse(a: Harm, b: Harm) -> Harm {
+    for harm in [Harm.Shared, Harm.Published, Harm.OwnWork] { if a == harm || b == harm { return harm } }
+    Harm.None
+}
+
+/// Looks for Git and GitHub commands anywhere in `command`, also in quotes and after `sudo` and the like. It can only
+/// see what is written there: a script or an alias can hide the same.
+pub fn harm_in(command: str) -> Harm {
+    let text = command.replace("\\\n", " ").replace("\\", "").replace("\"", " ").replace("'", " ").replace("\t", " ")
+    for sign in ["&", "|", ";", "(", ")", "`", "<", ">"] { text = text.replace(sign, "\n") }
+    let worst = Harm.None
+    for line in text.split("\n") {
+        let words: Vec<str> = []
+        for word in line.split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+        for at in 0..words.len() {
+            let name = std.path.file_name(words[at]) ?? words[at].clone()
+            if name == "git" { worst = worse(worst, git_harm(words.slice(at + 1, words.len()))) }
+            if name == "gh" { worst = worse(worst, github_harm(words.slice(at + 1, words.len()))) }
+        }
+    }
+    worst
+}
+
+/// Whether `words` have the option `long`, which Git also takes shortened to `least`, or the letter `short`.
+priv fn has_option(words: Vec<str>, least: str, long: str, short: str) -> bool {
+    words.any { word =>
+        if word.starts_with("--") {
+            let name = word[0..word.find("=") ?? word.len()]
+            name.starts_with(least) && (long.starts_with(name) || name.starts_with(long))
+        } else { !short.is_empty() && word.starts_with("-") && word.contains(short) }
+    }
+}
+
+priv fn git_harm(words: Vec<str>) -> Harm {
+    let at: u64 = 0
+    // Options before the command, some of which take the next word.
+    while at < words.len() && words[at].starts_with("-") {
+        at += match words[at] { "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env" => 2, _ => 1 }
+    }
+    if at >= words.len() { return Harm.None }
+    let args = words.slice(at + 1, words.len())
+    let forced = has_option(args, "--fo", "--force", "f")
+    let first = if args.is_empty() { "" } else { args[0].clone() }
+    match words[at] {
+        "push" => {
+            // `+main` forces one branch, and `:main` deletes it.
+            let overwrites = args.any { word => word.starts_with("+") || (word.starts_with(":") && word.len() > 1) }
+            if forced || overwrites || has_option(args, "--de", "--delete", "d") || has_option(args, "--mi", "--mirror", "") || has_option(args, "--pr", "--prune", "") { Harm.Shared } else { Harm.Published }
+        },
+        "send-pack" | "http-push" => Harm.Shared,
+        "reset" => if has_option(args, "--har", "--hard", "") || has_option(args, "--mer", "--merge", "") { Harm.OwnWork } else { Harm.None },
+        "clean" => if has_option(args, "--dr", "--dry-run", "n") { Harm.None } else { Harm.OwnWork },
+        "restore" => if has_option(args, "--stag", "--staged", "S") && !has_option(args, "--wo", "--worktree", "W") { Harm.None } else { Harm.OwnWork },
+        "checkout" | "switch" => if forced || has_option(args, "--di", "--discard-changes", "") || args.contains("--") || args.contains(".") { Harm.OwnWork } else { Harm.None },
+        "branch" => if forced || has_option(args, "--de", "--delete", "d") || has_option(args, "--de", "--delete", "D") || has_option(args, "--mo", "--move", "M") { Harm.OwnWork } else { Harm.None },
+        "tag" => if forced || has_option(args, "--de", "--delete", "d") { Harm.OwnWork } else { Harm.None },
+        "stash" => if first == "drop" || first == "clear" { Harm.OwnWork } else { Harm.None },
+        "reflog" => if first == "expire" || first == "delete" { Harm.OwnWork } else { Harm.None },
+        "worktree" => if first == "remove" && forced { Harm.OwnWork } else { Harm.None },
+        "update-ref" => if has_option(args, "--de", "--delete", "d") || args.contains("--stdin") { Harm.OwnWork } else { Harm.None },
+        "gc" => if has_option(args, "--pr", "--prune", "") { Harm.OwnWork } else { Harm.None },
+        "prune" | "filter-branch" | "filter-repo" => Harm.OwnWork,
+        _ => Harm.None,
+    }
+}
+
+/// What GitHub's own program would do. Everything but looking counts.
+priv fn github_harm(words: Vec<str>) -> Harm {
+    let plain: Vec<str> = []
+    for word in words { if !word.starts_with("-") { plain.push(word.clone()) } }
+    if plain.is_empty() { return Harm.None }
+    if plain[0] == "api" {
+        for word in words { if std.text.ascii_lower_str(word).contains("delete") { return Harm.Shared } }
+        for word in words {
+            if word.starts_with("-X") || word.starts_with("--method") || word.starts_with("-f") || word.starts_with("-F") || word.starts_with("--field") || word.starts_with("--raw-field") || word.starts_with("--input") { return Harm.Published }
+        }
+        return Harm.None
+    }
+    match plain[0] { "search" | "status" | "help" | "version" | "browse" | "completion" | "auth" => return Harm.None, _ => () }
+    if plain.len() < 2 { return Harm.None }
+    match plain[1] {
+        "view" | "list" | "ls" | "status" | "diff" | "checks" | "checkout" | "clone" | "download" | "watch" | "verify" | "get" => Harm.None,
+        "delete" | "archive" | "delete-asset" | "remove" => Harm.Shared,
+        _ => Harm.Published,
     }
 }

@@ -10,6 +10,7 @@ pub struct Job {
     pub command: str,
     /// Where it runs.
     pub folder: str,
+    pub limit_ns: u64 = COMMAND_LIMIT_NS,
     /// The first `FIRST_KEPT` bytes that it printed.
     priv head: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// What came after them. Only its last `LAST_KEPT` bytes count, where a build or a test says what went wrong.
@@ -150,7 +151,7 @@ pub fn CommandPool.collect(mut p: CommandPool) -> Vec<Finished> needs { std.sys.
             job.exit = child.try_wait() catch { _ => .None }
             if job.exit.is_some() { job.heard_ns = now }
         }
-        let expired = now - job.started_ns > COMMAND_LIMIT_NS
+        let expired = now - job.started_ns > job.limit_ns
         let endless = job.printed > MOST_PRINTED
         let leaves = heard == Heard.Quiet && job.exit.is_some() && now - job.heard_ns > AFTERWARDS_NS
         if heard != Heard.Ended && !expired && !endless && !leaves {
@@ -163,11 +164,11 @@ pub fn CommandPool.collect(mut p: CommandPool) -> Vec<Finished> needs { std.sys.
         let error = true
         if leaves {
             if job.exit is .Some(exit) { error = add_exit(mut text, exit) }
-            text.push("\n[something it started still runs, as process group ${job.group}. It ends when Liner does, or with kill -- -${job.group}]")
+            text.push("\n[something it started still runs, as process group ${job.group}. It ends when Liner does, or with kill -TERM -${job.group}]")
             p.left.push_linear(move child)
         } else if heard != Heard.Ended {
             child.abort()
-            text.push(if endless { "\n[stopped after it printed ${job.printed} bytes]" } else { "\n[stopped after ${COMMAND_LIMIT_NS / 1_000_000_000} s]" })
+            text.push(if endless { "\n[stopped after it printed ${job.printed} bytes]" } else { "\n[stopped after ${job.limit_ns / 1_000_000_000} s]" })
         } else {
             match (try child.close_exit()) {
                 .Ok(exit) => error = add_exit(mut text, exit),

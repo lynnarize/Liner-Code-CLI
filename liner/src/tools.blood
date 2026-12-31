@@ -21,6 +21,8 @@ pub struct ToolSpec {
 pub struct Task {
     pub name: str,
     pub task: str,
+    /// The command that says whether it is done, when nobody watches.
+    pub check: str = "",
 }
 
 priv struct Change {
@@ -103,6 +105,24 @@ pub fn lead_tools() -> Vec<ToolSpec> {
     out
 }
 
+/// The tools of a main agent that nobody watches. Its agents work in copies of the project, and Liner checks what they did.
+pub fn work_tools() -> Vec<ToolSpec> {
+    let out = file_tools()
+    for tool in lead_tools() {
+        if tool.name != "start_agents" && tool.name != "wait_agents" && tool.name != "stop_agents" { continue }
+        out.push(match tool.name {
+            "start_agents" => ToolSpec {
+                name: "start_agents",
+                description: "Start agents that work at the same time as you, each in its own copy of the project as it is now. They see only their task, so put everything they need in it. When one ends, its check runs in its copy: if it fails, the agent repairs its work, and if it passes, its work is combined into your working folder. Returns their ids at once.",
+                schema: r#"{"type":"object","properties":{"agents":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","description":"What it does, in a few words. It becomes the commit message."},"task":{"type":"string"},"check":{"type":"string","description":"A shell command that fails now and passes only once this task is done, as narrow and quick as possible. Leave it out only if no command can tell."}},"required":["name","task"]}}},"required":["agents"]}"#,
+            },
+            "wait_agents" => ToolSpec { name: "wait_agents", description: "Wait until agents have ended and return their final replies. Without ids, waits for every agent whose reply you have not seen. The work of those that are done is in your working folder by then.", schema: tool.schema.clone() },
+            _ => tool.clone(),
+        })
+    }
+    out
+}
+
 /// Takes the place of the app's own `subagent`, which starts a whole process for each agent.
 pub fn subagent_tool(most: u64) -> ToolSpec {
     ToolSpec {
@@ -138,7 +158,7 @@ pub fn tool_of(call: ToolCall) -> Tool {
                 let tasks: Vec<Task> = []
                 let agents = input.field("agents")?
                 while agents.next_elem()? is .Some(agent) {
-                    tasks.push(Task { name: agent.str_or("name", "")?, task: agent.field("task")?.as_str()? })
+                    tasks.push(Task { name: agent.str_or("name", "")?, task: agent.field("task")?.as_str()?, check: agent.str_or("check", "")? })
                 }
                 Tool.StartAgents { tasks }
             },

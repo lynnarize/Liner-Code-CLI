@@ -77,3 +77,33 @@ test "saving keeps permissions and links" {
         let _ = try std.sys.Fs.remove_tree(top)
     }
 }
+
+test "what a Git command could destroy is seen however it is written" {
+    for command in [
+        "git push --force", "git push -f origin main", "git push -uf origin main", "git push --force-with-lease=main", "git push origin +main", "git push origin :main", "git push origin --delete main", "git push -d origin x",
+        "git push --mirror", "git -C /x -c a=b push --force", "cd x && git  push  --forc", "sudo git push -f", "bash -c 'git push -f'", "X=1 /usr/bin/git 'push' \"--force\"", "git push \\\n  --force", "echo $(git push -f)",
+        "gh repo delete me/x --yes", "gh release delete v1", "gh api -X DELETE repos/me/x", "gh api --method=delete repos/me/x",
+    ] { assert harm_in(command) == Harm.Shared }
+    for command in ["git push", "git push -u origin main", "git push --follow-tags", "gh pr create --fill", "gh pr merge 3", "gh api repos/me/x -f name=y"] { assert harm_in(command) == Harm.Published }
+    for command in ["git reset --hard HEAD~3", "git clean -fdx", "git branch -D x", "git branch -d x", "git checkout -- .", "git checkout .", "git checkout -f main", "git restore a.txt", "git stash drop", "git stash clear", "git reflog expire --all", "git tag -d v1", "git filter-branch x"] {
+        assert harm_in(command) == Harm.OwnWork
+    }
+    for command in ["git status", "git add -A && git commit -m 'force'", "git clean -n", "git restore --staged a", "git reset a", "git checkout main", "git branch -a", "git log --format=%h", "git fetch", "git stash", "gh pr view 3", "gh run list", "ls -f", "git diff --stat"] {
+        assert harm_in(command) == Harm.None
+    }
+}
+
+test "no earlier yes covers a forced push, and a yes to git covers no lost work" {
+    provide { std.sys.Host } {
+        let g = Guard.new(Rule.Ask, "/tmp")
+        g.learn(Tool.Bash { command: "git status" }, Answer.YesToPrograms)
+        assert g.allows(Tool.Bash { command: "git push" })
+        assert !g.allows(Tool.Bash { command: "git push --force" }) && !g.allows(Tool.Bash { command: "git reset --hard" })
+        g.learn(Tool.Bash { command: "ls" }, Answer.YesToAll)
+        assert g.allows(Tool.Bash { command: "git reset --hard" })
+        assert !g.allows(Tool.Bash { command: "git push --force" })
+        let alone = Guard.new(Rule.Alone, "/tmp")
+        assert alone.allows(Tool.Bash { command: "rm -rf build && git reset --hard && npm test" }) && alone.allows(Tool.Write { path: "/x", content: "" })
+        assert !alone.allows(Tool.Bash { command: "git push" }) && !alone.allows(Tool.Bash { command: "gh pr merge 3" })
+    }
+}

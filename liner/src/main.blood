@@ -6,7 +6,7 @@ pub const VERSION: str = "0.5.1"
 @derive(cli.Command)
 @cli.Command(name: "liner-code", about: "Liner Code Cli: a light coding agent that runs many subagents at once")
 priv struct Args {
-    @cli.Command(positional: true, value_name: "MESSAGE", help: "open the chat with this message. The word acp alone lets another app drive Liner, over the Agent Client Protocol. From a second terminal, agents lists the agents at work in this folder, agents watch keeps the list current, and agents stop 3 stops one") message: Vec<str>,
+    @cli.Command(positional: true, value_name: "MESSAGE", help: "open the chat with this message. The word acp alone lets another app drive Liner, over the Agent Client Protocol. From a second terminal, agents lists the agents at work in this folder, agents watch keeps the list current, and agents stop 3 stops one. For a goal that Liner pursues alone, see --check") message: Vec<str>,
     @cli.Command(short: "p", last_wins: true, value_name: "TEXT", help: "do this and exit, instead of opening the chat") prompt: Option<str>,
     @cli.Command(short: "c", long: "continue", help: "continue the newest session of this folder") resume_latest: bool,
     @cli.Command(short: "r", last_wins: true, value_name: "ID", help: "continue this session") resume: Option<str>,
@@ -22,10 +22,15 @@ priv struct Args {
     @cli.Command(last_wins: true, value_name: "URL", help: "server to use instead of the provider's") base_url: Option<str>,
     @cli.Command(last_wins: true, value_name: "FILE", help: "PEM certificates to trust instead of the system's") ca_file: Option<str>,
     @cli.Command(help: "with acp: only talk, with no tools but those of the app's own server") chat: bool,
+    @cli.Command(last_wins: true, value_name: "COMMAND", help: "with work: the command that passes once the goal is met. liner-code work \"the goal\" --check \"npm test\" --budget 2 works in the background until it does, on a branch of its own. work status, work stop and work resume look after it") check: Option<str>,
+    @cli.Command(last_wins: true, value_name: "DOLLARS", help: "with work: how much it may spend") budget: Option<str>,
+    @cli.Command(last_wins: true, value_name: "N", help: "with work: how many tokens it may use, for models without a known price") max_tokens: Option<u64>,
+    @cli.Command(last_wins: true, value_name: "N", help: "with work: how long it may take (default: 8)") hours: Option<str>,
+    @cli.Command(last_wins: true, value_name: "COMMAND", help: "with work: makes a new copy of the project ready, such as npm ci. LINER_PROJECT names the original") setup: Option<str>,
     @cli.Command(help: "print the version") version: bool,
 }
 
-priv fn load_roots(ca_file: Option<str>) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { tls.Error } {
+pub fn load_roots(ca_file: Option<str>) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { tls.Error } {
     let .Some(path) = ca_file else { return tls.TrustStore.system()? }
     let pem = std.sys.Fs.read(path) catch { fault => fail tls.Error.Io { fault } }
     tls.TrustStore.from_pem(pem.view_of())?
@@ -47,9 +52,14 @@ priv fn run(args: Args) -> u8
     fails { Stop, SessionError, std.sys.IoError }
 {
     if args.prompt.is_none() && is_agents_command(args.message) { return run_agents(args.message, std.sys.Fs.resolve(".")?)? }
+    let settings = load_settings()?
+    let works = args.prompt.is_none() && is_work_command(args.message)
+    if works && args.message.len() == 3 && args.message[1] == "run" { return do_work(args.message[2], settings)? }
+    if !works && (args.check.is_some() || args.budget.is_some() || args.max_tokens.is_some() || args.hours.is_some() || args.setup.is_some()) {
+        fail Stop { why: "--check, --setup, --budget, --max-tokens and --hours go with work: liner-code work \"the goal\" --check \"npm test\" --budget 2" }
+    }
     let trusted: Result<tls.TrustStore, tls.Error> = try load_roots(args.ca_file)
     let .Ok(roots) = move trusted else { fail Stop { why: "could not load the trusted certificates" } }
-    let settings = load_settings()?
     let limits = Limits {
         max_agents: args.max_agents ?? settings.max_agents,
         max_commands: args.max_commands ?? settings.max_commands,
@@ -58,6 +68,8 @@ priv fn run(args: Args) -> u8
     }
     if limits.compact_at > 0 && limits.compact_at < LEAST_COMPACT_AT { fail Stop { why: "--compact-at must be 0 or at least $LEAST_COMPACT_AT" } }
     let folder = std.sys.Fs.resolve(".")?
+    let asked = WorkArgs { check: args.check.clone() ?? "", setup: args.setup.clone() ?? "", budget: args.budget.clone() ?? "", max_tokens: args.max_tokens ?? 0, hours: args.hours.clone() ?? "", ca_file: args.ca_file.clone() ?? "" }
+    if works && is_about_work(args.message) { return tend_work(args.message, asked, folder)? }
     let for_app = args.message.len() == 1 && args.message[0] == "acp" && args.prompt.is_none()
     if args.chat && !for_app { fail Stop { why: "--chat goes with acp: liner-code acp --chat" } }
     if for_app { return serve(args, settings, limits, folder, move roots)? }
@@ -79,6 +91,7 @@ priv fn run(args: Args) -> u8
     }
     if args.agent_model is .Some(model) { choice.agent_model = model.clone() }
     if args.effort is .Some(effort) { choice.effort = effort.clone() }
+    if works { return start_work(args.message[1], asked, settings, provider, choice, limits, folder)? }
     let extras = load_extras(folder)
     let start = if saved is .Some(old) { saved_start(folder, old, args.agent_model) } else { new_start(folder, choice, extras)? }
 
@@ -96,6 +109,7 @@ priv fn run(args: Args) -> u8
         if args.effort is .Some(effort) { if effort != swarm.effort() { swarm.set_effort(effort) } }
     }
     if !chat {
+        swarm.guard.attended = false
         swarm.say(prompt)
         return run_once(mut swarm)?
     }
