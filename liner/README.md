@@ -173,7 +173,8 @@ Conversations are shortened at `compact_at` tokens, or at three quarters of the 
 - The app is asked about every command, every change of a file, and reading outside the project or in an `.env` file. It gets one question at a time about each program, so one answer that the app remembers can cover many agents.
 - Each started agent is one call named `delegate_task: <name>` for as long as it works. The Liner Code app shows it as an agent, and says about once a second what it does now.
 - The Liner Code app has a tool `subagent` that starts a whole process for each agent. Liner Code Cli leaves that one out and runs its own light agents under the same name, so nothing in the app has to change. An agent that was started only to read can't use `write` or `edit`, but a command that you allow can still change files.
-- To stop one agent and not the whole turn, use `liner-code agents stop` in a terminal. The app has no button for that.
+- The call of a started agent also carries `_meta["liner-code"].agent`: its number, what it does now, how many tools it called, its tokens, and the steps that are new or changed since the last update. An app can put those together into a list.
+- To stop one agent and not the whole turn, an app sends `_liner-code/stop_agent` with the `sessionId` and the number as `agent`, and hears `{"stopped": true}`, or `false` if that agent had already ended. In a terminal, `liner-code agents stop` does the same.
 - The app can choose the model, the effort and a read-only mode, stop a turn, and continue a conversation from any folder.
 - MCP servers that the app names are started, and the main agent gets their tools as `<server>_<tool>`. Those of the server `liner` don't ask. Only servers that are commands work, not web addresses.
 

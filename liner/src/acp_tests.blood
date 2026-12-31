@@ -58,3 +58,27 @@ test "another app is asked about every command, every change and what is private
         assert !g.allows(Tool.Read { path: ".env.local", offset: 1, limit: 1 })
     }
 }
+
+test "an app hears of each step once as it begins and once as it ends" {
+    let agent = Agent { id: 3, name: "one", activity: "read a.ts" }
+    agent.called = 1
+    agent.add_step(0, Tool.Read { path: "a.ts", offset: 1, limit: 1 }, 5)
+    agent.called = 2
+    agent.add_step(1, Tool.Bash { command: "npm\ntest" }, 6)
+    agent.end_step(0, false)
+    // The first began and ended in between, so it comes once.
+    assert agent_meta(agent, agent.take_steps(), false) == r#""_meta":{"liner-code":{"agent":{"id":3,"state":"working","now":"Run npm test","tools":2,"steps":[{"n":1,"title":"Read a.ts","kind":"read","status":"done","path":"a.ts","at":5},{"n":2,"title":"Run npm test","kind":"execute","status":"running","at":6}]}}}"#
+    assert !agent.has_new_steps() && agent.steps.len() == 1
+    agent.activity = "needs your answer"
+    assert agent_meta(agent, [], false).contains(r#""now":"Needs your answer""#)
+    // A later reply's first call is not the one of before.
+    agent.end_step(1, true)
+    agent.called = 3
+    agent.add_step(1, Tool.Write { path: "b", content: "" }, 7)
+    let told = agent.take_steps()
+    assert told.len() == 2 && told[0].state == StepState.Failed && told[1].state == StepState.Running
+    agent.settle(State.Stopped, "why")
+    agent.end_steps()
+    assert agent_meta(agent, agent.take_steps(), true) == r#""_meta":{"liner-code":{"agent":{"id":3,"state":"stopped","tools":3,"report":"why","steps":[{"n":3,"title":"Write b","kind":"edit","status":"failed","path":"b","at":7}]}}}"#
+    assert agent.steps.is_empty()
+}

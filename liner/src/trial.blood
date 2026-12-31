@@ -52,8 +52,8 @@ pub struct Trial {
     pub sent_back: u64 = 0,
     priv attempts: Map<u64, Attempt> = Map.new(),
     /// What waits for its turn in `tree`, where one thing happens at a time.
-    priv line: std.VecDeque<Step> = std.VecDeque.new(),
-    priv step: Option<Step> = .None,
+    priv line: std.VecDeque<Stage> = std.VecDeque.new(),
+    priv step: Option<Stage> = .None,
     /// Whether the main agent has ended before its agents, and goes on when they have.
     priv rests: bool = false,
     /// The main agent's last words.
@@ -70,7 +70,7 @@ priv struct Attempt {
     words: str = "",
 }
 
-priv enum Step {
+priv enum Stage {
     /// Makes `tree` ready, runs the check, and then tells the main agent `news`.
     Begin { news: str },
     /// Saves what the main agent changed, so that the copies of these agents have it.
@@ -303,7 +303,7 @@ pub fn Swarm.folder_of(s: Swarm, i: u64) -> str {
 pub fn Swarm.begin_work(mut s: Swarm, news: str) needs { std.sys.Host } {
     s.agents[LEAD].revive()
     s.agents[LEAD].activity = "getting ready"
-    s.trial.line.push_back(Step.Begin { news: news.clone() })
+    s.trial.line.push_back(Stage.Begin { news: news.clone() })
     s.next_in_line()
 }
 
@@ -318,12 +318,12 @@ priv fn Swarm.next_in_line(mut s: Swarm) {
     if s.trial.step.is_some() { return }
     let .Some(step) = s.trial.line.pop_front() else { return }
     let script = match step {
-        Step.Begin { .. } => s.trial.begin_script(),
-        Step.Save { .. } => s.trial.save_script(),
-        Step.Combine { agent } => s.trial.combine_script(s.public_id(agent), s.agents[agent].name),
-        Step.Finish => s.trial.finish_script(),
+        Stage.Begin { .. } => s.trial.begin_script(),
+        Stage.Save { .. } => s.trial.save_script(),
+        Stage.Combine { agent } => s.trial.combine_script(s.public_id(agent), s.agents[agent].name),
+        Stage.Finish => s.trial.finish_script(),
     }
-    if step is Step.Finish { s.agents[LEAD].activity = "running the check" }
+    if step is Stage.Finish { s.agents[LEAD].activity = "running the check" }
     s.trial.step = .Some(step.clone())
     s.run_script(LEAD, IN_TREE, script)
 }
@@ -334,7 +334,7 @@ pub fn Swarm.make_copies(mut s: Swarm, agents: Vec<u64>, checks: Vec<str>) {
         s.trial.attempts.insert(agents[at], Attempt { check: checks[at].trim().clone() })
         s.agents[agents[at]].activity = "getting its copy"
     }
-    s.trial.line.push_back(Step.Save { agents: agents.clone() })
+    s.trial.line.push_back(Stage.Save { agents: agents.clone() })
     s.next_in_line()
 }
 
@@ -379,7 +379,7 @@ pub fn Swarm.on_script(mut s: Swarm, done: Finished) needs { std.sys.Host, tls.T
     let (code, text) = if done.result.error { ending_of(done.result.text) } else { (0u64, done.result.text.clone()) }
     let i = done.agent
     if done.call == IN_TREE {
-        let step = std.mem.replace<Option<Step>>(mut s.trial.step, .None)
+        let step = std.mem.replace<Option<Stage>>(mut s.trial.step, .None)
         if step is .Some(was) { s.on_tree(was, code, text) }
         s.next_in_line()
         return
@@ -392,7 +392,7 @@ pub fn Swarm.on_script(mut s: Swarm, done: Finished) needs { std.sys.Host, tls.T
     match code {
         0 => {
             s.agents[i].activity = "being combined"
-            s.trial.line.push_back(Step.Combine { agent: i })
+            s.trial.line.push_back(Stage.Combine { agent: i })
             s.next_in_line()
         },
         CONFLICT => s.send_back(i, "Other agents have changed the same lines meanwhile. Their work is now merged into your copy, with conflict markers in these files:\n\n${text.trim()}\n\nResolve them so that both changes hold, then end again. Do not undo the others' work."),
@@ -406,10 +406,10 @@ pub fn Swarm.on_script(mut s: Swarm, done: Finished) needs { std.sys.Host, tls.T
 }
 
 /// Something in `tree` has ended.
-priv fn Swarm.on_tree(mut s: Swarm, step: Step, code: u64, text: str) needs { std.sys.Host, tls.Tls } {
+priv fn Swarm.on_tree(mut s: Swarm, step: Stage, code: u64, text: str) needs { std.sys.Host, tls.Tls } {
     if s.agents[LEAD].is_settled() { return }
     match step {
-        Step.Begin { news } => {
+        Stage.Begin { news } => {
             if code != 0 && code != CHECK_FAILED {
                 s.settle(LEAD, State.Failed, "${if code == SETUP_FAILED { "the setup failed" } else { "the copy of the project could not be made ready" }}: ${last_part(text)}")
                 return
@@ -418,13 +418,13 @@ priv fn Swarm.on_tree(mut s: Swarm, step: Step, code: u64, text: str) needs { st
             s.hear(LEAD, "$news$state")
             s.ready.push_back(LEAD)
         },
-        Step.Save { agents } => {
+        Stage.Save { agents } => {
             for i in agents {
                 if s.agents[i].is_settled() { continue }
                 if code == 0 { s.run_script(i, COPYING, s.trial.copy_script(s.public_id(i))) } else { s.settle(i, State.Failed, "the main agent's changes could not be saved: ${last_part(text)}") }
             }
         },
-        Step.Combine { agent: i } => {
+        Stage.Combine { agent: i } => {
             if s.agents[i].is_settled() { return }
             let attempt = s.trial.attempts.lookup(i) ?? Attempt { check: "" }
             if code == 0 {
@@ -435,7 +435,7 @@ priv fn Swarm.on_tree(mut s: Swarm, step: Step, code: u64, text: str) needs { st
                 s.try_again(i, attempt.check)
             } else { s.settle(i, State.Failed, "its work could not be combined: ${last_part(text)}") }
         },
-        Step.Finish => {
+        Stage.Finish => {
             if code == 0 {
                 s.trial.passed = !s.trial.check.is_empty()
                 s.settle(LEAD, State.Done, s.trial.words.clone())
@@ -476,7 +476,7 @@ pub fn Swarm.wake_lead(mut s: Swarm) needs { std.sys.Host } {
     }
     s.trial.rests = false
     if unseen.is_empty() {
-        s.trial.line.push_back(Step.Finish)
+        s.trial.line.push_back(Stage.Finish)
         s.next_in_line()
         return
     }

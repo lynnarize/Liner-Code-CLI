@@ -80,6 +80,7 @@ pub fn run_acp(mut s: Swarm, settings: Settings) -> u8 needs { std.sys.Host, htt
     let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
     defer { let _ = try signals.close() }
     let a = Acp { settings: settings.clone() }
+    s.keeps_steps = true
     let rest = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.new()
     while !a.closed && std.sys.Signals.try_recv(signals)? is .None {
@@ -159,6 +160,7 @@ priv fn Acp.on_line(mut a: Acp, mut s: Swarm, line: str) needs { std.sys.Host, t
             "session/new" => a.open(mut s, params, false)?,
             "session/resume" | "session/load" => a.open(mut s, params, true)?,
             "session/set_config_option" => a.set_option(mut s, params)?,
+            "_liner-code/stop_agent" => a.stop_one(mut s, params)?,
             _ => {
                 // A notification gets no answer.
                 if id.is_empty() { return }
@@ -340,6 +342,16 @@ priv fn Acp.set_option(mut a: Acp, mut s: Swarm, params: std.json.Cursor) -> str
     "{\"configOptions\":${a.options(s)}}"
 }
 
+/// Stops one started agent for the person, and says whether it was at work.
+priv fn Acp.stop_one(mut a: Acp, mut s: Swarm, params: std.json.Cursor) -> str needs { std.sys.Host, tls.Tls } fails { Refusal, std.json.Bad } {
+    a.check_session(params)?
+    let id = params.field("agent")?.as_u64()?
+    let works = false
+    for i in 1..s.agents.len() { if s.agents[i].id == id && !s.agents[i].is_settled() { works = true } }
+    if works { let _ = s.stop_agent(id) }
+    "{\"stopped\":$works}"
+}
+
 priv fn Acp.on_prompt(mut a: Acp, id: str, params: std.json.Cursor) fails { Refusal, std.json.Bad } {
     a.check_session(params)?
     if !a.prompt.is_empty() { fail Refusal { code: -32600, why: "the last prompt is not finished" } }
@@ -436,7 +448,7 @@ priv fn Acp.on_answer(mut a: Acp, mut s: Swarm, root: std.json.Cursor) needs { s
 priv fn Acp.report(mut a: Acp, mut s: Swarm) needs { std.sys.Host } {
     for note in s.take_notes() { a.show(s, note) }
     if a.session.is_empty() { return }
-    a.show_agents(s)
+    a.show_agents(mut s)
     a.ask(s)
     let tokens = s.agents[0].tokens
     if tokens != a.tokens {
@@ -491,6 +503,29 @@ priv fn name_field(tool: Tool) -> str { if tool is Tool.Remote { tool: remote, .
 priv fn text_content(text: str) -> str { "{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":${quoted(text)}}}" }
 
 priv fn place(folder: str, path: str) -> str { "\"locations\":[{\"path\":${quoted(within(folder, path))}}]" }
+
+/// A step in the words that the app reads: it turns the verb that a title starts with. With its kind, and the file it is
+/// about, or empty.
+pub fn step_name(tool: Tool) -> (str, str, str) {
+    match tool {
+        Tool.Bash { command } => ("Run $command", "execute", ""),
+        Tool.Write { path, .. } => ("Write $path", "edit", path.clone()),
+        Tool.Edit { path, .. } => ("Edit $path", "edit", path.clone()),
+        Tool.Read { path, .. } => ("Read $path", "read", path.clone()),
+        Tool.Search { pattern, glob, .. } => (if pattern.is_empty() { "Find $glob" } else { "Search for $pattern" }, "search", ""),
+        Tool.Remote { tool: remote, .. } => (remote.spec.name.clone(), "other", ""),
+        _ => (headline(tool), "other", ""),
+    }
+}
+
+/// What an agent does now, in the same words.
+priv fn doing(agent: Agent) -> str {
+    let now = agent.activity.clone()
+    if now == "thinking" || now == "writing" || now == "retrying" || now == "needs your answer" || now.starts_with("shortening") { return capital(now) }
+    let title = "Thinking"
+    for step in agent.steps { if step.state == StepState.Running { title = step.title.clone() } }
+    title
+}
 
 /// What the app needs to know of a call, to show it and to decide about it. `who` says whose it is.
 pub fn call_fields(folder: str, tool: Tool, who: str) -> str {
@@ -562,44 +597,70 @@ pub fn row_text(agent: Agent, step: str) -> str {
     "Delegating 1 tasks\n1. $task (${row_name(agent.id, agent.name)})"
 }
 
-priv fn Acp.tell_step(mut a: Acp, agent: Agent, step: str, now: u64) needs { std.sys.Stdio } {
+/// What an app that knows Liner gets with an agent's row. `steps` are only those that it has not heard of.
+pub fn agent_meta(agent: Agent, steps: Vec<Step>, over: bool) -> str {
+    let out = "\"_meta\":{\"liner-code\":{\"agent\":{\"id\":${agent.id},\"state\":\"${if over { state_name(agent.state) } else { "working" }}\""
+    if !over && !agent.is_settled() { out.push(",\"now\":${quoted(doing(agent))}") }
+    if agent.called > 0 { out.push(",\"tools\":${agent.called}") }
+    if agent.tokens > 0 { out.push(",\"tokens\":${agent.tokens}") }
+    if over { out.push(",\"report\":${quoted(agent.outcome)}") }
+    let told: Vec<str> = []
+    for step in steps {
+        let state = match step.state {
+            StepState.Running => "running",
+            StepState.Done => "done",
+            StepState.Failed => "failed",
+        }
+        let path = if step.path.is_empty() { "" } else { ",\"path\":${quoted(step.path)}" }
+        told.push("{\"n\":${step.n},\"title\":${quoted(step.title)},\"kind\":\"${step.kind}\",\"status\":\"$state\"$path,\"at\":${step.began_ms}}")
+    }
+    "$out,\"steps\":[${std.text.join(told, ",")}]}}}"
+}
+
+/// Tells what agent `at` does now, with the steps that are new.
+priv fn Acp.tell_step(mut a: Acp, mut s: Swarm, at: u64, step: str, now: u64) needs { std.sys.Stdio } {
+    let steps = s.agents[at].take_steps()
+    let agent = s.agents[at]
     for i in 0..a.agents.len() {
         if a.agents[i].id != agent.id { continue }
         a.agents[i].told_ns = now
         a.agents[i].step = step.clone()
     }
-    a.update("tool_call_update", "\"toolCallId\":\"agent-${agent.id}\",\"status\":\"in_progress\",\"content\":[${text_content(row_text(agent, step))}]")
+    a.update("tool_call_update", "\"toolCallId\":\"agent-${agent.id}\",\"status\":\"in_progress\",\"content\":[${text_content(row_text(agent, step))}],${agent_meta(agent, steps, false)}")
 }
 
 /// Whether an agent that ended has not been shown to the end.
 priv fn Acp.has_open_rows(a: Acp) -> bool { a.agents.any { row => row.ended_ns > 0 && !row.over } }
 
 /// Shows each started agent as one call that lasts as long as it works, in the words that the app reads as an agent.
-priv fn Acp.show_agents(mut a: Acp, s: Swarm) needs { std.sys.Stdio, std.sys.Clock } {
+priv fn Acp.show_agents(mut a: Acp, mut s: Swarm) needs { std.sys.Stdio, std.sys.Clock } {
     let now = std.sys.Clock.now()
     for i in 1..s.agents.len() {
+        if s.agents[i].is_settled() { s.agents[i].end_steps() }
         let agent = s.agents[i]
         if i > a.agents.len() {
             let name = row_name(agent.id, agent.name)
             a.message = ""
             a.agents.push(AgentRow { id: agent.id, started_ns: now, told_ns: now })
-            a.update("tool_call", "\"toolCallId\":\"agent-${agent.id}\",\"title\":${quoted("delegate_task: $name")},\"kind\":\"other\",\"status\":\"in_progress\",\"content\":[${text_content(row_text(agent, ""))}]")
+            a.update("tool_call", "\"toolCallId\":\"agent-${agent.id}\",\"title\":${quoted("delegate_task: $name")},\"kind\":\"other\",\"status\":\"in_progress\",\"content\":[${text_content(row_text(agent, ""))}],${agent_meta(agent, [], false)}")
         }
         let row = a.agents[i - 1].clone()
         if row.over { continue }
         if !agent.is_settled() {
-            if now - row.told_ns >= STEP_NS && agent.activity != row.step { a.tell_step(agent, agent.activity, now) }
+            if now - row.told_ns >= STEP_NS && (agent.activity != row.step || agent.has_new_steps()) { a.tell_step(mut s, i, agent.activity.clone(), now) }
             continue
         }
         if row.ended_ns == 0 { a.agents[i - 1].ended_ns = now }
         // The row keeps the last line that the app has read, so the task goes back there before the end. After a stop
         // nobody waits for that.
         if !row.step.is_empty() && !a.cancelled {
-            if now - row.told_ns >= PAUSE_NS { a.tell_step(agent, "", now) }
+            if now - row.told_ns >= PAUSE_NS { a.tell_step(mut s, i, "", now) }
             continue
         }
         if row.ended_ns > 0 && now - row.told_ns < PAUSE_NS && !a.cancelled { continue }
         a.agents[i - 1].over = true
+        let steps = s.agents[i].take_steps()
+        let agent = s.agents[i]
         let tenths = (if row.ended_ns > 0 { row.ended_ns } else { now } - row.started_ns) / 100_000_000
         let word = match agent.state {
             State.Done | State.Working => "completed",
@@ -609,7 +670,7 @@ priv fn Acp.show_agents(mut a: Acp, s: Swarm) needs { std.sys.Stdio, std.sys.Clo
         let text = "Delegation results:\n✓ Task 1: $word (${tenths / 10}.${tenths % 10}s, role=${row_name(agent.id, agent.name)})"
         if !agent.used.is_empty() { text.push("\nTools: ${std.text.join(agent.used, ", ")}") }
         text.push(if agent.state == State.Failed { "\nError: ${one_line(agent.outcome)}" } else { "\n${agent.outcome}" })
-        a.update("tool_call_update", "\"toolCallId\":\"agent-${agent.id}\",\"status\":\"${if agent.state == State.Done { "completed" } else { "failed" }}\",\"content\":[${text_content(text)}]")
+        a.update("tool_call_update", "\"toolCallId\":\"agent-${agent.id}\",\"status\":\"${if agent.state == State.Done { "completed" } else { "failed" }}\",\"content\":[${text_content(text)}],${agent_meta(agent, steps, true)}")
     }
 }
 

@@ -4,6 +4,26 @@ namespace liner
 @derive(Copy, Eq)
 pub enum State { Working, Done, Failed, Stopped }
 
+@derive(Copy, Eq)
+pub enum StepState { Running, Done, Failed }
+
+/// A call of an agent, for an app that lists what its agents did.
+pub struct Step {
+    /// Counts the agent's calls, from 1.
+    pub n: u64,
+    /// Its place in the reply.
+    pub at: u64,
+    pub title: str,
+    pub kind: str,
+    /// The file it is about, or empty.
+    pub path: str,
+    /// When it began, in milliseconds since 1970.
+    pub began_ms: i64,
+    pub state: StepState = StepState.Running,
+    /// Whether the app knows it as it is.
+    pub told: bool = false,
+}
+
 pub struct Agent {
     pub id: u64,
     pub name: str,
@@ -44,6 +64,48 @@ pub struct Agent {
     /// Why it failed, in one word: the model's stop reason, `max_turns`, or empty for anything else.
     pub cause: str = "",
     priv results: Vec<Option<ToolResult>> = [],
+    /// How many tools it has called.
+    pub called: u64 = 0,
+    /// The calls that run, and those that ended since the app last heard. Only an app has them kept.
+    pub steps: Vec<Step> = [],
+}
+
+/// Notes a call that begins.
+pub fn Agent.add_step(mut a: Agent, at: u64, tool: Tool, now_ms: i64) {
+    let (title, kind, path) = step_name(tool)
+    a.steps.push(Step { n: a.called, at, title: one_line(title), kind, path, began_ms: now_ms })
+}
+
+/// Notes how a call ended.
+pub fn Agent.end_step(mut a: Agent, at: u64, error: bool) {
+    for i in 0..a.steps.len() {
+        if a.steps[i].at != at || a.steps[i].state != StepState.Running { continue }
+        a.steps[i].state = if error { StepState.Failed } else { StepState.Done }
+        a.steps[i].told = false
+    }
+}
+
+/// Ends the calls that still run in an agent that has ended.
+pub fn Agent.end_steps(mut a: Agent) {
+    for i in 0..a.steps.len() {
+        if a.steps[i].state != StepState.Running { continue }
+        a.steps[i].state = StepState.Failed
+        a.steps[i].told = false
+    }
+}
+
+pub fn Agent.has_new_steps(a: Agent) -> bool { a.steps.any { step => !step.told } }
+
+/// The steps that the app has not heard of as they are now. Those that ended are forgotten here.
+pub fn Agent.take_steps(mut a: Agent) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for i in 0..a.steps.len() {
+        if a.steps[i].told { continue }
+        a.steps[i].told = true
+        out.push(a.steps[i].clone())
+    }
+    a.steps.retain { step => step.state == StepState.Running }
+    out
 }
 
 /// Gives a settled agent something new to do.
