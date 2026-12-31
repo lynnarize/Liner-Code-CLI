@@ -1,7 +1,7 @@
 /// Liner Code Cli: a light coding agent that runs many subagents in one process.
 namespace liner
 
-pub const VERSION: str = "0.6.0"
+pub const VERSION: str = "0.7.0"
 
 @derive(cli.Command)
 @cli.Command(name: "liner-code", about: "Liner Code Cli: a light coding agent that runs many subagents at once")

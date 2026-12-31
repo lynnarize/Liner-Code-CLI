@@ -1,6 +1,6 @@
 // Drives `liner-code acp` as another app would, against the fake model, and measures Liner while its agents work.
 // Usage: node bench/acp.mjs AGENTS
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -9,19 +9,22 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { usageOf } from "./usage.mjs";
 
-// The same file is the server whose tools the app hands over: `node acp.mjs serve NAME`.
-if (process.argv[2] === "serve") {
+// The same file is the server whose tools the app hands over: `node acp.mjs serve NAME`. The app also answers for one itself.
+function answerAs(server, { id, method, params }) {
 	const tool = (name) => ({ name, description: "Repeats", inputSchema: { type: "object", properties: { say: { type: "string" } } } });
 	// Liner has to run the app's `subagent` itself, but only the app's.
 	const tools = [tool("echo"), tool("subagent")];
 	const answer = {
 		initialize: ({ protocolVersion }) => ({ protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "echo", version: "1" } }),
 		"tools/list": () => ({ tools }),
-		"tools/call": (params) => ({ content: [{ type: "text", text: `${process.argv[3]} heard ${params.arguments.say}` }] }),
+		"tools/call": (params) => ({ content: [{ type: "text", text: `${server} heard ${params.arguments.say}` }] }),
 	};
+	return id === undefined ? undefined : { jsonrpc: "2.0", id, result: answer[method](params) };
+}
+if (process.argv[2] === "serve") {
 	for await (const line of createInterface({ input: process.stdin })) {
-		const { id, method, params } = JSON.parse(line);
-		if (id !== undefined) process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result: answer[method](params) })}\n`);
+		const answer = answerAs(process.argv[3], JSON.parse(line));
+		if (answer) process.stdout.write(`${JSON.stringify(answer)}\n`);
 	}
 	process.exit(0);
 }
@@ -38,12 +41,15 @@ const expect = (ok, what) => {
 	if (!ok) problems.push(what);
 };
 
+const PIPE = "_liner-code/mcp";
 const text = (row) => (row.content ?? []).map((c) => c.content?.text ?? "").join("");
+
+const childrenOf = (pid) => execFileSync("ps", ["-A", "-o", "ppid="], { encoding: "utf8" }).split("\n").filter((line) => Number(line) === pid).length;
 
 function open(...more) {
 	const args = ["acp", ...more, "--provider", "fireworks", "--base-url", `http://127.0.0.1:${port}/inference`, "--max-agents", agents + 2, "--max-commands", 8].map(String);
 	const child = spawn(join(root, "liner-code"), args, { cwd: work, env: { ...process.env, FIREWORKS_API_KEY: "test-key", LINER_CODE_CLI_HOME: join(work, "home") }, stdio: ["pipe", "pipe", "inherit"] });
-	const app = { child, bytes: 0, text: "", rows: new Map(), agents: new Map(), asked: [], open: new Map(), clash: false };
+	const app = { child, bytes: 0, text: "", rows: new Map(), agents: new Map(), asked: [], open: new Map(), clash: false, piped: 0 };
 	const waiting = new Map();
 	let last = 0;
 	const send = (message) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
@@ -56,6 +62,11 @@ function open(...more) {
 		app.bytes += line.length;
 		const { id, method, params, result, error } = JSON.parse(line);
 		if (!method) return waiting.get(id)?.(result ?? { error });
+		if (method === PIPE) {
+			app.piped++;
+			const message = answerAs("liner", params.message);
+			return message && send({ method: PIPE, params: { message } });
+		}
 		if (method === "session/request_permission") {
 			const { toolCall, options } = params;
 			const about = toolCall.kind === "execute" ? "a command" : toolCall.kind;
@@ -87,11 +98,14 @@ function open(...more) {
 }
 
 const mcpServers = ["liner", "other"].map((name) => ({ name, command: process.execPath, args: [fileURLToPath(import.meta.url), "serve", name], env: [] }));
+// The app's own tools over the pipe, as an app that knows how names them. The conversations that go on in a new process get them from a command.
+const overPipe = [{ type: PIPE, name: "liner" }, mcpServers[1]];
 const prompt = (sessionId, text) => ({ sessionId, prompt: [{ type: "text", text }] });
 try {
 	const app = open();
-	await app.ask("initialize", { protocolVersion: 1, clientCapabilities: {} });
-	const { sessionId, configOptions } = await app.ask("session/new", { cwd: work, mcpServers });
+	const hello = await app.ask("initialize", { protocolVersion: 1, clientCapabilities: {} });
+	expect(hello.agentCapabilities._meta?.["liner-code"]?.pipe === 1 && !hello.agentCapabilities._meta["liner-code"].chat, "it says that it takes the app's tools over the pipe");
+	const { sessionId, configOptions } = await app.ask("session/new", { cwd: work, mcpServers: overPipe });
 	expect(configOptions.map((o) => o.id).join() === "model,effort,mode", "a new conversation has its options");
 
 	const { tools: given } = await app.ask("_liner-code/tools", { sessionId });
@@ -99,10 +113,11 @@ try {
 	const remote = await app.ask("session/prompt", prompt(sessionId, "remote 1"));
 	const calls = [...app.rows.values()].map((row) => `${row.title} ${row.status}`).join();
 	expect(remote.stopReason === "end_turn" && calls === "liner_echo completed,other_echo completed", `the tools of servers work (${calls})`);
+	expect(app.piped >= 3 && childrenOf(app.child.pid) === 1, `only the other server is a process (${app.piped} messages over the pipe)`);
 	expect(app.asked.map((call) => `${call.title} ${call.name}`).join() === "other_echo other_echo", "only the other server's tool asks");
 	expect([...app.rows.values()].every((row) => row.name === row.title), "each call carries the name of its tool");
 
-	const next = await app.ask("session/new", { cwd: work, mcpServers });
+	const next = await app.ask("session/new", { cwd: work, mcpServers: overPipe });
 	app.rows.clear();
 	app.asked.length = 0;
 	app.text = "";
@@ -197,10 +212,10 @@ try {
 	// A bot, which has nothing but the tools of the app's own server.
 	const bot = open("--chat");
 	const { agentCapabilities } = await bot.ask("initialize", { protocolVersion: 1, clientCapabilities: {} });
-	expect(agentCapabilities._meta?.["liner-code"]?.chat === 1 && agentCapabilities.loadSession, "a chat says that it is one");
+	expect(agentCapabilities._meta?.["liner-code"]?.chat === 1 && agentCapabilities._meta["liner-code"].pipe === 1 && agentCapabilities.loadSession, "a chat says that it is one");
 	const told = (systemPrompt) => ({ cwd: work, mcpServers, _meta: { "liner-code": { systemPrompt } } });
 	expect((await bot.ask("session/new", { cwd: work, mcpServers })).error, "a chat without a system prompt is refused");
-	const chat = await bot.ask("session/new", told("Bot 1"));
+	const chat = await bot.ask("session/new", { ...told("Bot 1"), mcpServers: overPipe });
 	const names = (await bot.ask("_liner-code/tools", { sessionId: chat.sessionId })).tools.join();
 	expect(names === "liner_echo", `a chat has only the app's own tools (${names})`);
 	await bot.ask("session/prompt", prompt(chat.sessionId, "chatter 1"));

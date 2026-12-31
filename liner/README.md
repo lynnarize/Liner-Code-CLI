@@ -177,6 +177,7 @@ Conversations are shortened at `compact_at` tokens, or at three quarters of the 
 - To stop one agent and not the whole turn, an app sends `_liner-code/stop_agent` with the `sessionId` and the number as `agent`, and hears `{"stopped": true}`, or `false` if that agent had already ended. In a terminal, `liner-code agents stop` does the same.
 - The app can choose the model, the effort and a read-only mode, stop a turn, and continue a conversation from any folder.
 - MCP servers that the app names are started, and the main agent gets their tools as `<server>_<tool>`. Those of the server `liner` don't ask. Only servers that are commands work, not web addresses.
+- An app can be such a server itself, over the pipe that it already uses, so that no process runs beside each conversation. `initialize` says so with `_meta["liner-code"].pipe` in `agentCapabilities`. The app then names `{ "type": "_liner-code/mcp", "name": "liner" }` among its `mcpServers`, and each MCP message goes, both ways, as the `message` of a notification `_liner-code/mcp`.
 
 An app should start one process for each conversation. An app can also ask for `_liner-code/tools` with a `sessionId`, and gets the names of the tools that the model has. The calls of a server's tool carry that name as `name`.
 

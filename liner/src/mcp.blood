@@ -1,5 +1,6 @@
 /// Tools of other programs, over the Model Context Protocol: each server is a command that speaks JSON-RPC, one message
-/// per line, on its standard input and output.
+/// per line, on its standard input and output. The app that drives Liner can also be one itself, over the pipe that they
+/// already share, so that no process has to run for its tools.
 namespace liner
 
 priv const PROTOCOL: str = "2025-06-18"
@@ -9,6 +10,7 @@ priv const LONGEST_NAME: u64 = 128
 
 pub struct ServerSpec {
     pub name: str,
+    /// Empty for the app itself.
     pub command: str,
     pub args: Vec<str>,
     /// Variables that it gets besides Liner's own.
@@ -25,6 +27,8 @@ priv enum Phase { Greeting, Listing, Ready, Gone }
 priv struct Server {
     name: str,
     trusted: bool,
+    /// Whether it is the app itself.
+    piped: bool,
     replaced: str,
     phase: Phase = Phase.Greeting,
     /// The id of the greeting or the list that it has not answered.
@@ -55,6 +59,10 @@ pub linear struct Connections {
     pub troubles: Vec<str>,
     /// Whether a server has a tool that Liner takes over.
     pub replaces: bool,
+    /// Messages for the app's own tools, which whoever speaks with the app sends on.
+    pub to_app: Vec<str>,
+    /// What the app has answered to those.
+    priv from_app: Vec<str>,
     priv servers: Vec<Server>,
     priv children: Vec<Option<std.sys.IoChild>>,
     priv tools: Vec<RemoteTool>,
@@ -66,9 +74,17 @@ pub linear struct Connections {
 /// Starts every server in `folder`. Their tools are known once `is_settled`.
 pub fn Connections.open(specs: Vec<ServerSpec>, folder: str) -> Connections needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
     let c = Connections {
-        troubles: [], replaces: false, servers: [], children: Vec.new_linear<Option<std.sys.IoChild>>(), tools: [], calls: [], last_id: 0, opened_ns: std.sys.Clock.now(),
+        troubles: [], replaces: false, to_app: [], from_app: [], servers: [], children: Vec.new_linear<Option<std.sys.IoChild>>(), tools: [], calls: [], last_id: 0, opened_ns: std.sys.Clock.now(),
     }
     for spec in specs {
+        let at = c.servers.len()
+        let piped = spec.command.is_empty()
+        c.servers.push(Server { name: spec.name.clone(), trusted: spec.trusted, piped, replaced: spec.replaced.clone() })
+        if piped {
+            c.children.push_linear(.None)
+            c.greet(at)
+            continue
+        }
         let options = std.sys.SpawnOptions.piped()
         options.stderr = std.sys.Stream.Null
         let command = std.sys.command(spec.command)
@@ -81,13 +97,10 @@ pub fn Connections.open(specs: Vec<ServerSpec>, folder: str) -> Connections need
         }
         for (name, value) in spec.env { env.push("$name=$value") }
         command.env = .Some(env)
-        let at = c.servers.len()
-        c.servers.push(Server { name: spec.name.clone(), trusted: spec.trusted, replaced: spec.replaced.clone() })
         match (try std.sys.spawn_io(command, options)) {
             .Ok(child) => {
                 c.children.push_linear(.Some(move child))
-                let id = c.request(at, "initialize", "{\"protocolVersion\":\"$PROTOCOL\",\"capabilities\":{},\"clientInfo\":{\"name\":\"liner-code\",\"version\":\"$VERSION\"}}")
-                c.servers[at].asked = id
+                c.greet(at)
             },
             .Err(e) => {
                 c.children.push_linear(.None)
@@ -97,6 +110,16 @@ pub fn Connections.open(specs: Vec<ServerSpec>, folder: str) -> Connections need
         }
     }
     c
+}
+
+priv fn Connections.greet(mut c: Connections, at: u64) needs { std.sys.Process } {
+    let id = c.request(at, "initialize", "{\"protocolVersion\":\"$PROTOCOL\",\"capabilities\":{},\"clientInfo\":{\"name\":\"liner-code\",\"version\":\"$VERSION\"}}")
+    c.servers[at].asked = id
+}
+
+/// Takes a message of the app's own tools. `collect` reads it.
+pub fn Connections.hear(mut c: Connections, message: str) {
+    if c.servers.any({ s => s.piped && s.phase != Phase.Gone }) { c.from_app.push(message.clone()) }
 }
 
 /// Whether every server has listed its tools, or has had its time.
@@ -123,6 +146,10 @@ pub fn Connections.tool_named(c: Connections, name: str) -> Option<RemoteTool> {
 
 /// Writes one message. A server that can't take it is over.
 priv fn Connections.send(mut c: Connections, at: u64, message: str) needs { std.sys.Process } {
+    if c.servers[at].piped {
+        c.to_app.push(message.clone())
+        return
+    }
     let held = std.mem.replace<Option<std.sys.IoChild>>(mut c.children[at], .None)
     let .Some(child) = move held else { return }
     let sent = (try child.write_all(std.bytes.of_str("$message\n").view_of())) is .Ok(_)
@@ -177,6 +204,7 @@ priv fn finished(call: RemoteCall, move result: ToolResult) -> Finished { Finish
 
 /// The whole lines that a server has sent, and whether that was all it will ever send.
 priv fn Connections.read(mut c: Connections, at: u64) -> (Vec<str>, bool) needs { std.sys.Process } {
+    if c.servers[at].piped { return (std.mem.replace<Vec<str>>(mut c.from_app, []), false) }
     let lines: Vec<str> = []
     let held = std.mem.replace<Option<std.sys.IoChild>>(mut c.children[at], .None)
     let .Some(child) = move held else { return (lines, true) }
