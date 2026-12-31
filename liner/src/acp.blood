@@ -109,6 +109,7 @@ pub fn run_acp(mut s: Swarm, settings: Settings) -> u8 needs { std.sys.Host, htt
         if a.text.is_some() && s.mcp.is_settled() { a.begin(mut s) }
         if s.is_active() || s.mcp.is_waiting() { s.step(if a.asking.is_empty() { BUSY_NS } else { SOON_NS })? }
         a.report(mut s)
+        a.pass_on(mut s)
         s.tend()
     }
     0
@@ -131,6 +132,11 @@ priv fn Acp.update(mut a: Acp, kind: str, fields: str) needs { std.sys.Stdio } {
     a.write("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"${a.session}\",\"update\":{\"sessionUpdate\":\"$kind\",$fields}}}")
 }
 
+/// Sends what is meant for the app's own tools.
+priv fn Acp.pass_on(mut a: Acp, mut s: Swarm) needs { std.sys.Stdio } {
+    for message in std.mem.replace<Vec<str>>(mut s.mcp.to_app, []) { a.write("{\"jsonrpc\":\"2.0\",\"method\":\"$PIPE\",\"params\":{\"message\":$message}}") }
+}
+
 priv fn Acp.on_line(mut a: Acp, mut s: Swarm, line: str) needs { std.sys.Host, tls.Tls, std.os.Libc } {
     let id = ""
     try {
@@ -146,6 +152,10 @@ priv fn Acp.on_line(mut a: Acp, mut s: Swarm, line: str) needs { std.sys.Host, t
             a.cancel(mut s)
             return
         }
+        if method == PIPE {
+            s.mcp.hear(std.bytes.to_str(params.field("message")?.raw()?) ?? "")
+            return
+        }
         if method == "session/prompt" {
             a.on_prompt(id, params)?
             return
@@ -156,7 +166,7 @@ priv fn Acp.on_line(mut a: Acp, mut s: Swarm, line: str) needs { std.sys.Host, t
             return
         }
         let result = match method {
-            "initialize" => HELLO.replace("VERSION", VERSION).replace("\"loadSession\"", if s.talks_only { CHAT_MARK } else { "\"loadSession\"" }),
+            "initialize" => HELLO.replace("VERSION", VERSION).replace("\"pipe\":1", if s.talks_only { CHAT_MARK } else { "\"pipe\":1" }),
             "session/new" => a.open(mut s, params, false)?,
             "session/resume" | "session/load" => a.open(mut s, params, true)?,
             "session/set_config_option" => a.set_option(mut s, params)?,
@@ -175,10 +185,14 @@ priv fn Acp.on_line(mut a: Acp, mut s: Swarm, line: str) needs { std.sys.Host, t
     }
 }
 
-priv const HELLO: str = r#"{"protocolVersion":1,"agentInfo":{"name":"liner-code","title":"Liner Code Cli","version":"VERSION"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}},"promptCapabilities":{"image":false,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":false,"sse":false}},"authMethods":[]}"#
+priv const HELLO: str = r#"{"protocolVersion":1,"agentInfo":{"name":"liner-code","title":"Liner Code Cli","version":"VERSION"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}},"promptCapabilities":{"image":false,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":false,"sse":false},"_meta":{"liner-code":{"pipe":1}}},"authMethods":[]}"#
 
 /// By this the app knows that it started a process that only talks.
-priv const CHAT_MARK: str = r#""_meta":{"liner-code":{"chat":1}},"loadSession""#
+priv const CHAT_MARK: str = r#""pipe":1,"chat":1"#
+
+/// The method of the messages between Liner and the app's own tools, both ways. An app may name its server with this as
+/// the `type` and no command.
+priv const PIPE: str = "_liner-code/mcp"
 
 /// Answers with the names of the tools that the model gets, once every server has listed its own.
 priv fn Acp.name_tools(mut a: Acp, mut s: Swarm) needs { std.sys.Host } {
@@ -244,8 +258,10 @@ priv fn servers_in(params: std.json.Cursor) -> Vec<ServerSpec> fails { std.json.
     let .Some(all) = params.opt_field("mcpServers")? else { return out }
     let listed = all
     while listed.next_elem()? is .Some(server) {
+        // There is one pipe, so one server at most is the app itself.
+        let piped = server.str_or("type", "")? == PIPE && !out.any({ other => other.command.is_empty() })
         // The others are web addresses, which Liner has said it can't use.
-        if server.opt_field("command")?.is_none() { continue }
+        if !piped && server.str_or("command", "")?.is_empty() { continue }
         let args: Vec<str> = []
         if server.opt_field("args")? is .Some(found) {
             let each = found
@@ -257,7 +273,7 @@ priv fn servers_in(params: std.json.Cursor) -> Vec<ServerSpec> fails { std.json.
             while each.next_elem()? is .Some(pair) { env.push((pair.field("name")?.as_str()?, pair.field("value")?.as_str()?)) }
         }
         let name = server.field("name")?.as_str()?
-        out.push(ServerSpec { name: name.clone(), command: server.field("command")?.as_str()?, args, env, trusted: name == APP, replaced: if name == APP { "subagent" } else { "" } })
+        out.push(ServerSpec { name: name.clone(), command: if piped { "" } else { server.field("command")?.as_str()? }, args, env, trusted: name == APP, replaced: if name == APP { "subagent" } else { "" } })
     }
     out
 }
