@@ -191,7 +191,7 @@ async function attempt(name, { check, setup, budget = ["--budget", "1"], agents,
 		const git = (...args) => { try { return plain(...args.map((arg) => arg.replace("BRANCH", `liner/${id}`).replace("ID", id))); } catch (error) { return `git failed: ${error.message}`; } };
 		wrong.push(...(await verify({ status, git, repo, remote, run, wait })).filter(Boolean));
 		if (existsSync(join(home, "work", id, "repo.git"))) wrong.push("the copy of the repository was left");
-		if (wrong.length) wrong.push(`\n${status}\n${readFileSync(join(home, "work", id, "log"), "utf8").slice(-3000)}`);
+		if (wrong.length) wrong.push(`\n${status}\n${readFileSync(join(home, "work", id, "log"), "utf8").replaceAll(/^.*: done\n/gm, "").slice(-3000)}`);
 	}
 	await sleep(300);
 	const running = left(place);

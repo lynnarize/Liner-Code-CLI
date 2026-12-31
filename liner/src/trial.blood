@@ -23,6 +23,8 @@ priv const SETUP_FAILED: u64 = 93
 
 /// How often an agent may repair its work before it is given up.
 priv const MOST_FIXES: u64 = 8
+/// How often Liner tries to make an agent's copy.
+priv const MOST_COPIES: u64 = 8
 /// How often the main agent may end in vain without a change.
 priv const MOST_IDLE: u64 = 3
 /// How much of a failed check an agent sees.
@@ -203,10 +205,21 @@ ${check_lines(t.check)}
 
 priv fn Trial.save_script(t: Trial) -> str { "set -e\ncd ${sh_quoted(t.tree())}\n${t.commit("Changes by the main agent")}" }
 
-priv fn Trial.copy_script(t: Trial, id: u64) -> str {
+pub fn Trial.copy_script(t: Trial, id: u64) -> str {
     let copy = t.copy_of(id)
     let setup = if t.setup.is_empty() { "" } else { "\nsh -c ${sh_quoted(t.setup)}" }
-    "set -e\ngit -C ${sh_quoted(t.tree())} worktree add -q --detach ${sh_quoted(copy)} ${t.branch()}\nmkdir -p ${sh_quoted(t.in_part(copy))}\ncd ${sh_quoted(t.in_part(copy))}$setup"
+    // Git reads every other copy's entry as it adds one, and gives up over one that is just being made or removed.
+    """
+set -e
+tries=0
+until git -C ${sh_quoted(t.tree())} worktree add -q --detach ${sh_quoted(copy)} ${t.branch()}; do
+  tries=$$((tries+1))
+  [ $$tries -lt $MOST_COPIES ] || exit 1
+  sleep 0.$$tries
+done
+mkdir -p ${sh_quoted(t.in_part(copy))}
+cd ${sh_quoted(t.in_part(copy))}$setup
+"""
 }
 
 /// Commits an agent's work, brings in what others have finished since, and runs its check.

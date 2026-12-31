@@ -785,7 +785,9 @@ pub fn Swarm.settle(mut s: Swarm, i: u64, state: State, outcome: str) needs { st
     }
     // The session file still has it.
     s.agents[i].history = std.bytes.Bytes.new()
-    s.tell(Note.Agent { text: "agent ${s.agents[i].id} (${s.agents[i].name}): ${state_name(state)}" })
+    // Nobody watches this work, so its log says why.
+    let why = if s.trial.on && state == State.Failed { ", ${one_line(outcome)}" } else { "" }
+    s.tell(Note.Agent { text: "agent ${s.agents[i].id} (${s.agents[i].name}): ${state_name(state)}$why" })
     if s.trial.on && state != State.Done { s.put_aside(i) }
     s.answer_waits()
     if s.trial.on { s.wake_lead() }

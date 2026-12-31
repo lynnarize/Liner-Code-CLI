@@ -32,3 +32,28 @@ test "commands get Git settings beside those of the environment" {
         assert out is .Some(o) && o.stdout == "2 a.b include.path /tmp/it's/gitconfig\n"
     }
 }
+
+test "an agent gets its copy while Git is still making another's" {
+    provide { std.sys.Host } {
+        let made: Option<std.sys.Output> = try std.sys.Process.run(std.sys.shell_command("mktemp -d"))
+        let home = if made is .Some(at) { at.stdout.trim().clone() } else { "" }
+        assert !home.is_empty()
+        let t = Trial { on: true, id: "ab12cd", home: home.clone(), project: home.clone() }
+        // Git has made the last file of the other's entry and not yet written it.
+        let half = """
+set -e
+cd ${sh_quoted(home)}
+git init -q -b main tree
+cd tree
+git -c user.name=a -c user.email=a@b commit -q --allow-empty -m first
+git branch ${t.branch()}
+mkdir -p .git/worktrees/other
+echo ${sh_quoted(std.path.join(home, "other/.git"))} >.git/worktrees/other/gitdir
+git rev-parse HEAD >.git/worktrees/other/HEAD
+touch .git/worktrees/other/commondir
+(sleep 0.5; echo ../.. >.git/worktrees/other/commondir) >/dev/null 2>&1 &
+"""
+        let out: Option<std.sys.Output> = try std.sys.Process.run(std.sys.shell_command("$half${t.copy_script(1)}\ngit rev-parse HEAD >/dev/null && echo made"))
+        assert out is .Some(o) && o.stdout.ends_with("made\n")
+    }
+}
