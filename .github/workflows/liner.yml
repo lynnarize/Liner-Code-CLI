@@ -93,8 +93,8 @@ jobs:
       - name: Install Blood
         shell: pwsh
         env:
-          BLOOD_VERSION: 0.0.28
-          BLOOD_COMMIT: c3b7430d145ebedb7248e0b92a86780d14c8c211
+          BLOOD_VERSION: 0.0.29
+          BLOOD_COMMIT: e81cbcb1b714fe58b5f7105029795fb684385674
         run: |
           Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/$env:BLOOD_COMMIT/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install-blood.ps1"
           & "$env:RUNNER_TEMP\install-blood.ps1" -Version $env:BLOOD_VERSION

@@ -12,8 +12,13 @@ esac
 
 # Without this, Blood builds for processors with AVX2 only.
 program=liner-code
-[ "$system" != windows-x64 ] || program=liner-code.exe
-BLOOD_CPU=generic blood build -o "$program"
+if [ "$system" = windows-x64 ]; then
+	program=liner-code.exe
+	# Blood unpacks its HTTPS library, a zip, with the first tar it finds. Git's shell puts its own first, which can't read one.
+	(PATH="$(cygpath -u "$SYSTEMROOT")/System32:$PATH" BLOOD_CPU=generic blood build -o "$program")
+else
+	BLOOD_CPU=generic blood build -o "$program"
+fi
 version=$("./$program" --version | cut -d' ' -f4)
 name="liner-code-cli-$version-$system"
 mkdir -p dist
