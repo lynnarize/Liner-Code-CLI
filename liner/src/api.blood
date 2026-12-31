@@ -1,11 +1,9 @@
-/// Claude's Messages format: requests, the streamed reply, and messages as JSON.
+/// Requests, the streamed reply, and messages as JSON, in Claude's Messages format.
 ///
-/// Everything that knows the format is in this file, and `provider.blood` holds what differs between the services that
-/// speak it. Replies go back into the conversation unchanged: Claude refuses a conversation whose thinking blocks,
+/// Conversations are always kept in this format. `openai.blood` translates them for the services that speak another
+/// one, and `provider.blood` holds what else differs between services. Replies go back into the conversation unchanged: Claude refuses a conversation whose thinking blocks,
 /// system prompt or tools were altered.
 namespace liner
-
-priv const REQUEST_PATH: str = "/v1/messages"
 
 /// What stays the same for a whole conversation.
 pub struct Setup {
@@ -53,16 +51,22 @@ priv enum Block { None, Text, Thinking, ToolUse, Verbatim }
 
 /// One reply as it streams in.
 pub struct Reply {
+    pub format: Format = Format.Claude,
     /// The latest text block, whole or so far.
     pub text: str = "",
     pub calls: Vec<ToolCall> = [],
     pub usage: Usage = Usage {},
+    /// How much the model has written, thinking and calls included, in bytes.
+    pub written: u64 = 0,
     priv sse: http.SseParser = http.SseParser.new(),
     priv block: Block = Block.None,
     priv signature: str = "",
     priv thinking: str = "",
     /// Finished content blocks as JSON, separated by commas.
     priv blocks: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// In Chat Completions, where the service puts each of `calls`, and what else it said about it.
+    priv places: Vec<u64> = [],
+    priv extras: Vec<str> = [],
     priv stop: str = "",
     priv ended: bool = false,
     priv fault: Option<Ending> = .None,
@@ -72,22 +76,40 @@ pub struct Reply {
 pub fn request_headers(move req: http.ClientRequest, provider: Provider, key: str, conversation: str) -> http.ClientRequest
     fails { http.InvalidHeader }
 {
-    let out = req.with_header("anthropic-version", "2023-06-01")?
-    if !provider.asks_for_caching { out = out.with_header("x-session-affinity", conversation)? }
+    let out = if provider.format == Format.Claude { req.with_header("anthropic-version", "2023-06-01")? } else { req }
+    if !provider.asks_for_caching && provider.format != Format.Responses { out = out.with_header("x-session-affinity", conversation)? }
     if key.is_empty() { return out }
     if provider.bearer { out.with_header("authorization", "Bearer $key")? } else { out.with_header("x-api-key", key)? }
 }
 
-/// Where requests go, given everything before the path.
-pub fn request_url(base: str) -> str { "${std.text.strip_suffix(base, "/") ?? base}$REQUEST_PATH" }
+/// Where requests go.
+pub fn request_url(provider: Provider) -> str {
+    let path = match provider.format {
+        Format.Claude => "/v1/messages",
+        Format.Responses => "/responses",
+        Format.Chat => "/chat/completions",
+    }
+    "${std.text.strip_suffix(provider.url, "/") ?? provider.url}$path"
+}
 
-/// `history` is the messages separated by commas.
-pub fn request_body(provider: Provider, setup: Setup, history: std.bytes.Bytes) -> str {
+/// `history` is the messages separated by commas. `conversation` is an id that stays the same for all of an agent's
+/// requests.
+pub fn request_body(provider: Provider, setup: Setup, history: std.bytes.Bytes, conversation: str) -> str {
+    match provider.format {
+        Format.Claude => claude_body(provider, setup, history),
+        // Every message was made here or checked when it was loaded, so this does not fail.
+        Format.Responses => responses_body(setup, history, conversation) ?? "",
+        Format.Chat => chat_body(provider, setup, history) ?? "",
+    }
+}
+
+priv fn claude_body(provider: Provider, setup: Setup, history: std.bytes.Bytes) -> str {
     let out = std.bytes.Bytes.with_capacity(history.len() + setup.system.len() + setup.tools.len() + 256)
     out.push_str("{\"model\":")
     std.json.push_str(mut out, setup.model)
     out.push_str(",\"max_tokens\":64000,\"stream\":true")
-    if provider.asks_for_caching { out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}") }
+    // OpenRouter has Claude among other models.
+    if provider.asks_for_caching || setup.model.starts_with("anthropic/") { out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}") }
     if setup.effort != "none" {
         out.push_str(",\"output_config\":{\"effort\":")
         std.json.push_str(mut out, setup.effort)
@@ -179,6 +201,7 @@ pub fn results_message(calls: Vec<ToolCall>, results: Vec<ToolResult>) -> str {
 
 /// The reply as the message to keep, or `None` when the model said nothing.
 pub fn Reply.message(r: Reply) -> Option<str> {
+    if r.format == Format.Chat { return r.chat_message() }
     if r.blocks.is_empty() { return .None }
     .Some("{\"role\":\"assistant\",\"content\":[${r.blocks.to_str() ?? ""}]}")
 }
@@ -227,6 +250,7 @@ pub fn parts_in(message: str) -> Vec<Part> fails { std.json.Bad } {
                 let input = std.bytes.to_str(block.field("input")?.raw()?) ?? "{}"
                 out.push(Part.Call { call: ToolCall { id: block.field("id")?.as_str()?, name: block.field("name")?.as_str()?, input } })
             },
+            "item" => if part_of_item(block.field("item")?)? is .Some(part) { out.push(part.clone()) },
             _ => (),
         }
     }
@@ -238,7 +262,15 @@ pub fn Reply.feed(mut r: Reply, bytes: [u8]) -> str {
     let added = ""
     let at: u64 = 0
     try {
-        while r.sse.step(bytes, mut at)? is .Some(event) { r.on_event(event.data, mut added)? }
+        while r.sse.step(bytes, mut at)? is .Some(event) {
+            // How OpenAI's formats may end. Everything else is JSON.
+            if event.data.trim() == "[DONE]" { continue }
+            match r.format {
+                Format.Claude => r.on_event(event.data, mut added)?,
+                Format.Responses => r.on_item_event(event.data, mut added)?,
+                Format.Chat => r.on_chunk(event.data, mut added)?,
+            }
+        }
     } catch {
         std.json.Bad { .. } => r.fault = .Some(Ending.Retry { why: "the model sent an event that is not valid JSON" }),
         _ => r.fault = .Some(Ending.Retry { why: "the model's stream was malformed" }),
@@ -259,15 +291,20 @@ priv fn Reply.on_event(mut r: Reply, data: str, mut added: str) fails { std.json
                 Block.Text => {
                     let text = delta.str_or("text", "")?
                     r.text.push(text)
+                    r.written += text.len()
                     added.push(text)
                 },
                 Block.Thinking => {
-                    r.thinking.push(delta.str_or("thinking", "")?)
+                    let thought = delta.str_or("thinking", "")?
+                    r.written += thought.len()
+                    r.thinking.push(thought)
                     r.signature.push(delta.str_or("signature", "")?)
                 },
                 Block.ToolUse => {
                     let last = r.calls.len() - 1
-                    r.calls[last].input.push(delta.str_or("partial_json", "")?)
+                    let input = delta.str_or("partial_json", "")?
+                    r.written += input.len()
+                    r.calls[last].input.push(input)
                 },
                 Block.Verbatim | Block.None => (),
             }
@@ -281,13 +318,152 @@ priv fn Reply.on_event(mut r: Reply, data: str, mut added: str) fails { std.json
         "error" => {
             let error = root.field("error")?
             let why = "${error.str_or("type", "error")?}: ${error.str_or("message", "")?}"
-            r.fault = .Some(match error.str_or("type", "")? {
-                "invalid_request_error" | "authentication_error" | "permission_error" | "billing_error" | "not_found_error" => Ending.Failed { why },
-                _ => Ending.Retry { why },
-            })
+            r.fault = .Some(if is_final(error.str_or("type", "")?) { Ending.Failed { why } } else { Ending.Retry { why } })
         },
         _ => (),
     }
+}
+
+/// An event of OpenAI's Responses format. Only finished items count: what comes before them is for showing.
+priv fn Reply.on_item_event(mut r: Reply, data: str, mut added: str) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(data)
+    match root.str_or("type", "")? {
+        "response.output_item.added" => if root.field("item")?.str_or("type", "")? == "message" { r.text = "" },
+        "response.output_text.delta" | "response.refusal.delta" => {
+            let text = root.str_or("delta", "")?
+            r.text.push(text)
+            r.written += text.len()
+            added.push(text)
+        },
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" | "response.function_call_arguments.delta" => r.written += root.str_or("delta", "")?.len(),
+        "response.output_item.done" => {
+            let item = root.field("item")?
+            if part_of_item(item)? is .Some(Part.Call { call }) {
+                if !is_json_object(call.input) {
+                    r.fault = .Some(Ending.Retry { why: BROKEN_CALL })
+                    return
+                }
+                r.calls.push(call.clone())
+            }
+            r.comma()
+            r.blocks.push_str("{\"type\":\"item\",\"item\":")
+            r.blocks.push_bytes(item.raw()?)
+            r.blocks.push_str("}")
+        },
+        "response.completed" => {
+            if root.field("response")?.opt_field("usage")? is .Some(usage) { r.count_openai(usage)? }
+            r.stop = if r.calls.is_empty() { "end_turn" } else { "tool_use" }
+            r.ended = true
+        },
+        "response.incomplete" => {
+            let response = root.field("response")?
+            if response.opt_field("usage")? is .Some(usage) { r.count_openai(usage)? }
+            let reason = if response.opt_field("incomplete_details")? is .Some(details) { text_at(details, "reason") } else { "incomplete" }
+            r.stop = stop_of(reason, false)
+            r.ended = true
+        },
+        "response.failed" => r.fail_with(root.field("response")?.opt_field("error")? ?? root),
+        "error" => r.fail_with(root.opt_field("error")? ?? root),
+        _ => (),
+    }
+}
+
+/// A piece of a reply in Chat Completions. Services differ in what they leave out, so little is taken for granted.
+priv fn Reply.on_chunk(mut r: Reply, data: str, mut added: str) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(data)
+    if root.opt_field("error")? is .Some(error) {
+        r.fail_with(error)
+        return
+    }
+    if root.opt_field("usage")? is .Some(usage) { r.count_openai(usage)? }
+    let .Some(choices) = root.opt_field("choices")? else { return }
+    let .Some(choice) = choices.next_elem()? else { return }
+    if choice.opt_field("delta")? is .Some(delta) {
+        // Services that use this name want the thinking back. `reasoning` is only to be looked at.
+        let thought = text_at(delta, "reasoning_content")
+        r.thinking.push(thought)
+        r.written += thought.len() + text_at(delta, "reasoning").len()
+        if delta.opt_field("content")? is .Some(content) {
+            let text = ""
+            let pieces = content
+            if content.kind()? is .Str { text = content.as_str()? } else { while pieces.next_elem()? is .Some(piece) { text.push(text_at(piece, "text")) } }
+            r.text.push(text)
+            r.written += text.len()
+            added.push(text)
+        }
+        if delta.opt_field("tool_calls")? is .Some(calls) {
+            let rest = calls
+            while rest.next_elem()? is .Some(call) { r.on_call(call)? }
+        }
+    }
+    let reason = text_at(choice, "finish_reason")
+    if reason.is_empty() { return }
+    for i in 0..r.calls.len() { if r.calls[i].input.trim().is_empty() { r.calls[i].input = "{}" } }
+    r.stop = stop_of(reason, !r.calls.is_empty())
+    r.ended = true
+}
+
+/// A piece of a tool call. Some services give every call the same index, and some give none.
+priv fn Reply.on_call(mut r: Reply, piece: std.json.Cursor) fails { std.json.Bad } {
+    let id = text_at(piece, "id")
+    let place = piece.opt_u64("index")?
+    let at = r.calls.len()
+    for i in 0..r.calls.len() {
+        let same = if place is .Some(p) { r.places[i] == p } else { i + 1 == r.calls.len() && id.is_empty() }
+        if same && (id.is_empty() || id == r.calls[i].id) { at = i }
+    }
+    if at == r.calls.len() {
+        r.calls.push(ToolCall { id: if id.is_empty() { "call_$at" } else { id }, name: "", input: "" })
+        r.places.push(place ?? at)
+        r.extras.push("")
+    }
+    if piece.opt_field("extra_content")? is .Some(extra) { r.extras[at] = raw_text(extra)? }
+    let .Some(function) = piece.opt_field("function")? else { return }
+    if r.calls[at].name.is_empty() { r.calls[at].name = text_at(function, "name") }
+    if function.opt_field("arguments")? is .Some(input) {
+        let text = if input.kind()? is .Str { input.as_str()? } else { raw_text(input)? }
+        r.written += text.len()
+        r.calls[at].input.push(text)
+    }
+}
+
+/// The reply in Chat Completions as a message to keep.
+priv fn Reply.chat_message(r: Reply) -> Option<str> {
+    let blocks: Vec<str> = []
+    if !r.thinking.is_empty() { blocks.push("{\"type\":\"thinking\",\"thinking\":${quoted(r.thinking)},\"signature\":\"\"}") }
+    if !r.text.trim().is_empty() { blocks.push("{\"type\":\"text\",\"text\":${quoted(r.text)}}") }
+    for i in 0..r.calls.len() {
+        let extra = if r.extras[i].is_empty() { "" } else { ",\"extra_content\":${r.extras[i]}" }
+        blocks.push("{\"type\":\"tool_use\",\"id\":${quoted(r.calls[i].id)},\"name\":${quoted(r.calls[i].name)},\"input\":${r.calls[i].input}$extra}")
+    }
+    if blocks.is_empty() { .None } else { .Some("{\"role\":\"assistant\",\"content\":[${std.text.join(blocks, ",")}]}") }
+}
+
+/// Claude's word for why the model stopped.
+priv fn stop_of(reason: str, calls: bool) -> str {
+    match reason {
+        "stop" | "end" | "tool_calls" | "function_call" => if calls { "tool_use" } else { "end_turn" },
+        "length" | "max_output_tokens" => "max_tokens",
+        "content_filter" => "refusal",
+        _ => reason.clone(),
+    }
+}
+
+priv fn Reply.fail_with(mut r: Reply, error: std.json.Cursor) {
+    let why = error_text(error)
+    r.fault = .Some(if is_final(error_code(error)) { Ending.Failed { why } } else { Ending.Retry { why } })
+}
+
+/// OpenAI counts what came from the cache as part of the input.
+priv fn Reply.count_openai(mut r: Reply, usage: std.json.Cursor) fails { std.json.Bad } {
+    let all = std.num.max(usage.u64_or("input_tokens", 0)?, usage.u64_or("prompt_tokens", 0)?)
+    let cached = usage.u64_or("prompt_cache_hit_tokens", 0)?
+    for name in ["input_tokens_details", "prompt_tokens_details"] {
+        if usage.opt_field(name)? is .Some(details) { cached = std.num.max(cached, details.u64_or("cached_tokens", 0)?) }
+    }
+    r.usage.cached = std.num.max(r.usage.cached, std.num.min(cached, all))
+    r.usage.input = std.num.max(r.usage.input, all - std.num.min(cached, all))
+    r.usage.output = std.num.max(r.usage.output, std.num.max(usage.u64_or("output_tokens", 0)?, usage.u64_or("completion_tokens", 0)?))
 }
 
 /// Services report totals so far, at the start, at the end or both.
@@ -344,7 +520,7 @@ priv fn Reply.end_block(mut r: Reply) {
             let last = r.calls.len() - 1
             if r.calls[last].input.is_empty() { r.calls[last].input = "{}" }
             if !is_json_object(r.calls[last].input) {
-                r.fault = .Some(Ending.Retry { why: "the model sent a tool call that is not valid JSON" })
+                r.fault = .Some(Ending.Retry { why: BROKEN_CALL })
                 return
             }
             r.comma()
@@ -359,6 +535,8 @@ priv fn Reply.end_block(mut r: Reply) {
     r.block = Block.None
 }
 
+priv const BROKEN_CALL: str = "the model sent a tool call that is not valid JSON"
+
 priv fn is_json_object(text: str) -> bool {
     try { std.json.decode_value_bytes(std.bytes.of_str(text).view_of(), 64)? is std.json.Value.Object { .. } } catch { std.json.Bad { .. } => false }
 }
@@ -369,6 +547,7 @@ pub fn Reply.stop_reason(r: Reply) -> str { r.stop.clone() }
 /// What to do now that the stream is over.
 pub fn Reply.ending(r: Reply) -> Ending {
     if r.fault is .Some(fault) { return fault.clone() }
+    if r.format == Format.Chat && r.ended && r.calls.any({ call => !is_json_object(call.input) }) { return Ending.Retry { why: BROKEN_CALL } }
     if !r.ended { return Ending.Retry { why: "the model's reply was cut off" } }
     match r.stop {
         "tool_use" => if r.calls.is_empty() { Ending.Failed { why: "the model asked for tools but named none" } } else { Ending.Tools },
@@ -381,10 +560,18 @@ pub fn Reply.ending(r: Reply) -> Ending {
 
 /// What a response other than 200 means. `advice` is the server's `x-should-retry` header.
 pub fn http_ending(status: u16, advice: str, body: str) -> Ending {
+    let code = ""
     let message = try {
-        std.json.Cursor.new(body).field("error")?.str_or("message", "")?
+        let root = std.json.Cursor.new(body)
+        // Gemini puts its error in a list.
+        if root.kind()? is .Array { root = root.index(0)? }
+        let error = root.field("error")?
+        if error.kind()? is .Str { error.as_str()? } else {
+            code = error_code(error)
+            error.str_or("message", "")?
+        }
     } catch { std.json.Bad { .. } => body.clone() }
     let why = "HTTP $status: $message"
-    let retry = advice != "false" && (advice == "true" || status == 408 || status == 409 || status == 429 || status >= 500)
+    let retry = code != "insufficient_quota" && advice != "false" && (advice == "true" || status == 408 || status == 409 || status == 429 || status >= 500)
     if retry { Ending.Retry { why } } else { Ending.Failed { why } }
 }

@@ -16,7 +16,8 @@ pub fn run_once(mut s: Swarm) -> u8 needs { std.sys.Host, tls.Tls, std.os.Libc }
     }
     if mid_line { let _ = try std.sys.Stdio.write_out("\n") }
     let u = s.usage
-    std.sys.Stdio.eprintln("[session ${s.session.id}] agents: ${s.agents.len() - 1}, requests at once: ${s.peak_requests}, tokens: ${u.input} in, ${u.cached} cached, ${u.output} out, disk: ${s.disk_use()}")
+    let speed = s.speed.text(std.sys.Clock.now())
+    std.sys.Stdio.eprintln("[session ${s.session.id}] agents: ${s.agents.len() - 1}, requests at once: ${s.peak_requests}, tokens: ${u.input} in, ${u.cached} cached, ${u.output} out${if speed.is_empty() { "" } else { " at $speed" }}, disk: ${s.disk_use()}")
     if s.guard.rule == Rule.Refuse && s.refused > 0 {
         std.sys.Stdio.eprintln("${s.refused} commands or file changes were refused, since nobody is here to ask. --allow-commands allows them.")
     }

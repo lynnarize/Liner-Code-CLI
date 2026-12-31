@@ -61,12 +61,12 @@ pub fn Agent.add_message(mut a: Agent, message: str) {
 }
 
 /// Forgets a failed or finished request, ready for the next one.
-pub fn Agent.begin_request(mut a: Agent) {
+pub fn Agent.begin_request(mut a: Agent, format: Format) {
     a.status = 0
     a.retry_after = .None
     a.retry_advice = ""
     a.refusal.clear()
-    a.reply = Reply {}
+    a.reply = Reply { format }
 }
 
 /// Takes the next bytes of the response and returns the visible text they added.

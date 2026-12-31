@@ -133,6 +133,7 @@ try {
 	press("Escape");
 	await see("Esc stops everything", "Stopped. Your next message");
 	await see("no agent works on", "0 working, 0 done, 4 stopped");
+	await see("how fast the models write", (text) => / \d+ tok\/s, /.test(text));
 	await say("continue");
 	await see("the conversation goes on", "RESUMED at");
 	await say("/name the small one");

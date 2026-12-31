@@ -30,7 +30,7 @@ export FIREWORKS_API_KEY=...   # or ANTHROPIC_API_KEY, or type /login in the cha
 
 `./liner-code --help` lists the options. With `--prompt`, the main agent's text goes to standard output and everything else to standard error.
 
-In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up and Down go through your earlier messages, Page Up and Page Down scroll, and Ctrl+O shows or hides long output. The line at the bottom counts what Liner Code Cli has read from disk and written to it, sessions included. It can't see what commands do. A message sent while the main agent works reaches it with its next request.
+In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up and Down go through your earlier messages, Page Up and Page Down scroll, and Ctrl+O shows or hides long output. The line at the bottom counts what Liner Code Cli has read from disk and written to it, sessions included. It can't see what commands do. Next to the tokens is how fast the models have written since your last message, in tokens a second. It adds up all agents, and leaves out the time in which none of them was writing. A `~` marks an estimate, because the services count tokens only at the end of a reply. A message sent while the main agent works reaches it with its next request.
 
 | Type | To |
 |---|---|
@@ -58,12 +58,23 @@ They use a socket in `~/.liner-code-cli/run` that only you can open. It is there
 
 ## Services and settings
 
-| Provider | Default model | Default effort |
-|---|---|---|
-| `fireworks` | `accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast` | low |
-| `anthropic` | `claude-opus-5-6` | medium |
+| Provider | Key | Default model | Default effort | Format |
+|---|---|---|---|---|
+| `anthropic` | `ANTHROPIC_API_KEY` | `claude-opus-5-6` | medium | Claude's Messages |
+| `fireworks` | `FIREWORKS_API_KEY` | `accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast` | low | Claude's Messages |
+| `openai` | `OPENAI_API_KEY` | `gpt-6.2-sol` | medium | Responses |
+| `gemini` | `GEMINI_API_KEY` | `gemini-3.8-flash` | medium | Chat Completions |
+| `xai` (Grok) | `XAI_API_KEY` | `grok-4.7` | medium | Responses |
+| `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` | high | Claude's Messages |
+| `groq` | `GROQ_API_KEY` | `openai/gpt-oss-120b` | medium | Chat Completions |
+| `openrouter` | `OPENROUTER_API_KEY` | `deepseek/deepseek-v4.1-flash-1214` | low | Claude's Messages |
+| `ollama` | none | `qwen3-coder` | none | Claude's Messages |
 
-Without a choice, Liner Code Cli uses the first provider that has a key. It has run 100 agents on the real Fireworks API. It has not been tried against Anthropic's API yet.
+Without a choice, Liner Code Cli uses the first provider in this list that has a key. `/model` and `--model` also take ids that it doesn't list.
+
+**What has been tried:** all three formats ran against the real Fireworks API, which speaks each of them. The other eight providers follow their own documentation but have not been tried with a real key yet.
+
+**Ollama** runs models on your own computer, so start it with `--provider ollama` or `/provider`. Agents need a long context, and Ollama's default can be too short: set `OLLAMA_CONTEXT_LENGTH=64000` where Ollama runs. A model of your own uses far more memory than Liner Code Cli does.
 
 What you choose in the chat is saved in `~/.liner-code-cli/settings.json`, which you can also edit. Keys from `/login` are in `auth.json` next to it, which only you can read. `LINER_CODE_CLI_HOME` names another folder.
 
@@ -77,9 +88,9 @@ What you choose in the chat is saved in `~/.liner-code-cli/settings.json`, which
   "compact_at": 150000,
   "providers": {
     "mine": {
-      "url": "https://example.com/api",
+      "format": "chat",
+      "url": "https://example.com/v1",
       "key_name": "MY_API_KEY",
-      "key_header": "authorization",
       "models": ["model-a", "model-b"],
       "effort": "none",
       "context": 200000
@@ -88,7 +99,17 @@ What you choose in the chat is saved in `~/.liner-code-cli/settings.json`, which
 }
 ```
 
-A service of your own has to speak Claude's Messages format at `<url>/v1/messages`. `key_header` is `authorization` for a Bearer key or `x-api-key`, and plain HTTP works only for this computer.
+The `format` of a service of your own says how to speak to it:
+
+| `format` | Requests go to | Key |
+|---|---|---|
+| `claude`, or left out | `<url>/v1/messages` | `x-api-key`, or a Bearer key with `"key_header": "authorization"` |
+| `chat` | `<url>/chat/completions` | Bearer |
+| `responses` | `<url>/responses` | Bearer |
+
+Most services and local servers that call themselves OpenAI-compatible speak `chat`. For those, `max_tokens` sets the longest reply, if the service's own limit is too short. Plain HTTP works only for this computer.
+
+Conversations are shortened at `compact_at` tokens, or at three quarters of the service's `context` if that is less.
 
 ## Instructions, skills and saved prompts
 
@@ -107,7 +128,9 @@ A service of your own has to speak Claude's Messages format at `<url>/v1/message
 - The app can choose the model, the effort and a read-only mode, stop a turn, and continue a conversation from any folder.
 - MCP servers that the app names are started, and the main agent gets their tools as `<server>_<tool>`. Those of the server `liner` don't ask. Only servers that are commands work, not web addresses.
 
-An app should start one process for each conversation.
+An app should start one process for each conversation. An app can also ask for `_liner-code/tools` with a `sessionId`, and gets the names of the tools that the model has. The calls of a server's tool carry that name as `name`.
+
+`liner-code acp --chat` is for bots that only talk. The model gets the system prompt from `_meta["liner-code"].systemPrompt` of `session/new` and nothing else, and has only the tools of the server `liner`. It can't read or change files, run commands or start agents, and it doesn't see `AGENTS.md`, skills or saved prompts. A tool that it makes up is answered with an error. These chats are in `~/.liner-code-cli/chats`, so the lists of conversations don't show them.
 
 ## Permission
 
@@ -126,6 +149,7 @@ This is not a sandbox. What you allow runs with your permissions, and a program 
 
 - **One process, one thread.** An event loop owns every model stream and every running command. An agent that is waiting costs its conversation and a socket, not a process.
 - **Conversations are stored as ready-to-send JSON.** Each turn appends to that text and nothing is encoded twice. A started agent's conversation is freed when it finishes.
+- **Nothing waits for a clock.** A reply is handled when it arrives, every agent keeps its connection for the next request, and a command is looked at again after a twentieth of the time that it has been quiet: half a millisecond at first, and at most 50.
 - **Commands are limited.** `--max-commands` (default 4) shell commands run at once, and the rest wait in a queue. Their memory is not Liner Code Cli's, so this limit protects the computer.
 - **Requests that fail for a passing reason are tried again,** up to 8 times with growing pauses. When the API answers with a rate limit and says how long to wait, no agent asks before then.
 - **Long conversations are shortened.** Once one reaches `--compact-at` tokens (150,000 unless you say otherwise), its agent writes notes, and goes on from those and the messages it was given. This also limits how much memory an agent can use. The session file keeps everything.
@@ -142,7 +166,8 @@ This is not a sandbox. What you allow runs with your permissions, and a program 
 | `src/door.blood` | `liner-code agents`, and the socket behind it |
 | `src/mcp.blood` | Tools of other programs |
 | `src/once.blood` | Running one prompt and printing what happens |
-| `src/api.blood` | Claude's Messages format, which both providers speak |
+| `src/api.blood` | Requests and streamed replies, in Claude's Messages format |
+| `src/openai.blood` | Translation to and from OpenAI's Responses and Chat Completions |
 | `src/provider.blood` | The providers, their models, and how they differ |
 | `src/config.blood` | Saved settings and keys |
 | `src/extras.blood` | Instructions, skills and saved prompts |
@@ -172,16 +197,18 @@ Results over HTTPS on 4 cores of a 2.1 GHz Xeon, with all agents streaming at th
 | 100 | 405 KB | 70 MB | 7% | 1 |
 | 100 | 207 KB, shortened at 50,000 tokens | 42 MB | 7% | 1 |
 
-`PROVIDER=fireworks` makes the fake API behave like Fireworks. The last two rows are `READ_FILE=<48 KB file> TURNS=20`.
+`PROVIDER=fireworks`, `openai` or `gemini` makes the fake API behave like theirs. The last two rows are `READ_FILE=<48 KB file> TURNS=20`.
 
 `node bench/chat.mjs 100` uses the chat in tmux as a person would, and `node bench/acp.mjs 100` drives it as another app would, both with the same fake API over plain HTTP. Both peaked at 13 MB with 100 agents and used 4% of one core. An idle chat used no measurable CPU.
 
 With 100 agents it wrote 6.3 MB to disk in 25 seconds, of which 5.3 MB is the session file. It replaces files in one step but does not make the disk flush its cache, so a power cut can undo the last few writes.
 
-On the real Fireworks API, a chat with 100 agents that each wrote and ran a small script peaked at 8 MB. Its HTTPS was not part of that run, because the test machine only allows traffic through a proxy.
+On the real Fireworks API, one agent that ran ten quick commands one after another took 5.5 seconds, model included, over four runs. Version 0.3.0 took 8.3.
+
+A chat with 100 agents on that API that each wrote and ran a small script peaked at 8 MB. Its HTTPS was not part of that run, because the test machine only allows traffic through a proxy.
 
 ## Not in it
 
-From Pi: images, themes, branching a conversation (`/tree`, `/fork`), TypeScript extensions and packages, updating itself, signing in with a subscription, and services that don't speak Claude's format.
+From Pi: images, themes, branching a conversation (`/tree`, `/fork`), TypeScript extensions and packages, updating itself, signing in with a subscription, and its services that are not in the list above.
 
 Also missing: a sandbox, HTTP proxies, MCP servers in the chat, continuing started agents after a restart, streaming tool input early (`eager_input_streaming`), and switching to another model when Claude declines a request (`fallbacks`).

@@ -1,4 +1,5 @@
-// A fake Claude API, or with PROVIDER=fireworks a fake of Fireworks' version of it. It plays a main agent that starts many agents, stops one and waits for the rest, and it drives
+// A fake Claude API. PROVIDER=fireworks makes it Fireworks' version of that, PROVIDER=openai OpenAI's Responses, and
+// PROVIDER=gemini Gemini's Chat Completions. It plays a main agent that starts many agents, stops one and waits for the rest, and it drives
 // each of those through every tool. It refuses any request that a correct client would not send: each conversation must
 // hold exactly what the model said before, thinking blocks included, with the right tool results and the same system
 // prompt and tools. It also fails some requests on purpose, so a passing run proves the retries too.
@@ -13,12 +14,15 @@ const TOKENS = env("TOKENS", 60);
 const TOKEN_MS = env("TOKEN_MS", 25);
 const FIRST_TOKEN_MS = env("FIRST_TOKEN_MS", 800);
 const COMMAND_SLEEP = env("COMMAND_SLEEP", 0.1);
-const FIREWORKS = process.env.PROVIDER === "fireworks";
+const PROVIDER = process.env.PROVIDER ?? "anthropic";
+const FIREWORKS = PROVIDER === "fireworks";
+const OPENAI = PROVIDER === "openai";
+const GEMINI = PROVIDER === "gemini";
 const FAULTS = process.env.FAULTS !== "0";
 const FILE = process.env.READ_FILE;
 const fileText = readFileSync(FILE, "utf8");
 
-const stats = { requests: 0, live: 0, peak: 0, bad: [], faults: 0, notes: 0, maxBody: 0 };
+const stats = { requests: 0, connections: 0, live: 0, peak: 0, bad: [], faults: 0, notes: 0, maxBody: 0 };
 const conversations = new Map(); // by affinity and first message: what the model said, and what must never change
 const failedOnce = new Set();
 
@@ -62,22 +66,51 @@ function delegateTurn(count, turn) {
 }
 
 function plan(first, turn) {
-	const [, kind, number] = /^(agent|lead|runaway|remote|delegate|looker) (\d+)/.exec(first) ?? [];
+	const [, kind, number] = /^(agent|lead|runaway|remote|delegate|looker|chatter) (\d+)/.exec(first) ?? [];
 	if (kind === "agent") return agentTurn(Number(number), turn);
 	if (kind === "lead") return leadTurn(Number(number), turn);
 	if (kind === "delegate") return delegateTurn(Number(number), turn);
+	// A bot that tries a tool it was not given.
+	if (kind === "chatter") return turn ? { text: "CHATTED" } : { calls: [use("liner_echo", { say: "hi" }, "liner heard hi"), use("bash", { command: "touch chatted.txt" }, (text) => text.includes("there is no tool bash"), true)] };
 	if (kind === "looker") return turn ? { text: "LOOKED" } : { calls: [use("write", { path: "looked.txt", content: "no" }, (text) => text.includes("started only to look"), true)] };
 	if (kind === "remote") return turn ? { text: "REMOTE-DONE" } : { calls: ["liner_echo", "other_echo"].map((name) => use(name, { say: "é" }, `${name.split("_")[0]} heard é`)) };
 	if (kind === "runaway") return { quick: true, calls: [use("bash", { command: "sleep 47" }, "")] };
 	throw new Error(`unexpected first message ${first}`);
 }
 
-function check(req, { messages, system, tools, model, max_tokens, stream, cache_control, output_config }) {
-	const { authorization, "x-api-key": key, "x-session-affinity": affinity } = req.headers;
-	const right = FIREWORKS
+/** An OpenAI request as `check` reads it: what the model said stays as it came, and results get Claude's names. */
+function inClaudesOrder(body) {
+	const list = OPENAI ? body.input : body.messages.slice(1);
+	const messages = [];
+	const add = (role, part) => {
+		const last = messages.at(-1);
+		if (last?.role === role && Array.isArray(last.content)) last.content.push(part);
+		else messages.push({ role, content: [part] });
+	};
+	for (const item of list) {
+		if (item.role === "user") messages.push(item);
+		else if (item.role === "tool") add("user", { tool_use_id: item.tool_call_id, content: item.content });
+		else if (item.type === "function_call_output") add("user", { tool_use_id: item.call_id, content: item.output });
+		else add("assistant", item);
+	}
+	const tools = body.tools.map((tool) => (OPENAI ? tool : tool.function));
+	if (!tools.every((tool) => tool.name && tool.parameters.type === "object" && (GEMINI || (tool.type === "function" && tool.strict === false)))) throw new Error("wrong tools");
+	return { ...body, messages, tools, system: OPENAI ? body.instructions : body.messages[0].role === "system" && body.messages[0].content };
+}
+
+function check(req, body) {
+	const { messages, system, tools, model, max_tokens, stream, cache_control, output_config } = body;
+	const { authorization, "x-api-key": key, "x-session-affinity": header } = req.headers;
+	const affinity = OPENAI ? body.prompt_cache_key : header;
+	const right = OPENAI
+		? req.url === "/v1/responses" && authorization === "Bearer test-key" && !key && affinity && body.store === false && body.include[0] === "reasoning.encrypted_content" && body.reasoning.effort === "medium" && model === "gpt-6.2-sol"
+		: GEMINI
+		? req.url === "/v1beta/openai/chat/completions" && authorization === "Bearer test-key" && !key && system && body.stream_options.include_usage && body.reasoning_effort === "medium" && model === "gemini-3.8-flash"
+		: FIREWORKS
 		? req.url === "/inference/v1/messages" && authorization === "Bearer test-key" && !key && affinity && !cache_control && output_config.effort === "low" && model.includes("ultrafast")
 		: req.url === "/v1/messages" && key === "test-key" && !authorization && cache_control && output_config.effort === "medium" && model === "claude-opus-5-6";
-	if (!right || req.headers["anthropic-version"] !== "2023-06-01" || !max_tokens || !stream) throw new Error("wrong request settings");
+	const claudes = req.headers["anthropic-version"] === "2023-06-01" && max_tokens;
+	if (!right || !(OPENAI || GEMINI ? !req.headers["anthropic-version"] : claudes) || !stream) throw new Error("wrong request settings");
 	const first = messages[0].content;
 	const fixed = JSON.stringify([model, system, tools]);
 	// A shortened conversation begins with the agent's task and the notes this server gave it.
@@ -87,6 +120,14 @@ function check(req, { messages, system, tools, model, max_tokens, stream, cache_
 	const talkId = `${affinity} ${first}`;
 	if (!conversations.has(talkId)) conversations.set(talkId, { said: [], fixed });
 	const talk = conversations.get(talkId);
+	if (first.startsWith("chatter")) {
+		if (!/^Bot \d$/.test(system.map?.((part) => part.text).join("") ?? system) || tools.map((tool) => tool.name).join() !== "liner_echo") throw new Error(`the bot was given ${JSON.stringify([system, tools]).slice(0, 300)}`);
+		if (talk.fixed !== fixed) {
+			// Thinking is only valid under the prompt that it began with.
+			talk.fixed = fixed;
+			for (const said of talk.said) said.content = said.content.filter((block) => block.type !== "thinking");
+		}
+	}
 	if (talk.fixed !== fixed) throw new Error(`${first}: the model, system prompt or tools changed`);
 	let turn = 0;
 	let at = 1;
@@ -99,9 +140,11 @@ function check(req, { messages, system, tools, model, max_tokens, stream, cache_
 		said.calls.forEach((call, i) => {
 			const { tool_use_id, content, is_error } = results[i];
 			const fine = typeof call.want === "function" ? call.want(content) : content === call.want;
-			const lost = is_error && content.includes("Liner was stopped");
+			const lost = (is_error || OPENAI || GEMINI) && content.includes("Liner was stopped");
 			const failed = call.refused || (call.want === `${content}` && content.includes("[exit code"));
-			if (tool_use_id !== said.content.filter((b) => b.type === "tool_use")[i].id || !(fine || lost) || Boolean(is_error) !== Boolean(failed || lost))
+			// OpenAI's formats have no field that marks a failure.
+			const marked = OPENAI || GEMINI || Boolean(is_error) === Boolean(failed || lost);
+			if (tool_use_id !== said.ids[i] || !(fine || lost) || !marked)
 				throw new Error(`${first}: result ${turn} was ${JSON.stringify(results[i]).slice(0, 200)}`);
 		});
 		if (typeof messages[at]?.content === "string") break;
@@ -142,7 +185,8 @@ const answer = async (req, res) => {
 	};
 	let asked;
 	try {
-		asked = check(req, JSON.parse(raw));
+		const body = JSON.parse(raw);
+		asked = check(req, OPENAI || GEMINI ? inClaudesOrder(body) : body);
 	} catch (error) {
 		stats.bad.push(String(error.message));
 		return refuse(400, "invalid_request_error");
@@ -160,7 +204,7 @@ const answer = async (req, res) => {
 		gone = true;
 	});
 	res.writeHead(200, { "content-type": "text/event-stream" });
-	const send = (data) => gone || res.write(`event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`);
+	const send = (data) => gone || res.write(`${data.type ? `event: ${data.type}\n` : ""}data: ${JSON.stringify(data)}\n\n`);
 	const content = [];
 	const block = async (whole, empty, deltas, pause) => {
 		const index = content.push(whole) - 1;
@@ -171,34 +215,87 @@ const answer = async (req, res) => {
 		}
 		send({ type: "content_block_stop", index });
 	};
-	const usage = { input_tokens: Math.round(raw.length / 4), cache_creation_input_tokens: 0, cache_read_input_tokens: 5, output_tokens: 1 };
+	const tag = Buffer.from(`${first} ${turn}`).toString("base64");
+	const words = next.text ? [next.text] : next.quick ? ["on it"] : Array.from({ length: TOKENS }, (_, i) => (i === 3 ? 'é "quoted"\n' : `w${turn}.${i} `));
+	const sent = fault ? words.slice(0, words.length / 2) : words;
+	const calls = next.calls ?? [];
+	const ids = calls.map((_, i) => `toolu_${tag.replace(/\W/g, "")}_${i}`);
+	const keep = (content) => {
+		if (!isNotes) talk.said[turn === 99 ? talk.said.length : turn] = { content, calls, ids };
+	};
+	const inPieces = (input) => JSON.stringify(input).match(/.{1,40}/gsu);
+	const breakOff = () => {
+		if (fault === "cut") return res.destroy();
+		const error = { type: "server_error", code: "overloaded", message: "from the fake model" };
+		send(OPENAI ? { ...error, type: "error" } : { error });
+		res.end();
+	};
+	const input = Math.round(raw.length / 4);
+
+	if (OPENAI) {
+		const items = [];
+		const done = (item) => send({ type: "response.output_item.done", output_index: items.push(item) - 1, item });
+		send({ type: "response.created", response: { status: "in_progress" } });
+		if (!next.quick) await sleep(FIRST_TOKEN_MS);
+		done({ type: "reasoning", id: `rs_${tag}`, summary: [], encrypted_content: tag });
+		send({ type: "response.output_item.added", output_index: 1, item: { type: "message", content: [] } });
+		for (const delta of sent) {
+			send({ type: "response.output_text.delta", output_index: 1, delta });
+			await sleep(TOKEN_MS);
+		}
+		if (fault) return breakOff();
+		done({ type: "message", id: `msg_${tag}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: words.join(""), annotations: [] }] });
+		for (const [i, { name, input }] of calls.entries()) {
+			for (const delta of inPieces(input)) send({ type: "response.function_call_arguments.delta", output_index: items.length, delta });
+			done({ type: "function_call", id: `fc_${tag}_${i}`, call_id: ids[i], name, arguments: JSON.stringify(input), status: "completed" });
+		}
+		keep(items);
+		send({ type: "response.completed", response: { status: "completed", usage: { input_tokens: input + 5, input_tokens_details: { cached_tokens: 5 }, output_tokens: 7 } } });
+		// Only some services that speak this format end so.
+		if (!gone) res.write("data: [DONE]\n\n");
+		return res.end();
+	}
+
+	if (GEMINI) {
+		const chunk = (delta, finish_reason = null) => send({ choices: [{ index: 0, delta, finish_reason }] });
+		if (!next.quick) await sleep(FIRST_TOKEN_MS);
+		for (const content of sent) {
+			chunk({ role: "assistant", content });
+			await sleep(TOKEN_MS);
+		}
+		if (fault) return breakOff();
+		// Whole calls, all with the same index, of which the first is signed.
+		const made = calls.map(({ name, input }, i) => ({ id: ids[i], type: "function", function: { name, arguments: JSON.stringify(input) }, ...(i ? {} : { extra_content: { google: { thought_signature: tag } } }) }));
+		for (const call of made) chunk({ tool_calls: [{ index: 0, ...call }] });
+		keep([{ role: "assistant", content: words.join(""), ...(made.length ? { tool_calls: made } : {}) }]);
+		chunk({}, "stop");
+		send({ choices: [], usage: { prompt_tokens: input + 5, prompt_tokens_details: { cached_tokens: 5 }, completion_tokens: 7 } });
+		if (!gone) res.write("data: [DONE]\n\n");
+		return res.end();
+	}
+
+	const usage = { input_tokens: input, cache_creation_input_tokens: 0, cache_read_input_tokens: 5, output_tokens: 1 };
 	const none = { input_tokens: 0, output_tokens: 0 };
 	send({ type: "message_start", message: { id: "msg", role: "assistant", content: [], usage: FIREWORKS ? none : usage } });
 	send({ type: "ping" });
 	if (!next.quick) await sleep(FIRST_TOKEN_MS);
-	const tag = Buffer.from(`${first} ${turn}`).toString("base64");
 	// Claude signs its thinking and hides it. Fireworks shows it unsigned.
 	const thinking = FIREWORKS ? `thinking "${tag}"` : "";
 	const signature = FIREWORKS ? "" : tag;
 	const thought = FIREWORKS ? { type: "thinking_delta", thinking } : { type: "signature_delta", signature };
 	await block({ type: "thinking", thinking, signature }, { type: "thinking", thinking: "", signature: "" }, [thought]);
-	const words = next.text ? [next.text] : next.quick ? ["on it"] : Array.from({ length: TOKENS }, (_, i) => (i === 3 ? 'é "quoted"\n' : `w${turn}.${i} `));
-	const halfway = fault && words.length / 2;
 	const text = (list) => list.map((text) => ({ type: "text_delta", text }));
-	await block({ type: "text", text: words.join("") }, { type: "text", text: "" }, text(halfway ? words.slice(0, halfway) : words), TOKEN_MS);
+	await block({ type: "text", text: words.join("") }, { type: "text", text: "" }, text(sent), TOKEN_MS);
 	if (fault === "cut") return res.destroy();
 	if (fault === "overloaded") {
 		send({ type: "error", error: { type: "overloaded_error", message: "from the fake model" } });
 		return res.end();
 	}
-	const calls = next.calls ?? [];
 	for (const [i, { name, input }] of calls.entries()) {
-		const id = `toolu_${tag.replace(/\W/g, "")}_${i}`;
-		const json = JSON.stringify(input);
-		const pieces = json.match(/.{1,40}/gsu).map((partial_json) => ({ type: "input_json_delta", partial_json }));
-		await block({ type: "tool_use", id, name, input }, { type: "tool_use", id, name, input: {} }, pieces);
+		const pieces = inPieces(input).map((partial_json) => ({ type: "input_json_delta", partial_json }));
+		await block({ type: "tool_use", id: ids[i], name, input }, { type: "tool_use", id: ids[i], name, input: {} }, pieces);
 	}
-	if (!isNotes) talk.said[turn === 99 ? talk.said.length : turn] = { content, calls };
+	keep(content);
 	send({ type: "message_delta", delta: { stop_reason: calls.length ? "tool_use" : "end_turn" }, usage: { ...(FIREWORKS ? usage : {}), output_tokens: 7 } });
 	send({ type: "message_stop" });
 	res.end();
@@ -208,5 +305,6 @@ const answer = async (req, res) => {
 const { CERT, KEY } = process.env;
 const server = CERT ? createSecureServer({ cert: readFileSync(CERT), key: readFileSync(KEY) }, answer) : createServer(answer);
 server.keepAliveTimeout = 60_000;
+server.on(CERT ? "secureConnection" : "connection", () => stats.connections++);
 server.listen(0, "127.0.0.1", () => console.log(server.address().port));
 process.on("SIGUSR2", () => console.log(JSON.stringify(stats)));

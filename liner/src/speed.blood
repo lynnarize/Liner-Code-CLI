@@ -1,0 +1,53 @@
+/// How fast the models write, all agents together: their tokens over the time in which at least one of them was writing.
+/// Waiting for a first token, and running tools, don't count.
+namespace liner
+
+/// Less writing than this says nothing about speed.
+priv const SHORTEST_WRITING_NS: u64 = 100_000_000
+
+pub struct Speed {
+    /// Tokens of finished replies.
+    priv tokens: u64 = 0,
+    /// What was written for them, in bytes. Together they say how long a token is.
+    priv bytes: u64 = 0,
+    /// Written so far in replies that have not ended.
+    priv open_bytes: u64 = 0,
+    priv open: u64 = 0,
+    /// Since when somebody has been writing, and for how long before that.
+    priv since_ns: u64 = 0,
+    priv spent_ns: u64 = 0,
+}
+
+/// An agent's reply grew by `bytes`. `first` is whether it was empty before.
+pub fn Speed.wrote(mut p: Speed, bytes: u64, first: bool, now: u64) {
+    if first {
+        if p.open == 0 { p.since_ns = now }
+        p.open += 1
+    }
+    p.open_bytes += bytes
+}
+
+/// A reply of `bytes` ended, whole or not. `tokens` is what the service counted, or 0 if it did not say.
+pub fn Speed.ended(mut p: Speed, bytes: u64, tokens: u64, now: u64) {
+    if bytes == 0 || p.open == 0 { return }
+    p.tokens += if tokens > 0 { tokens } else { p.tokens_in(bytes) }
+    p.bytes += bytes
+    p.open_bytes -= std.num.min(bytes, p.open_bytes)
+    p.open -= 1
+    if p.open == 0 { p.spent_ns += now - p.since_ns }
+}
+
+priv fn Speed.tokens_in(p: Speed, bytes: u64) -> u64 { if p.bytes > 0 && p.tokens > 0 { bytes * p.tokens / p.bytes } else { bytes / 4 } }
+
+/// Tokens a second, or `None` before there is enough to tell.
+pub fn Speed.rate(p: Speed, now: u64) -> Option<u64> {
+    let spent = p.spent_ns + if p.open > 0 { now - p.since_ns } else { 0 }
+    if spent < SHORTEST_WRITING_NS { return .None }
+    .Some((p.tokens + p.tokens_in(p.open_bytes)) * 1000 / (spent / 1_000_000))
+}
+
+/// The rate for people. While somebody writes, a part of it is an estimate.
+pub fn Speed.text(p: Speed, now: u64) -> str {
+    let .Some(rate) = p.rate(now) else { return "" }
+    "${if p.open > 0 { "~" } else { "" }}$rate tok/s"
+}

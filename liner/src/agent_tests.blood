@@ -77,10 +77,10 @@ test "requests carry what their provider needs" {
     let setup = Setup { provider: "", model: "m", effort: "low", system: "s", tools: "[]" }
     let claude = provider_named(Settings {}, "anthropic") ?? default_of_all()
     let fireworks = provider_named(Settings {}, "fireworks") ?? default_of_all()
-    assert request_body(claude, setup, std.bytes.Bytes.new()).contains("cache_control")
-    assert !request_body(fireworks, setup, std.bytes.Bytes.new()).contains("cache_control")
-    assert request_body(fireworks, setup, std.bytes.Bytes.new()).contains("\"output_config\":{\"effort\":\"low\"}")
-    assert request_url(fireworks.url) == "https://api.fireworks.ai/inference/v1/messages"
+    assert request_body(claude, setup, std.bytes.Bytes.new(), "c").contains("cache_control")
+    assert !request_body(fireworks, setup, std.bytes.Bytes.new(), "c").contains("cache_control")
+    assert request_body(fireworks, setup, std.bytes.Bytes.new(), "c").contains("\"output_config\":{\"effort\":\"low\"}")
+    assert request_url(fireworks) == "https://api.fireworks.ai/inference/v1/messages"
 }
 
 priv fn default_of_all() -> Provider { providers(Settings {})[0].clone() }

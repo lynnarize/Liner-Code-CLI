@@ -39,10 +39,13 @@ priv fn text_or(path: str, fallback: str) -> str needs { std.sys.Fs } fails { St
 pub fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Stop } {
     let path = settings_path()
     let text = text_or(path, "{}")?
-    settings_from(text) catch { std.json.Bad { .. } => fail Stop { why: "$path is not valid: check its commas, quotes and value types" } }
+    settings_from(text) catch {
+        Stop { why } => fail Stop { why: "$path: $why" },
+        std.json.Bad { .. } => fail Stop { why: "$path is not valid: check its commas, quotes and value types" },
+    }
 }
 
-pub fn settings_from(text: str) -> Settings fails { std.json.Bad } {
+pub fn settings_from(text: str) -> Settings fails { std.json.Bad, Stop } {
     // This also refuses text after the object, which the cursor would not notice.
     let _ = std.json.Value.parse(text)?
     let root = std.json.Cursor.new(text)
@@ -52,20 +55,29 @@ pub fn settings_from(text: str) -> Settings fails { std.json.Bad } {
         let all = found
         while all.next_field()? is .Some(field) {
             let p = field.value
+            let format = match p.str_or("format", "claude")? {
+                "claude" => Format.Claude,
+                "responses" => Format.Responses,
+                "chat" => Format.Chat,
+                other => fail Stop { why: "there is no format $other, only claude, responses and chat" },
+            }
             let models: Vec<(str, str)> = []
             let listed = p.field("models")?
             while listed.next_elem()? is .Some(model) { models.push((model.as_str()?, "")) }
             if models.is_empty() { models.push(("default", "")) }
             own.push(Provider {
                 name: std.bytes.to_str(field.key_raw) ?? "",
+                format,
                 url: p.field("url")?.as_str()?,
                 key_name: p.str_or("key_name", "")?,
                 models,
                 efforts: ["none", "low", "medium", "high", "xhigh", "max"],
                 effort: p.str_or("effort", "none")?,
-                bearer: p.str_or("key_header", "x-api-key")? == "authorization",
+                bearer: p.str_or("key_header", if format == Format.Claude { "x-api-key" } else { "authorization" })? == "authorization",
                 asks_for_caching: if p.opt_field("caching")? is .Some(caching) { caching.as_bool()? } else { false },
                 window: p.u64_or("context", 200_000)?,
+                max_tokens: p.u64_or("max_tokens", 0)?,
+                signs_calls: false,
             })
         }
     }

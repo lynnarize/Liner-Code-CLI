@@ -33,6 +33,10 @@ test "settings can add a service" {
     let read = settings_from("{\"ask\": false, \"providers\": {\"local\": {\"url\": \"http://localhost:11434\", \"models\": [\"m1\", \"m2\"]}}}")?
     assert !read.ask && read.own.len() == 1 && read.own[0].models[1].0 == "m2" && !read.own[0].bearer
     assert (provider_named(read, "local") ?? default_of_all()).url == "http://localhost:11434"
-    assert (try settings_from("{\"max_agents\": \"ten\"}")) is .Err(_)
-    assert (try settings_from("{} x")) is .Err(_)
+    for text in ["{\"max_agents\": \"ten\"}", "{} x", "{\"providers\": {\"a\": {\"url\": \"u\", \"models\": [], \"format\": \"xml\"}}}"] {
+        let read: Option<Settings> = try settings_from(text)
+        assert read.is_none()
+    }
+    let chat = settings_from("{\"providers\": {\"a\": {\"url\": \"https://a.example/v1\", \"models\": [\"m\"], \"format\": \"chat\", \"max_tokens\": 9000}}}")?.own[0]
+    assert chat.format == Format.Chat && chat.bearer && chat.max_tokens == 9000 && request_url(chat) == "https://a.example/v1/chat/completions"
 }

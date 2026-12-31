@@ -1,7 +1,7 @@
 /// The event loop: one thread that owns every model stream, every command and every agent.
 namespace liner
 
-priv const COMMAND_TICK_NS: u64 = 10_000_000
+priv const SERVER_TICK_NS: u64 = 10_000_000
 priv const READ_CHUNK: u64 = 16_384
 priv const SECOND_NS: u64 = 1_000_000_000
 priv const MAX_TRIES: u64 = 8
@@ -67,6 +67,8 @@ pub linear struct Swarm {
     pub notes: Vec<Note>,
     pub agents: Vec<Agent>,
     pub usage: Usage,
+    /// How fast the models have written since the person's last message.
+    pub speed: Speed,
     /// What agents have read and written, without what commands did and without the session.
     pub disk: Disk,
     pub peak_requests: u64,
@@ -83,6 +85,8 @@ pub linear struct Swarm {
     priv worker: Setup,
     pub endpoint: Endpoint,
     priv limits: Limits,
+    /// Whether the main agent has no tools but those of servers. It can't read, change or run anything, or start agents.
+    pub talks_only: bool,
     /// Trusted certificates, shared by every connection.
     priv roots: std.sync.Shared<tls.TrustStore>,
     priv core: http.ClientReactorCore,
@@ -130,12 +134,16 @@ pub fn Swarm.open(move start: Start, endpoint: Endpoint, limits: Limits, rule: R
     needs { std.sys.Host, tls.Tls } fails { std.sys.IoError }
 {
     // Every request has its own say about plain HTTP and local addresses, in its endpoint.
-    let core = http.ClientReactorCore.open(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true))?
+    let core = http.ClientReactorCore.open(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+        // Every agent keeps its connection between two replies, since a new one costs several round trips.
+        .with_max_idle_per_host(limits.max_agents + 1).with_max_idle_total(limits.max_agents + 1))?
     let s = Swarm {
         agents: [],
         usage: Usage {},
+        speed: Speed {},
         disk: Disk {},
         peak_requests: 0,
+        talks_only: false,
         notes: [],
         pending: [],
         heard: [],
@@ -180,6 +188,7 @@ pub fn Swarm.begin(mut s: Swarm, move start: Start, endpoint: Endpoint) needs { 
     s.heard = start.news.clone()
     s.notes.clear()
     s.usage = Usage {}
+    s.speed = Speed {}
     s.disk = Disk {}
     s.first_id = start.first_id
     s.lead = start.lead
@@ -237,7 +246,8 @@ pub fn Swarm.is_new(s: Swarm) -> bool { s.agents[LEAD].history.is_empty() }
 
 pub fn Swarm.lead_model(s: Swarm) -> str { s.lead.model.clone() }
 pub fn Swarm.agent_model(s: Swarm) -> str { s.worker.model.clone() }
-pub fn Swarm.compact_at(s: Swarm) -> u64 { s.limits.compact_at }
+/// How long a conversation may get, in tokens, or 0 for as long as it likes. The next reply has to fit in the model too.
+pub fn Swarm.compact_at(s: Swarm) -> u64 { std.num.min(s.limits.compact_at, s.endpoint.provider.window / 4 * 3) }
 pub fn Swarm.effort(s: Swarm) -> str { s.lead.effort.clone() }
 
 pub fn Swarm.set_lead_model(mut s: Swarm, model: str) needs { std.sys.Host } {
@@ -282,14 +292,30 @@ pub fn Swarm.connect_tools(mut s: Swarm, specs: Vec<ServerSpec>) needs { std.sys
 
 /// Gives the main agent all of its tools, also the ones that servers have listed since.
 pub fn Swarm.offer_tools(mut s: Swarm) needs { std.sys.Host } {
-    let specs = lead_tools()
-    if s.mcp.replaces { specs.push(subagent_tool(s.limits.max_agents)) }
+    let specs = if s.talks_only { [] } else { lead_tools() }
+    if s.mcp.replaces && !s.talks_only { specs.push(subagent_tool(s.limits.max_agents)) }
     for spec in s.mcp.specs() { specs.push(spec.clone()) }
     let tools = tools_json(specs)
     if tools == s.lead.tools { return }
     s.lead.tools = tools.clone()
     s.make_portable()
     s.session.tools_changed(tools)
+}
+
+/// What the main agent is told before the conversation, in place of what it was told so far.
+pub fn Swarm.set_system(mut s: Swarm, system: str) needs { std.sys.Host } {
+    if system == s.lead.system { return }
+    s.lead.system = system.clone()
+    s.make_portable()
+    s.session.system_changed(system)
+}
+
+/// The names of the tools that the main agent has, read from what the model is sent.
+pub fn Swarm.tool_names(s: Swarm) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let tools = std.json.Cursor.new(s.lead.tools)
+    while tools.next_elem()? is .Some(tool) { out.push(tool.field("name")?.as_str()?) }
+    out
 }
 
 /// Changes how hard every agent thinks from its next request on.
@@ -308,6 +334,7 @@ pub fn Swarm.say(mut s: Swarm, text: str) needs { std.sys.Host } {
         return
     }
     s.agents[LEAD].revive()
+    if s.requests == 0 { s.speed = Speed {} }
     s.rests = false
     s.send_heard()
     s.hear(LEAD, text)
@@ -402,7 +429,9 @@ pub fn Swarm.step(mut s: Swarm, max_wait_ns: u64) needs { std.sys.Host, tls.Tls,
     if s.door.look(now) is .Some(request) { s.answer_door(request) }
     while now >= s.hold_ns && s.ready.pop_front() is .Some(i) { s.ask(i) }
     s.pool.start_waiting(mut s.jobs)
-    let _ = s.core.poll_once(.Some(std.num.min(max_wait_ns, s.next_wait(std.sys.Clock.now()))))?
+    // An answer that was already read waits in the queue, and nothing else would wake the loop for it.
+    let wait = if s.core.has_events() { 0 } else { std.num.min(max_wait_ns, s.next_wait(std.sys.Clock.now())) }
+    let _ = s.core.poll_once(.Some(wait))?
     let events = s.core.take_events()
     Vec.drain_with<http.ReactorEvent>(move events) { move event => s.on_event(move event) }
     for done in s.pool.collect() {
@@ -447,7 +476,9 @@ priv fn Swarm.search(mut s: Swarm) needs { std.sys.Host } {
 /// How long the loop may sleep when nothing arrives.
 priv fn Swarm.next_wait(s: Swarm, now: u64) -> u64 needs { std.sys.Clock } {
     if s.searches.len() > 0 { return 0 }
-    let wait: u64 = if s.pool.busy > 0 || s.mcp.is_waiting() { COMMAND_TICK_NS } else { std.u64.MAX }
+    let wait: u64 = std.u64.MAX
+    if s.pool.busy > 0 { wait = s.pool.next_look(now) }
+    if s.mcp.is_waiting() { wait = std.num.min(wait, SERVER_TICK_NS) }
     if !s.ready.is_empty() { wait = std.num.min(wait, if s.hold_ns > now { s.hold_ns - now } else { 0 }) }
     for nap in s.naps { wait = std.num.min(wait, if nap.until_ns > now { nap.until_ns - now } else { 0 }) }
     wait
@@ -477,21 +508,22 @@ priv fn Swarm.ask(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
         }
         s.agents[i].turns += 1
     }
-    if s.limits.compact_at > 0 && s.agents[i].tokens >= s.limits.compact_at && !s.agents[i].compacting {
+    if s.compact_at() > 0 && s.agents[i].tokens >= s.compact_at() && !s.agents[i].compacting {
         s.agents[i].compacting = true
         if i == LEAD { s.tell(Note.Did { text: "shortening a long conversation" }) }
     }
-    s.agents[i].begin_request()
+    s.agents[i].begin_request(s.endpoint.provider.format)
     s.agents[i].activity = if s.agents[i].compacting { "shortening its conversation" } else { "thinking" }
     let setup = if i == LEAD { s.lead.clone() } else { s.worker.clone() }
+    let conversation = "${s.session.id}-${s.public_id(i)}"
     let body = if s.agents[i].compacting {
         let asked = s.agents[i].history.clone()
         asked.push_str(",")
         asked.push_str(user_message(NOTES_PLEASE))
-        request_body(s.endpoint.provider, setup, asked)
-    } else { request_body(s.endpoint.provider, setup, s.agents[i].history) }
+        request_body(s.endpoint.provider, setup, asked, conversation)
+    } else { request_body(s.endpoint.provider, setup, s.agents[i].history, conversation) }
     let plain = http.ClientRequest.post(s.endpoint.url).with_json_body(body).with_timeout(http.ClientTimeout.streaming())
-    let .Ok(req) = try request_headers(move plain, s.endpoint.provider, s.endpoint.key, "${s.session.id}-${s.public_id(i)}") else {
+    let .Ok(req) = try request_headers(move plain, s.endpoint.provider, s.endpoint.key, conversation) else {
         s.settle(i, State.Failed, "${s.endpoint.provider.key_name} has characters that a header can't hold")
         return
     }
@@ -530,6 +562,7 @@ priv fn Swarm.drop_request(mut s: Swarm, i: u64, mode: http.ClientReactorCore.Cl
     }
     s.agents[i].ticket = .None
     s.requests -= 1
+    s.speed.ended(s.agents[i].reply.written, s.agents[i].reply.usage.output, std.sys.Clock.now())
     let _ = s.owners.remove(ticket.slot)
     match move held {
         .Some(body) => { let _ = try s.core.submit_close(move body, mode, std.sys.Clock.now()) },
@@ -555,7 +588,10 @@ priv fn Swarm.on_event(mut s: Swarm, move event: http.ReactorEvent) needs { std.
         },
         .ReadDone { slot, gen, chunk } => {
             let .Some(i) = s.owner(slot, gen) else { return }
+            let before = s.agents[i].reply.written
             let text = s.agents[i].feed(chunk.data.view_of())
+            let written = s.agents[i].reply.written
+            if written > before { s.speed.wrote(written - before, before == 0, std.sys.Clock.now()) }
             if !text.is_empty() && !s.agents[i].compacting {
                 if s.agents[i].activity != "writing" { s.agents[i].activity = "writing" }
                 if i == LEAD { s.tell(Note.Text { text }) }
@@ -759,7 +795,7 @@ priv fn Swarm.act(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Li
     s.agents[i].expect_results()
     let calls = s.agents[i].reply.calls.clone()
     for at in 0..calls.len() {
-        let tool = if s.mcp.tool_named(calls[at].name) is .Some(tool) { Tool.Remote { tool, input: calls[at].input.clone() } } else { tool_of(calls[at]) }
+        let tool = if s.mcp.tool_named(calls[at].name) is .Some(tool) { Tool.Remote { tool, input: calls[at].input.clone() } } else if s.talks_only { Tool.Bad { why: "there is no tool ${calls[at].name}" } } else { tool_of(calls[at]) }
         s.agents[i].activity = headline(tool)
         if i == LEAD { s.tell(Note.Call { at, call: calls[at].clone(), tool: tool.clone(), change: diff_of(tool) }) }
         if (s.guard.read_only || s.agents[i].reads_only) && (tool is Tool.Write { .. } || tool is Tool.Edit { .. }) {

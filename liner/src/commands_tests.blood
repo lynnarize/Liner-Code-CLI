@@ -1,0 +1,7 @@
+namespace liner
+
+test "a quick command is looked at often, and a slow one seldom" {
+    assert pause_after(0) == 500_000
+    assert pause_after(100_000_000) == 5_000_000
+    assert pause_after(60_000_000_000) == 50_000_000
+}
