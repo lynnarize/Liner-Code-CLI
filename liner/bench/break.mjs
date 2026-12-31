@@ -1,0 +1,172 @@
+// Tries to break Liner: endless output, files that never end, a server that stalls, lies or goes away, a full disk, a
+// killed process. Each case is one Liner process against a small scripted model, and all of them run at once.
+// Usage: node bench/break.mjs [CASE...]
+import { execFileSync, spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { usageOf } from "./usage.mjs";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const linux = process.platform === "linux";
+const scratch = mkdtempSync(join(tmpdir(), "liner-break-"));
+process.on("exit", () => rmSync(scratch, { recursive: true, force: true }));
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const bash = (command) => ["bash", { command }];
+const read = (path) => ["read", { path }];
+
+/** Streams a reply in Claude's format: text, or a list of tool calls. */
+function say(res, reply, id) {
+	const calls = Array.isArray(reply) ? reply : [];
+	res.writeHead(200, { "content-type": "text/event-stream" });
+	const send = (data) => res.write(`event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`);
+	send({ type: "message_start", message: { usage: { input_tokens: 9, output_tokens: 1 } } });
+	const blocks = calls.length ? calls.map(([name, input], i) => [{ type: "tool_use", id: `toolu_${id}_${i}`, name, input: {} }, { type: "input_json_delta", partial_json: typeof input === "string" ? input : JSON.stringify(input) }]) : [[{ type: "text", text: "" }, { type: "text_delta", text: reply }]];
+	blocks.forEach(([content_block, delta], index) => {
+		send({ type: "content_block_start", index, content_block });
+		send({ type: "content_block_delta", index, delta });
+		send({ type: "content_block_stop", index });
+	});
+	send({ type: "message_delta", delta: { stop_reason: calls.length ? "tool_use" : "end_turn" }, usage: { output_tokens: 7 } });
+	send({ type: "message_stop" });
+	res.end();
+}
+
+const refuse = (status, headers = {}) => (res) => {
+	res.writeHead(status, { "content-type": "application/json", ...headers });
+	res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: "from the fake model" } }));
+};
+/** Starts a good reply and then sends `junk` in place of the rest. */
+const junk = (text) => (res) => {
+	res.writeHead(200, { "content-type": "text/event-stream" });
+	res.end(text);
+};
+
+// `turns` are the replies in order: calls, a final text, or a function that answers the request itself and is asked again.
+// `check` gets what came of it and returns what is wrong. `within` is how many seconds it may take.
+const cases = {
+	"endless output": {
+		turns: [[bash("yes"), bash("echo fine")], "END"],
+		within: 15,
+		check: ({ results }) => results[1]?.includes("fine") && results[0]?.includes("stopped after it printed") && results[0].length < 60_000,
+	},
+	"a server left in the background": { turns: [[bash("sleep 61 & echo started")], "END"], within: 5, check: ({ results }) => results[0]?.startsWith("started") && results[0].includes("still runs"), ends: true },
+	"the end of a long output": { turns: [[bash("seq 100000; echo the error; exit 2")], "END"], within: 5, check: ({ results }) => results[0].startsWith("1\n2\n") && results[0].endsWith("the error\n\n[exit code 2]") && results[0].length < 60_000 },
+	"a named pipe": { setup: (work) => execFileSync("mkfifo", [join(work, "pipe")]), turns: [[read("pipe"), bash("echo fine")], "END"], within: 5, check: ({ results }) => results[1]?.includes("fine") },
+	"an endless file": { turns: [[read("/dev/zero"), bash("echo fine")], "END"], within: 5, check: ({ results, rssMb }) => results[1]?.includes("fine") && rssMb < 60 },
+	"an edit of a huge file": {
+		setup: (work) => (writeFileSync(join(work, "huge"), "a"), truncateSync(join(work, "huge"), 2 ** 31)),
+		turns: [[["edit", { path: "huge", edits: [{ oldText: "a", newText: "b" }] }], bash("echo fine")], "END"],
+		within: 8,
+		check: ({ results, rssMb }) => results[1]?.includes("fine") && rssMb < 100,
+	},
+	"a binary file": { setup: (work) => writeFileSync(join(work, "bin"), Buffer.from(Array.from({ length: 5000 }, (_, i) => i % 256))), turns: [[read("bin"), bash("head -c 3000 bin")], "END"], within: 5, check: ({ results }) => results.length === 2 },
+	"calls that make no sense": {
+		turns: [[["read", '{"path": ']], [["nothing", {}], ["bash", { command: 7 }], ["read", {}], ["edit", { path: "x", edits: "no" }]], [["read", "[]"], ["read", "null"]], "END"],
+		within: 5,
+		check: ({ results }) => results.length === 8 && results.every((text) => text),
+	},
+	"200 calls at once": { turns: [Array.from({ length: 200 }, (_, i) => bash(`echo ${i}`)), "END"], within: 20, check: ({ results }) => results.length === 200 && results.every((text, i) => text === `${i}\n`) },
+	"errors before an answer": { turns: [refuse(500), refuse(503), refuse(429, { "retry-after": "1" }), "END"], within: 15 },
+	"a web page instead of an answer": { turns: [junk("<html>login</html>\n\n"), junk(""), junk("data: {nonsense\n\n"), junk('data: {"type":"content_block_delta"}\n\n'), "END"], within: 25 },
+	"an endless line": { turns: [(res) => { res.writeHead(200); const timer = setInterval(() => res.write("x".repeat(65536)), 5); res.on("close", () => clearInterval(timer)); }, "END"], within: 15, check: ({ rssMb }) => rssMb < 100 },
+	"an address that needs a key": { turns: [refuse(401)], within: 5, code: 1, check: ({ err }) => err.includes("from the fake model") },
+	"a wait that is too long": { turns: [refuse(429, { "retry-after": "99999999999999999999" }), "END"], within: 10 },
+	"a server that is away": { away: 4000, turns: ["END"], within: 15 },
+	"a folder that is gone": { turns: [[bash("rm -rf \"$PWD\"")], [bash("echo fine"), ["write", { path: "new.txt", content: "x" }], ["grep", { pattern: "x" }]], "END"], within: 8, check: ({ results }) => results.length === 4 },
+	"a full disk": { full: true, turns: [[["write", { path: "/dev/full", content: "x" }]], "END"], within: 5, check: ({ err }) => err.includes("no longer being saved") },
+	"a kill in the middle": { kill: "SIGKILL", turns: [[bash("echo one")], [bash("sleep 62")], "END"], within: 10, resumes: true },
+	"a closed terminal": { kill: "SIGHUP", turns: [[bash("echo one")], [bash("sleep 63")], "END"], within: 10, resumes: true },
+	"a polite stop": { kill: "SIGTERM", turns: [[bash("echo one")], [bash("sleep 64")], "END"], within: 10, resumes: true },
+};
+
+const states = new Map();
+const server = createServer(async (req, res) => {
+	const state = states.get(decodeURIComponent(req.url.split("/")[1]));
+	const parts = [];
+	for await (const part of req) parts.push(part);
+	const { messages } = JSON.parse(Buffer.concat(parts));
+	state.requests++;
+	const last = messages.at(-1).content;
+	if (Array.isArray(last)) state.results.push(...last.filter((part) => part.type === "tool_result").map((part) => (typeof part.content === "string" ? part.content : JSON.stringify(part.content))));
+	if (last === "go on") return say(res, `RESUMED ${messages.length}`, "r");
+	const reply = state.turns.shift() ?? "too many requests";
+	if (typeof reply === "function") return reply(res);
+	say(res, reply, state.requests);
+});
+await new Promise((done) => server.listen(0, "127.0.0.1", done));
+
+/** The processes that work in `work`, which every command of Liner does. */
+const left = (work) => (linux ? readdirSync("/proc").filter((pid) => { try { return readlinkSync(`/proc/${pid}/cwd`).startsWith(work); } catch { return false; } }) : []);
+
+async function attempt(name, { turns, args = [], setup, within, code = 0, check, away, full, kill, resumes, ends }) {
+	const work = join(scratch, name.replaceAll(" ", "-"));
+	const home = join(work, "..", `${name.replaceAll(" ", "-")}-home`);
+	mkdirSync(work);
+	mkdirSync(home);
+	setup?.(work);
+	const state = { turns: [...turns], results: [], requests: 0 };
+	states.set(name, state);
+	let port = server.address().port;
+	let late;
+	if (away) {
+		// A port that refuses for a while, and then leads to the server.
+		const hold = createServer();
+		await new Promise((done) => hold.listen(0, "127.0.0.1", done));
+		port = hold.address().port;
+		await new Promise((done) => hold.close(done));
+		late = createServer((req, res) => server.emit("request", req, res));
+		setTimeout(() => late.listen(port, "127.0.0.1"), away);
+	}
+	const start = (...more) => {
+		const command = [join(root, "liner-code"), "--allow-commands", "--base-url", `http://127.0.0.1:${port}/${encodeURIComponent(name)}`, ...args, ...more];
+		// No file may grow, as on a full disk.
+		const [program, ...rest] = full ? ["bash", "-c", 'trap "" XFSZ; ulimit -f 0; exec "$@"', "bash", ...command] : command;
+		const child = spawn(program, rest, { cwd: work, env: { ...process.env, ANTHROPIC_API_KEY: "test-key", LINER_CODE_CLI_HOME: home }, stdio: ["ignore", "pipe", "pipe"] });
+		const run = { child, out: "", err: "" };
+		child.stdout.on("data", (data) => (run.out += data));
+		child.stderr.on("data", (data) => (run.err += data));
+		run.done = new Promise((done) => child.once("close", (code, signal) => done(code ?? signal)));
+		return run;
+	};
+	const began = performance.now();
+	const run = start("--prompt", "begin");
+	let rssMb = 0;
+	const timer = setInterval(() => { try { rssMb = Math.max(rssMb, usageOf(run.child.pid).rssMb); } catch {} }, 50);
+	const wrong = [];
+	if (kill) {
+		while (state.requests < 2 && performance.now() - began < 5000) await sleep(20);
+		await sleep(300);
+		run.child.kill(kill);
+	}
+	const ended = await Promise.race([run.done, sleep(within * 1000).then(() => "too slow")]);
+	const seconds = (performance.now() - began) / 1000;
+	clearInterval(timer);
+	if (ended === "too slow") {
+		wrong.push(`still running after ${within} s`);
+		run.child.kill("SIGKILL");
+	} else if (kill) {
+		await sleep(300);
+		// Nothing can clean up after itself when it is killed outright.
+		if (kill !== "SIGKILL" && left(work).length) wrong.push(`${left(work).length} commands were left running`);
+	} else if (ended !== code) wrong.push(`ended with ${ended}`);
+	if (!kill && ended === 0 && !run.out.includes("END")) wrong.push("did not reach its end");
+	if (ends && left(work).length) wrong.push(`${left(work).length} commands were left running`);
+	if (resumes) {
+		const again = start("--continue", "--prompt", "go on");
+		if ((await again.done) !== 0 || !again.out.includes("RESUMED")) wrong.push(`did not continue: ${again.err.slice(-200)}`);
+	}
+	if (ended !== "too slow" && check && !check({ ...state, ...run, rssMb, seconds })) wrong.push("the outcome was wrong");
+	for (const pid of left(work)) try { process.kill(Number(pid), "SIGKILL"); } catch {}
+	late?.close();
+	console.log(`${wrong.length ? "FAIL" : "PASS"} ${name}: ${seconds.toFixed(1)} s, ${rssMb.toFixed(0)} MB${wrong.length ? `\n  ${wrong.join("; ")}\n  results: ${JSON.stringify(state.results.map((text) => text.slice(0, 120))).slice(0, 900)}\n  err: ${run.err.slice(-300)}` : ""}`);
+	return wrong.length;
+}
+
+const chosen = process.argv.slice(2);
+const names = Object.keys(cases).filter((name) => !chosen.length || chosen.some((word) => name.includes(word)));
+const failed = (await Promise.all(names.map((name) => attempt(name, cases[name])))).filter(Boolean).length;
+console.log(`${failed ? "FAIL" : "PASS"} ${names.length - failed} of ${names.length} cases`);
+process.exit(failed ? 1 : 0);

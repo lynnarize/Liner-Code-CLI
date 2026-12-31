@@ -77,7 +77,7 @@ priv struct Acp {
 
 /// Works for the app until it closes standard input.
 pub fn run_acp(mut s: Swarm, settings: Settings) -> u8 needs { std.sys.Host, http.HostLookup, tls.Tls, std.os.Libc } fails { std.sys.IoError } {
-    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
     defer { let _ = try signals.close() }
     let a = Acp { settings: settings.clone() }
     let rest = std.bytes.Bytes.new()
@@ -108,6 +108,7 @@ pub fn run_acp(mut s: Swarm, settings: Settings) -> u8 needs { std.sys.Host, htt
         if a.text.is_some() && s.mcp.is_settled() { a.begin(mut s) }
         if s.is_active() || s.mcp.is_waiting() { s.step(if a.asking.is_empty() { BUSY_NS } else { SOON_NS })? }
         a.report(mut s)
+        s.tend()
     }
     0
 }

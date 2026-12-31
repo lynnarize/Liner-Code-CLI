@@ -203,6 +203,10 @@ Results over HTTPS on 4 cores of a 2.1 GHz Xeon, with all agents streaming at th
 
 With 100 agents it wrote 6.3 MB to disk in 25 seconds, of which 5.3 MB is the session file. It replaces files in one step but does not make the disk flush its cache, so a power cut can undo the last few writes.
 
+A model that writes 400 tokens per turn, 2 ms apart, takes 19% of one core with 100 agents. Version 0.5.0 took 27%.
+
+`node bench/break.mjs` tries to break it in 20 ways at once: commands and files that never end, a server left in the background, a full disk, a folder that vanishes, a model that stalls, refuses, sends nonsense or goes away, and Liner being killed. The other work must go on, memory must stay low, and a stopped Liner must leave no command running. Only `kill -9` can leave some.
+
 On the real Fireworks API, one agent that ran ten quick commands one after another took 5.5 seconds, model included, over four runs. Version 0.3.0 took 8.3.
 
 A chat with 100 agents on that API that each wrote and ran a small script peaked at 8 MB. Its HTTPS was not part of that run, because the test machine only allows traffic through a proxy.
