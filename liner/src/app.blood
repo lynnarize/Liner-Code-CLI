@@ -983,7 +983,11 @@ pub fn run_app(mut s: Swarm, mut a: App) -> u8
     let scratch: [u8; 4096] = [0; 4096]
     let events: Vec<terminal.Event> = []
     let next_frame: u64 = 0
-    while host.is_tty() {
+    // A closed terminal must not leave commands running.
+    let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Hup])?
+    defer { let _ = try signals.close() }
+    while host.is_tty() && std.sys.Signals.try_recv(signals)? is .None {
+        s.tend()
         if s.is_active() { s.step(BUSY_WAIT_NS)? }
         if a.take_notes(mut s) || s.is_active() { rt.mark_dirty() }
         a.show_question(s)
@@ -1001,7 +1005,7 @@ pub fn run_app(mut s: Swarm, mut a: App) -> u8
         }
         rt.compact_rx()
         // While agents work, `step` does the waiting.
-        let until: u64 = if s.is_active() { 1 } else if rt.is_dirty() { next_frame } else { 0 }
+        let until: u64 = if s.is_active() { 1 } else if rt.is_dirty() { next_frame } else { s.tend_at() ?? 0 }
         let ready = rt.poll_host(mut host, wake, rt.keys.wait_deadline(until), mut scratch)
         if ready < 0 { return 1 }
         events.clear()

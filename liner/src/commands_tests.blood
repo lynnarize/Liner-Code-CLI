@@ -1,5 +1,25 @@
 namespace liner
 
+test "a long output keeps its beginning and its end" {
+    let job = Job.new(0, 0, "/", "true")
+    job.keep(std.bytes.of_str("start\n").view_of())
+    for i in 0..30_000 { job.keep(std.bytes.of_str("line $i\n").view_of()) }
+    job.keep(std.bytes.of_str("the error").view_of())
+    let text = job.text()
+    assert text.starts_with("start\nline 0\n") && text.ends_with("line 29999\nthe error")
+    assert text.contains(" bytes from the middle]\n") && text.len() < MAX_OUTPUT + 100
+}
+
+test "an output that fits is kept whole" {
+    let job = Job.new(0, 0, "/", "true")
+    let whole = ""
+    for i in 0..5000 {
+        whole.push("line $i\n")
+        job.keep(std.bytes.of_str("line $i\n").view_of())
+    }
+    assert whole.len() > 40_000 && job.text() == whole
+}
+
 test "a quick command is looked at often, and a slow one seldom" {
     assert pause_after(0) == 500_000
     assert pause_after(100_000_000) == 5_000_000

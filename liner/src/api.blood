@@ -257,6 +257,8 @@ pub fn parts_in(message: str) -> Vec<Part> fails { std.json.Bad } {
     out
 }
 
+pub fn Reply.is_faulty(r: Reply) -> bool { r.fault.is_some() }
+
 /// Takes the next bytes and returns the visible text they added.
 pub fn Reply.feed(mut r: Reply, bytes: [u8]) -> str {
     let added = ""

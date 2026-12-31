@@ -10,12 +10,34 @@ pub struct Job {
     pub command: str,
     /// Where it runs.
     pub folder: str,
-    priv out: std.bytes.Bytes = std.bytes.Bytes.new(),
-    priv dropped: u64 = 0,
+    /// The first `FIRST_KEPT` bytes that it printed.
+    priv head: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// What came after them. Only its last `LAST_KEPT` bytes count, where a build or a test says what went wrong.
+    priv tail: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv printed: u64 = 0,
     priv started_ns: u64 = 0,
     /// When it last printed something, or started.
     priv heard_ns: u64 = 0,
+    /// How the shell ended, while something it started still holds its output open.
+    priv exit: Option<std.sys.Exit> = .None,
+    /// The process group of everything it starts.
+    priv group: u32 = 0,
 }
+
+priv const FIRST_KEPT: u64 = 12_800
+priv const LAST_KEPT: u64 = 38_400
+/// How much of a command's output one look may read, so that no command holds up the others.
+priv const LOOK_BYTES: u64 = 1_048_576
+/// A command that prints more than this has gone wrong.
+priv const MOST_PRINTED: u64 = 1_073_741_824
+/// How long a command must be quiet before the loop asks whether its shell has ended. One that leaves nothing running
+/// closes its output, which needs no asking.
+priv const ENDING_NS: u64 = 20_000_000
+/// How long output may still come after the shell has ended.
+priv const AFTERWARDS_NS: u64 = 100_000_000
+/// How soon to look again at what commands left running, and at one that prints much.
+priv const LEFT_NS: u64 = 1_000_000_000
+priv const LEFT_NOISY_NS: u64 = 20_000_000
 
 pub fn Job.new(agent: u64, call: u64, folder: str, command: str) -> Job { Job { agent, call, command: command.clone(), folder: folder.clone() } }
 
@@ -38,6 +60,10 @@ pub linear struct CommandPool {
     priv children: Vec<Option<std.sys.IoChild>>,
     priv jobs: Vec<Option<Job>>,
     priv early: Vec<Finished>,
+    /// What finished commands left running, such as a server. It ends when Liner does.
+    priv left: Vec<std.sys.IoChild>,
+    /// When to look at them again.
+    pub left_due_ns: u64,
 }
 
 pub fn CommandPool.new(limit: u64) -> CommandPool {
@@ -47,7 +73,7 @@ pub fn CommandPool.new(limit: u64) -> CommandPool {
         children.push_linear(.None)
         jobs.push(.None)
     }
-    CommandPool { busy: 0, limit, children: move children, jobs: move jobs, early: [] }
+    CommandPool { busy: 0, limit, children: move children, jobs: move jobs, early: [], left: Vec.new_linear<std.sys.IoChild>(), left_due_ns: 0 }
 }
 
 priv fn put_child(mut slot: Option<std.sys.IoChild>, move child: std.sys.IoChild) needs { std.sys.Process } {
@@ -72,6 +98,7 @@ pub fn CommandPool.start_waiting(mut p: CommandPool, mut waiting: Vec<Job>)
             .Ok(child) => {
                 job.started_ns = std.sys.Clock.now()
                 job.heard_ns = job.started_ns
+                job.group = child.pid()
                 put_child(mut p.children[slot], move child)
                 p.jobs[slot] = .Some(move job)
                 p.busy += 1
@@ -88,6 +115,24 @@ pub fn CommandPool.next_look(p: CommandPool, now: u64) -> u64 {
     if p.early.is_empty() { wait } else { 0 }
 }
 
+pub fn CommandPool.has_left(p: CommandPool) -> bool { p.left.len() > 0 }
+
+/// Reads and forgets what the commands left running print, since a full pipe would stop them.
+pub fn CommandPool.tend(mut p: CommandPool, now: u64) needs { std.sys.Process } {
+    if p.left.len() == 0 || now < p.left_due_ns { return }
+    p.left_due_ns = now + LEFT_NS
+    let all = std.mem.replace<Vec<std.sys.IoChild>>(mut p.left, Vec.new_linear<std.sys.IoChild>())
+    Vec.drain_with<std.sys.IoChild>(move all) { move child =>
+        let forgotten = Job.new(0, 0, "", "")
+        if drain(mut child, mut forgotten) == Heard.Ended {
+            let _ = try child.close_exit()
+        } else {
+            if forgotten.printed > 16_384 { p.left_due_ns = now + LEFT_NOISY_NS }
+            p.left.push_linear(move child)
+        }
+    }
+}
+
 pub fn pause_after(quiet_ns: u64) -> u64 { std.num.min(std.num.max(quiet_ns / 20, SHORTEST_NS), LONGEST_NS) }
 
 /// Reads what running commands have printed and returns those that ended, without waiting.
@@ -97,51 +142,103 @@ pub fn CommandPool.collect(mut p: CommandPool) -> Vec<Finished> needs { std.sys.
         let held = std.mem.replace<Option<std.sys.IoChild>>(mut p.children[slot], .None)
         let .Some(child) = move held else { continue }
         let job = std.mem.replace<Option<Job>>(mut p.jobs[slot], .None) ?? Job { agent: 0, call: 0, command: "", folder: "" }
-        let before = job.out.len() + job.dropped
-        let ended = drain(mut child, mut job)
-        if job.out.len() + job.dropped > before { job.heard_ns = std.sys.Clock.now() }
-        let expired = std.sys.Clock.now() - job.started_ns > COMMAND_LIMIT_NS
-        if !ended && !expired {
+        let before = job.printed
+        let heard = drain(mut child, mut job)
+        let now = std.sys.Clock.now()
+        if job.printed > before { job.heard_ns = now }
+        if heard == Heard.Quiet && job.exit.is_none() && now - job.heard_ns > ENDING_NS {
+            job.exit = child.try_wait() catch { _ => .None }
+            if job.exit.is_some() { job.heard_ns = now }
+        }
+        let expired = now - job.started_ns > COMMAND_LIMIT_NS
+        let endless = job.printed > MOST_PRINTED
+        let leaves = heard == Heard.Quiet && job.exit.is_some() && now - job.heard_ns > AFTERWARDS_NS
+        if heard != Heard.Ended && !expired && !endless && !leaves {
             put_child(mut p.children[slot], move child)
             p.jobs[slot] = .Some(move job)
             continue
         }
         p.busy -= 1
-        let text = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move job.out))
-        if job.dropped > 0 { text.push("\n[cut: ${job.dropped} more bytes]") }
+        let text = job.text()
         let error = true
-        if expired && !ended {
+        if leaves {
+            if job.exit is .Some(exit) { error = add_exit(mut text, exit) }
+            text.push("\n[something it started still runs, as process group ${job.group}. It ends when Liner does, or with kill -- -${job.group}]")
+            p.left.push_linear(move child)
+        } else if heard != Heard.Ended {
             child.abort()
-            text.push("\n[stopped after ${COMMAND_LIMIT_NS / 1_000_000_000} s]")
+            text.push(if endless { "\n[stopped after it printed ${job.printed} bytes]" } else { "\n[stopped after ${COMMAND_LIMIT_NS / 1_000_000_000} s]" })
         } else {
             match (try child.close_exit()) {
-                .Ok(std.sys.Exit.Code { code }) => {
-                    error = code != 0
-                    if error { text.push("\n[exit code $code]") }
-                },
-                .Ok(exit) => text.push("\n[ended by $exit]"),
+                .Ok(exit) => error = add_exit(mut text, exit),
                 .Err(e) => text.push("\n[error: $e]"),
             }
         }
         done.push(Finished { agent: job.agent, call: job.call, command: job.command.clone(), result: ToolResult { text: move text, error } })
     }
+    p.tend(std.sys.Clock.now())
     done
 }
 
-/// Keeps the first `MAX_OUTPUT` printed bytes and counts the rest. Returns whether output ended.
-priv fn drain(mut child: std.sys.IoChild, mut job: Job) -> bool {
+/// Says how a command ended if it did not go well. Returns whether it did not.
+priv fn add_exit(mut text: str, exit: std.sys.Exit) -> bool {
+    match exit {
+        std.sys.Exit.Code { code: 0 } => return false,
+        std.sys.Exit.Code { code } => text.push("\n[exit code $code]"),
+        _ => text.push("\n[ended by $exit]"),
+    }
+    true
+}
+
+/// What a look at a command found.
+@derive(std.Eq)
+priv enum Heard {
+    /// It printed nothing more for now.
+    Quiet,
+    /// There is more to read.
+    More,
+    /// Everything that could print has ended.
+    Ended,
+}
+
+priv fn drain(mut child: std.sys.IoChild, mut job: Job) -> Heard {
     let chunk = std.bytes.Bytes.new()
-    loop {
+    let until = job.printed + LOOK_BYTES
+    while job.printed < until {
         chunk.clear()
         let got = child.read_stdout_within(mut chunk, 0) catch {
-            std.sys.IoError { kind: .TimedOut, .. } => return false,
-            _ => return true,
+            std.sys.IoError { kind: .TimedOut, .. } => return Heard.Quiet,
+            _ => return Heard.Ended,
         }
-        if got == 0 { return true }
-        let keep = std.num.min(MAX_OUTPUT - job.out.len(), got)
-        job.out.push_bytes(chunk.view_of()[0..keep])
-        job.dropped += got - keep
+        if got == 0 { return Heard.Ended }
+        job.keep(chunk.view_of()[0..got])
     }
+    Heard.More
+}
+
+pub fn Job.keep(mut job: Job, bytes: [u8]) {
+    job.printed += bytes.len()
+    let first = std.num.min(FIRST_KEPT - job.head.len(), bytes.len())
+    job.head.push_bytes(bytes[0..first])
+    job.tail.push_bytes(bytes[first..bytes.len()])
+    if job.tail.len() > 4 * LAST_KEPT { job.tail = last_of(job.tail, LAST_KEPT) }
+}
+
+priv fn last_of(all: std.bytes.Bytes, most: u64) -> std.bytes.Bytes {
+    let from = all.len() - std.num.min(all.len(), most)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(all.view_of()[from..all.len()])
+    out
+}
+
+/// What it printed, without the middle if that was too much.
+pub fn Job.text(job: Job) -> str {
+    let tail = last_of(job.tail, LAST_KEPT)
+    let missing = job.printed - job.head.len() - tail.len()
+    let out = job.head.clone()
+    if missing > 0 { out.push_str("\n[cut: $missing bytes from the middle]\n") }
+    out.push_bytes(tail.view_of())
+    std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out))
 }
 
 /// Ends `agent`'s running commands.
@@ -156,9 +253,10 @@ pub fn CommandPool.cancel(mut p: CommandPool, agent: u64) needs { std.sys.Proces
     }
 }
 
-/// Ends every command that is still running.
+/// Ends every command that is still running, and what others left.
 pub fn CommandPool.stop(move p: CommandPool) needs { std.sys.Process } {
-    let CommandPool { children, .. } = move p
+    let CommandPool { children, left, .. } = move p
+    Vec.drain_with<std.sys.IoChild>(move left) { move child => child.abort() }
     Vec.drain_with<Option<std.sys.IoChild>>(move children) { move held =>
         if move held is .Some(child) { child.abort() }
     }

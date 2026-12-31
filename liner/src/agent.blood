@@ -13,6 +13,8 @@ pub struct Agent {
     pub turns: u64 = 0,
     /// Failed tries at the current turn.
     pub tries: u64 = 0,
+    /// When it last asked for a piece of its reply.
+    pub read_ns: u64 = 0,
     /// The request in progress, if any.
     pub ticket: Option<http.ReactorTicket> = .None,
     pub status: u16 = 0,
@@ -75,6 +77,9 @@ pub fn Agent.feed(mut a: Agent, bytes: [u8]) -> str {
     if a.refusal.len() < 4096 { a.refusal.push_bytes(bytes) }
     ""
 }
+
+/// Whether its reply is already of no use.
+pub fn Agent.is_faulty(a: Agent) -> bool { a.status == 200 && a.reply.is_faulty() }
 
 pub fn Agent.ending(a: Agent) -> Ending {
     if a.status == 200 { a.reply.ending() } else { http_ending(a.status, a.retry_advice, a.refusal.to_str() ?? "") }

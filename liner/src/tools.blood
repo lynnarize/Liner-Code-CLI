@@ -66,7 +66,7 @@ pub fn file_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "bash",
-            description: "Run a shell command in the working folder and return its output. It is stopped after ${COMMAND_LIMIT_NS / 1_000_000_000} seconds.",
+            description: "Run a shell command in the working folder and return its output. It is stopped after ${COMMAND_LIMIT_NS / 1_000_000_000} seconds. A long output loses its middle. What it leaves running in the background, such as a server, ends when this session does.",
             schema: r#"{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}"#,
         },
         ToolSpec {
@@ -193,12 +193,20 @@ pub fn cut(text: str) -> str {
     "${text[0..text.floor_char_boundary(MAX_OUTPUT)]}\n[cut at $MAX_OUTPUT of ${text.len()} bytes]"
 }
 
+/// Why a file can't be read, replaced or, if `whole`, taken into memory. A pipe or a device may never end, and would hold up every agent.
+priv fn trouble_with(folder: str, path: str, whole: bool) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.stat(std.sys.Fs.resolve(within(folder, path))?)?
+    if stat.kind is .Dir { return .Some("$path is a folder; use find to list it") }
+    if !(stat.kind is .File) { return .Some("$path is not a regular file") }
+    if whole && stat.len > MAX_READ { .Some("$path has ${stat.len} bytes; use bash to work on a part of it") } else { .None }
+}
+
 pub fn read_file(mut disk: Disk, folder: str, path: str, offset: u64, limit: u64) -> ToolResult needs { std.sys.Fs } {
     try {
-        let size = std.sys.Fs.stat(within(folder, path))?.len
-        if size > MAX_READ { return failed("$path has $size bytes; use bash to read a part of it") }
-        disk.read += size
-        let text = std.sys.decode_utf8_lossy(std.sys.Fs.read(within(folder, path))?)
+        if trouble_with(folder, path, true)? is .Some(why) { return failed(why) }
+        let bytes = std.sys.Fs.read_regular_bounded(within(folder, path), MAX_READ)?
+        disk.read += bytes.len()
+        let text = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move bytes))
         if offset <= 1 && limit == std.u64.MAX { return ToolResult { text: cut(text) } }
         let lines = text.split("\n")
         let from = std.num.min(std.num.max(offset, 1) - 1, lines.len())
@@ -223,6 +231,7 @@ pub fn write_file(mut disk: Disk, folder: str, path: str, content: str) -> ToolR
     try {
         let real = within(folder, path)
         std.sys.Fs.make_dir_all(std.path.parent(real) ?? "/")?
+        if std.sys.Fs.exists(real)? && trouble_with(folder, path, false)? is .Some(why) { return failed(why) }
         save(real, content)?
         disk.written += content.len()
         ToolResult { text: "Wrote ${content.len()} bytes to $path" }
@@ -230,7 +239,10 @@ pub fn write_file(mut disk: Disk, folder: str, path: str, content: str) -> ToolR
 }
 
 pub fn edit_file(mut disk: Disk, folder: str, path: str, changes: Vec<Change>) -> ToolResult needs { std.sys.Fs, std.os.Libc } {
-    let before: str = try { std.sys.Fs.read_text(within(folder, path))? } catch {
+    let before: str = try {
+        if trouble_with(folder, path, true)? is .Some(why) { return failed(why) }
+        std.sys.Fs.read_text(within(folder, path))?
+    } catch {
         std.Malformed { .. } => return failed("$path is not a text file"),
         std.sys.IoError { kind, .. } => return failed("could not read $path: $kind"),
     }
