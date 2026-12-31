@@ -3,7 +3,7 @@ namespace liner
 
 /// The service of `provider`, before anything is known about it but its settings.
 pub fn unconnected(provider: Provider) -> Endpoint {
-    Endpoint { provider: provider.clone(), url: request_url(provider.url), addrs: [], key: "", config: http.ClientReactorConfig.default(), trouble: "not connected yet" }
+    Endpoint { provider: provider.clone(), url: request_url(provider), addrs: [], key: "", config: http.ClientReactorConfig.default(), trouble: "not connected yet" }
 }
 
 /// The service of `provider`, ready for requests. When it can't take any, `trouble` says why.

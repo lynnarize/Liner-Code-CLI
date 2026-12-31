@@ -1,5 +1,5 @@
 // Runs a main agent with AGENTS subagents against the fake model, then checks --continue, Ctrl-C and --resume. Measures the Liner process from outside, through /proc on Linux and ps on macOS.
-// Usage: [TLS=1] [PROVIDER=fireworks] node bench/run.mjs AGENTS [MAX_COMMANDS]   (COMPACT_AT shortens conversations; tune the model with TURNS, TOKENS, TOKEN_MS, FIRST_TOKEN_MS)
+// Usage: [TLS=1] [PROVIDER=fireworks|openai|gemini] node bench/run.mjs AGENTS [MAX_COMMANDS]   (COMPACT_AT shortens conversations; tune the model with TURNS, TOKENS, TOKEN_MS, FIRST_TOKEN_MS)
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -36,8 +36,8 @@ const model = spawn(process.execPath, [join(root, "bench/fake-model.mjs")], {
 });
 const port = await new Promise((done) => model.stdout.once("data", (data) => done(Number(data))));
 const provider = process.env.PROVIDER ?? "anthropic";
-const base = (secure ? `https://localhost:${port}` : `http://127.0.0.1:${port}`) + (provider === "fireworks" ? "/inference" : "");
-const keys = { ANTHROPIC_API_KEY: provider === "anthropic" ? "test-key" : "", FIREWORKS_API_KEY: provider === "fireworks" ? "test-key" : "" };
+const base = (secure ? `https://localhost:${port}` : `http://127.0.0.1:${port}`) + { anthropic: "", fireworks: "/inference", openai: "/v1", gemini: "/v1beta/openai" }[provider];
+const keys = Object.fromEntries(["anthropic", "fireworks", "openai", "gemini"].map((name) => [`${name.toUpperCase()}_API_KEY`, name === provider ? "test-key" : ""]));
 
 const work = join(scratch, "work");
 const home = join(scratch, "home");

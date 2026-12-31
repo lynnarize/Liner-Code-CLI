@@ -1,0 +1,120 @@
+namespace liner
+
+priv fn bytes_of(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}
+
+/// The reply that `events` make, given in pieces of `step` bytes.
+priv fn heard(format: Format, events: Vec<str>, step: u64) -> Reply {
+    let r = Reply { format }
+    let all = std.bytes.Bytes.new()
+    for event in events { all.push_str("data: $event\n\n") }
+    let at: u64 = 0
+    while at < all.len() {
+        let to = std.num.min(at + step, all.len())
+        r.feed(all.view_of()[at..to])
+        at = to
+    }
+    r
+}
+
+priv const HISTORY: str = r#"{"role":"user","content":"hé"},{"role":"assistant","content":[{"type":"thinking","thinking":"hm","signature":""},{"type":"text","text":"on it"},{"type":"tool_use","id":"a","name":"bash","input":{"command": "ls \"x\""}},{"type":"tool_use","id":"b","name":"read","input":{"path":"f"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"one\n"},{"type":"tool_result","tool_use_id":"b","is_error":true,"content":"Error: no"}]}"#
+priv const TOOLS: str = r#"[{"name":"bash","description":"runs","input_schema":{"type":"object"}}]"#
+
+priv fn setup_with(effort: str, tools: str) -> Setup { Setup { provider: "p", model: "m", effort: effort.clone(), system: "be brief", tools: tools.clone() } }
+priv fn first_provider() -> Provider { providers(Settings {})[0].clone() }
+
+test "a conversation is translated for Chat Completions" {
+    let groq = provider_named(Settings {}, "groq") ?? first_provider()
+    let want = r#"{"model":"m","stream":true,"stream_options":{"include_usage":true},"reasoning_effort":"low","tools":[{"type":"function","function":{"name":"bash","description":"runs","parameters":{"type":"object"}}}],"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hé"},{"role":"assistant","content":"on it","reasoning_content":"hm","tool_calls":[{"id":"a","type":"function","function":{"name":"bash","arguments":"{\"command\": \"ls \\\"x\\\"\"}"}},{"id":"b","type":"function","function":{"name":"read","arguments":"{\"path\":\"f\"}"}}]},{"role":"tool","tool_call_id":"a","content":"one\n"},{"role":"tool","tool_call_id":"b","content":"Error: no"}]}"#
+    assert request_body(groq, setup_with("low", TOOLS), bytes_of(HISTORY), "c") == want
+    let bare = request_body(groq, setup_with("none", "[]"), bytes_of(HISTORY), "c")
+    assert !bare.contains("reasoning_effort") && !bare.contains("\"tools\"")
+}
+
+test "Gemini gets a signature for the first call that it did not make" {
+    let gemini = provider_named(Settings {}, "gemini") ?? first_provider()
+    let body = request_body(gemini, setup_with("low", TOOLS), bytes_of(HISTORY), "c")
+    assert body.len() - body.replace("skip_thought_signature_validator", "").len() == 32
+    assert request_url(gemini) == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+}
+
+test "a conversation is translated for Responses" {
+    let openai = provider_named(Settings {}, "openai") ?? first_provider()
+    let history = HISTORY.clone()
+    history.push(r#",{"role":"assistant","content":[{"type":"item","item":{"type":"reasoning","id":"rs_1","encrypted_content":"x+/="}}]}"#)
+    let want = r#"{"model":"m","stream":true,"store":false,"include":["reasoning.encrypted_content"],"prompt_cache_key":"c","reasoning":{"effort":"low"},"instructions":"be brief","tools":[{"type":"function","strict":false,"name":"bash","description":"runs","parameters":{"type":"object"}}],"input":[{"role":"user","content":"hé"},{"role":"assistant","content":"on it"},{"type":"function_call","call_id":"a","name":"bash","arguments":"{\"command\": \"ls \\\"x\\\"\"}"},{"type":"function_call","call_id":"b","name":"read","arguments":"{\"path\":\"f\"}"},{"type":"function_call_output","call_id":"a","output":"one\n"},{"type":"function_call_output","call_id":"b","output":"Error: no"},{"type":"reasoning","id":"rs_1","encrypted_content":"x+/="}]}"#
+    assert request_body(openai, setup_with("low", TOOLS), bytes_of(history), "c") == want
+    assert request_url(openai) == "https://api.openai.com/v1/responses"
+}
+
+test "a Responses reply keeps every item word for word" {
+    let events: Vec<str> = [
+        r#"{"type":"response.created","response":{}}"#,
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"x"}}"#,
+        r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"message"}}"#,
+        r#"{"type":"response.output_text.delta","delta":"caf"}"#,
+        r#"{"type":"response.output_text.delta","delta":"é"}"#,
+        r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"m1","content":[{"type":"output_text","text":"café"}]}}"#,
+        r#"{"type":"response.function_call_arguments.delta","delta":"{\"command\":"}"#,
+        r#"{"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"bash","arguments":"{\"command\":\"ls\"}"}}"#,
+        r#"{"type":"response.completed","response":{"usage":{"input_tokens":50,"output_tokens":9,"input_tokens_details":{"cached_tokens":40}}}}"#,
+        "[DONE]",
+    ]
+    for step in [1u64, 4096] {
+        let r = heard(Format.Responses, events, step)
+        assert r.ending() is Ending.Tools && r.text == "café" && r.all_text() == "café"
+        assert r.usage.input == 10 && r.usage.cached == 40 && r.usage.output == 9
+        assert tool_of(r.calls[0]) is Tool.Bash { command: "ls" }
+        let message = r.message() ?? ""
+        assert message.starts_with(r#"{"role":"assistant","content":[{"type":"item","item":{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"x"}},"#)
+        // Another service gets what was said, without what only OpenAI can read.
+        assert (portable(message) ?? "") == r#"{"role":"assistant","content":[{"type":"text","text":"café"},{"type":"tool_use","id":"c1","name":"bash","input":{"command":"ls"}}]}"#
+    }
+}
+
+test "a Chat Completions reply survives what services do differently" {
+    let plain: Vec<str> = [
+        r#"{"choices":[{"delta":{"role":"assistant","content":null,"reasoning_content":"hm"}}]}"#,
+        r#"{"choices":[{"delta":{"content":"on "}}]}"#,
+        r#"{"choices":[{"delta":{"content":[{"type":"text","text":"it"}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"bash","arguments":""}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"command\":"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"ls\"}"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"b","function":{"name":"wait_agents"}}]}}]}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        r#"{"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":40}}}"#,
+        "[DONE]",
+    ]
+    let r = heard(Format.Chat, plain, 5)
+    assert r.ending() is Ending.Tools && r.usage.input == 10 && r.usage.cached == 40 && r.usage.output == 9
+    assert (r.message() ?? "") == r#"{"role":"assistant","content":[{"type":"thinking","thinking":"hm","signature":""},{"type":"text","text":"on it"},{"type":"tool_use","id":"a","name":"bash","input":{"command":"ls"}},{"type":"tool_use","id":"b","name":"wait_agents","input":{}}]}"#
+
+    // Gemini gives whole calls the same index, signs the first, and says that it just stopped.
+    let gemini: Vec<str> = [
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","extra_content":{"google":{"thought_signature":"s"}},"function":{"name":"read","arguments":"{\"path\":\"x\"}"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"read","arguments":"{\"path\":\"y\"}"}}]},"finish_reason":"stop"}]}"#,
+    ]
+    let g = heard(Format.Chat, gemini, 4096)
+    assert g.ending() is Ending.Tools && g.calls.len() == 2 && g.calls[1].input == "{\"path\":\"y\"}"
+    let service = provider_named(Settings {}, "gemini") ?? first_provider()
+    let body = request_body(service, setup_with("low", TOOLS), bytes_of(g.message() ?? ""), "c")
+    assert body.contains(r#""extra_content":{"google":{"thought_signature":"s"}}"#) && !body.contains("skip_thought")
+}
+
+test "an OpenAI reply that is cut off or refused is not taken for an answer" {
+    assert heard(Format.Responses, [r#"{"type":"response.output_text.delta","delta":"hi"}"#], 64).ending() is Ending.Retry { .. }
+    assert heard(Format.Chat, [r#"{"choices":[{"delta":{"content":"hi"}}]}"#, "[DONE]"], 64).ending() is Ending.Retry { .. }
+    assert heard(Format.Chat, [r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":"length"}]}"#], 64).ending() is Ending.Failed { .. }
+    assert heard(Format.Responses, [r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#], 64).ending() is Ending.Failed { .. }
+    assert heard(Format.Responses, [r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"no"}}}"#], 64).ending() is Ending.Retry { why: "server_error: no" }
+    assert heard(Format.Responses, [r#"{"type":"error","code":"context_length_exceeded","message":"long"}"#], 64).ending() is Ending.Failed { .. }
+    assert heard(Format.Chat, [r#"{"error":{"message":"busy","code":503}}"#], 64).ending() is Ending.Retry { why: "busy" }
+    let broken = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"bash","arguments":"{\"comm"}}]},"finish_reason":"tool_calls"}]}"#
+    assert heard(Format.Chat, [broken], 64).ending() is Ending.Retry { .. }
+    assert http_ending(429, "", r#"{"error":{"message":"pay","type":"insufficient_quota","code":"insufficient_quota"}}"#) is Ending.Failed { .. }
+    assert http_ending(400, "", r#"[{"error":{"code":400,"message":"bad key"}}]"#) is Ending.Failed { why: "HTTP 400: bad key" }
+    assert http_ending(404, "", "{\"error\":\"no such model\"}") is Ending.Failed { why: "HTTP 404: no such model" }
+}

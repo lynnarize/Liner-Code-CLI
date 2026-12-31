@@ -1,9 +1,21 @@
-/// The services Liner can use. Each speaks Claude's Messages format, with small differences.
+/// The services Liner can use, and how they differ.
 namespace liner
+
+/// How a service wants to be spoken to.
+@derive(Copy, Eq)
+pub enum Format {
+    /// Claude's Messages.
+    Claude,
+    /// OpenAI's Responses.
+    Responses,
+    /// OpenAI's Chat Completions.
+    Chat,
+}
 
 pub struct Provider {
     pub name: str,
-    /// Everything before `/v1/messages`.
+    pub format: Format = Format.Claude,
+    /// Everything before `/v1/messages`, `/responses` or `/chat/completions`.
     pub url: str,
     /// The environment variable that holds the key.
     pub key_name: str,
@@ -20,6 +32,10 @@ pub struct Provider {
     pub asks_for_caching: bool,
     /// How many tokens its models hold.
     pub window: u64,
+    /// In Chat Completions, the most that a reply may have, or 0 to leave it to the service.
+    pub max_tokens: u64 = 0,
+    /// Whether it refuses a tool call without Gemini's signature.
+    pub signs_calls: bool = false,
 }
 
 priv fn built_in() -> Vec<Provider> {
@@ -55,8 +71,116 @@ priv fn built_in() -> Vec<Provider> {
             asks_for_caching: false,
             window: 1_050_000,
         },
+        // OpenAI's Chat Completions refuses tools together with an effort.
+        Provider {
+            name: "openai",
+            format: Format.Responses,
+            url: "https://api.openai.com/v1",
+            key_name: "OPENAI_API_KEY",
+            models: [
+                ("gpt-6.2-sol", "strong all-rounder"),
+                ("gpt-6.1-terra", "half the price of Sol"),
+                ("gpt-6-luna", "cheapest and fastest"),
+                ("gpt-6.3-astra", "most capable, 4 times the price of Sol"),
+            ],
+            efforts: ["low", "medium", "high", "xhigh", "max"],
+            effort: "medium",
+            bearer: true,
+            asks_for_caching: false,
+            window: 1_050_000,
+        },
+        Provider {
+            name: "gemini",
+            format: Format.Chat,
+            url: "https://generativelanguage.googleapis.com/v1beta/openai",
+            key_name: "GEMINI_API_KEY",
+            models: [
+                ("gemini-3.8-flash", "newest"),
+                ("gemini-3.5-flash-lite", "cheapest"),
+                ("gemini-3.1-pro-preview", "larger, a preview"),
+            ],
+            efforts: ["low", "medium", "high"],
+            effort: "medium",
+            bearer: true,
+            asks_for_caching: false,
+            window: 1_048_576,
+            signs_calls: true,
+        },
+        Provider {
+            name: "xai",
+            format: Format.Responses,
+            url: "https://api.grok.com/v1",
+            key_name: "XAI_API_KEY",
+            models: [("grok-4.7", "newest"), ("grok-4.3", "cheaper")],
+            efforts: ["low", "medium", "high", "xhigh"],
+            effort: "medium",
+            bearer: true,
+            asks_for_caching: false,
+            window: 500_000,
+        },
+        Provider {
+            name: "deepseek",
+            url: "https://api.deepseek.com/anthropic",
+            key_name: "DEEPSEEK_API_KEY",
+            models: [("deepseek-flash", "cheap and fast"), ("deepseek-v4-pro", "larger, high effort or max")],
+            efforts: ["low", "high", "max"],
+            effort: "high",
+            bearer: true,
+            asks_for_caching: false,
+            window: 1_000_000,
+        },
+        Provider {
+            name: "groq",
+            format: Format.Chat,
+            url: "https://api.groq.com/openai/v1",
+            key_name: "GROQ_API_KEY",
+            models: [
+                ("openai/gpt-oss-120b", "500 tokens a second"),
+                ("openai/gpt-oss-20b", "1,000 tokens a second"),
+                ("qwen/qwen3.8-27b", "a preview"),
+            ],
+            efforts: ["low", "medium", "high"],
+            effort: "medium",
+            bearer: true,
+            asks_for_caching: false,
+            window: 131_072,
+        },
+        Provider {
+            name: "openrouter",
+            url: "https://openrouter.ai/api",
+            key_name: "OPENROUTER_API_KEY",
+            models: [
+                ("deepseek/deepseek-v4.1-flash-1214", "cheap, for many agents"),
+                ("anthropic/claude-opus-5.6", ""),
+                ("openai/gpt-6.2-sol", ""),
+                ("google/gemini-3.8-flash", ""),
+                ("x-ai/grok-4.7", ""),
+                ("z-ai/glm-5.4", ""),
+                ("qwen/qwen3.8-flash", ""),
+            ],
+            efforts: ["none", "low", "medium", "high", "xhigh", "max"],
+            effort: "low",
+            bearer: true,
+            asks_for_caching: false,
+            window: 500_000,
+        },
+        // It needs no key on this computer, and ignores one.
+        Provider {
+            name: "ollama",
+            url: "http://localhost:11434",
+            key_name: "OLLAMA_API_KEY",
+            models: [("qwen3-coder", "after: ollama pull qwen3-coder")],
+            efforts: ["none", "low", "medium", "high"],
+            effort: "none",
+            bearer: true,
+            asks_for_caching: false,
+            window: 64_000,
+        },
     ]
 }
+
+/// Whether the service runs on this computer, where it needs no key.
+pub fn Provider.is_local(p: Provider) -> bool { p.url.starts_with("http://localhost") || p.url.starts_with("http://127.0.0.1") }
 
 /// What people call a model.
 pub fn model_name(id: str) -> str {

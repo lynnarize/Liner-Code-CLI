@@ -1,0 +1,217 @@
+/// OpenAI's two formats: Responses, and the older Chat Completions, which many other services speak too.
+///
+/// A conversation is always kept in Claude's format. This file translates it for each request, and turns the streamed
+/// reply back into a message of that format. What only the service understands stays in the message word for word:
+/// every output item of Responses, as a block of the type `item`, and the `extra_content` of a tool call.
+namespace liner
+
+/// What Gemini accepts in place of its own signature on a tool call that another model made.
+priv const UNSIGNED: str = "{\"google\":{\"thought_signature\":\"skip_thought_signature_validator\"}}"
+
+pub fn responses_body(setup: Setup, history: std.bytes.Bytes, conversation: str) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.with_capacity(history.len() + setup.system.len() + setup.tools.len() + 512)
+    out.push_str("{\"model\":")
+    std.json.push_str(mut out, setup.model)
+    out.push_str(",\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"],\"prompt_cache_key\":")
+    std.json.push_str(mut out, conversation)
+    if setup.effort != "none" {
+        out.push_str(",\"reasoning\":{\"effort\":")
+        std.json.push_str(mut out, setup.effort)
+        out.push_str("}")
+    }
+    out.push_str(",\"instructions\":")
+    std.json.push_str(mut out, setup.system)
+    push_tools(mut out, setup.tools, false)?
+    out.push_str(",\"input\":[")
+    let all = std.json.Cursor.new("[${history.to_str() ?? ""}]")
+    let first = true
+    while all.next_elem()? is .Some(message) {
+        let content = message.field("content")?
+        if content.kind()? is .Str {
+            comma(mut out, mut first)
+            out.push_bytes(message.raw()?)
+            continue
+        }
+        while content.next_elem()? is .Some(block) {
+            match block.str_or("type", "")? {
+                "item" => {
+                    comma(mut out, mut first)
+                    out.push_bytes(block.field("item")?.raw()?)
+                },
+                "text" => {
+                    comma(mut out, mut first)
+                    out.push_str("{\"role\":\"assistant\",\"content\":")
+                    out.push_bytes(block.field("text")?.raw()?)
+                    out.push_str("}")
+                },
+                "tool_use" => {
+                    comma(mut out, mut first)
+                    out.push_str("{\"type\":\"function_call\",\"call_id\":")
+                    out.push_bytes(block.field("id")?.raw()?)
+                    out.push_str(",\"name\":")
+                    out.push_bytes(block.field("name")?.raw()?)
+                    out.push_str(",\"arguments\":")
+                    std.json.push_str(mut out, raw_text(block.field("input")?)?)
+                    out.push_str("}")
+                },
+                "tool_result" => {
+                    comma(mut out, mut first)
+                    out.push_str("{\"type\":\"function_call_output\",\"call_id\":")
+                    out.push_bytes(block.field("tool_use_id")?.raw()?)
+                    out.push_str(",\"output\":")
+                    out.push_bytes(block.field("content")?.raw()?)
+                    out.push_str("}")
+                },
+                _ => (),
+            }
+        }
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+pub fn chat_body(provider: Provider, setup: Setup, history: std.bytes.Bytes) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.with_capacity(history.len() + setup.system.len() + setup.tools.len() + 512)
+    out.push_str("{\"model\":")
+    std.json.push_str(mut out, setup.model)
+    out.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true}")
+    if provider.max_tokens > 0 { out.push_str(",\"max_tokens\":${provider.max_tokens}") }
+    if setup.effort != "none" {
+        out.push_str(",\"reasoning_effort\":")
+        std.json.push_str(mut out, setup.effort)
+    }
+    push_tools(mut out, setup.tools, true)?
+    out.push_str(",\"messages\":[{\"role\":\"system\",\"content\":")
+    std.json.push_str(mut out, setup.system)
+    out.push_str("}")
+    let all = std.json.Cursor.new("[${history.to_str() ?? ""}]")
+    while all.next_elem()? is .Some(message) {
+        let content = message.field("content")?
+        if content.kind()? is .Str {
+            out.push_str(",")
+            out.push_bytes(message.raw()?)
+        } else if message.str_or("role", "")? == "assistant" {
+            push_said(mut out, content, provider.signs_calls)?
+        } else {
+            while content.next_elem()? is .Some(result) {
+                out.push_str(",{\"role\":\"tool\",\"tool_call_id\":")
+                out.push_bytes(result.field("tool_use_id")?.raw()?)
+                out.push_str(",\"content\":")
+                out.push_bytes(result.field("content")?.raw()?)
+                out.push_str("}")
+            }
+        }
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+/// One message of the model, for Chat Completions.
+priv fn push_said(mut out: std.bytes.Bytes, blocks: std.json.Cursor, signs: bool) fails { std.json.Bad } {
+    let all = blocks
+    let texts: Vec<str> = []
+    let thinking = ""
+    let calls = std.bytes.Bytes.new()
+    while all.next_elem()? is .Some(block) {
+        match block.str_or("type", "")? {
+            "text" => texts.push(block.str_or("text", "")?),
+            "thinking" => thinking.push(block.str_or("thinking", "")?),
+            "tool_use" => {
+                // Gemini signs only the first of several calls.
+                let extra = if block.opt_field("extra_content")? is .Some(found) { raw_text(found)? } else if signs && calls.is_empty() { UNSIGNED.clone() } else { "" }
+                calls.push_str(if calls.is_empty() { ",\"tool_calls\":[" } else { "," })
+                calls.push_str("{\"id\":")
+                calls.push_bytes(block.field("id")?.raw()?)
+                calls.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+                calls.push_bytes(block.field("name")?.raw()?)
+                calls.push_str(",\"arguments\":")
+                std.json.push_str(mut calls, raw_text(block.field("input")?)?)
+                calls.push_str("}")
+                if !extra.is_empty() { calls.push_str(",\"extra_content\":$extra") }
+                calls.push_str("}")
+            },
+            _ => (),
+        }
+    }
+    out.push_str(",{\"role\":\"assistant\",\"content\":")
+    std.json.push_str(mut out, std.text.join(texts, "\n\n"))
+    if !thinking.is_empty() {
+        out.push_str(",\"reasoning_content\":")
+        std.json.push_str(mut out, thinking)
+    }
+    if !calls.is_empty() {
+        out.push_bytes(calls.view_of())
+        out.push_str("]")
+    }
+    out.push_str("}")
+}
+
+/// Claude's tool list in OpenAI's form. OpenAI refuses an empty one.
+priv fn push_tools(mut out: std.bytes.Bytes, tools: str, nested: bool) fails { std.json.Bad } {
+    if tools == "[]" { return }
+    out.push_str(",\"tools\":[")
+    let all = std.json.Cursor.new(tools)
+    let first = true
+    while all.next_elem()? is .Some(tool) {
+        comma(mut out, mut first)
+        out.push_str(if nested { "{\"type\":\"function\",\"function\":{\"name\":" } else { "{\"type\":\"function\",\"strict\":false,\"name\":" })
+        out.push_bytes(tool.field("name")?.raw()?)
+        out.push_str(",\"description\":")
+        out.push_bytes(tool.field("description")?.raw()?)
+        out.push_str(",\"parameters\":")
+        out.push_bytes(tool.field("input_schema")?.raw()?)
+        out.push_str(if nested { "}}" } else { "}" })
+    }
+    out.push_str("]")
+}
+
+priv fn comma(mut out: std.bytes.Bytes, mut first: bool) {
+    if !first { out.push_str(",") }
+    first = false
+}
+
+pub fn raw_text(c: std.json.Cursor) -> str fails { std.json.Bad } { std.bytes.to_str(c.raw()?) ?? "" }
+
+/// The text of `key`, or nothing when it is missing or something else.
+pub fn text_at(c: std.json.Cursor, key: str) -> str { c.str_or(key, "") catch { std.json.Bad { .. } => "" } }
+
+/// What an output item says: a message's text, or a tool call.
+pub fn part_of_item(item: std.json.Cursor) -> Option<Part> fails { std.json.Bad } {
+    match item.str_or("type", "")? {
+        "message" => {
+            let text = ""
+            let content = item.field("content")?
+            while content.next_elem()? is .Some(piece) {
+                text.push(text_at(piece, "text"))
+                text.push(text_at(piece, "refusal"))
+            }
+            if text.trim().is_empty() { .None } else { .Some(Part.Model { text }) }
+        },
+        "function_call" => {
+            let input = item.str_or("arguments", "")?
+            if input.trim().is_empty() { input = "{}" }
+            .Some(Part.Call { call: ToolCall { id: item.field("call_id")?.as_str()?, name: item.field("name")?.as_str()?, input } })
+        },
+        _ => .None,
+    }
+}
+
+/// Why a service refused, from its error object, or from the event around it.
+pub fn error_text(error: std.json.Cursor) -> str {
+    let message = text_at(error, "message")
+    let code = error_code(error)
+    if code.is_empty() { message } else if message.is_empty() { code } else { "$code: $message" }
+}
+
+pub fn error_code(error: std.json.Cursor) -> str {
+    let code = text_at(error, "code")
+    if code.is_empty() { text_at(error, "type") } else { code }
+}
+
+/// Whether asking again is no use, however often the service says to.
+pub fn is_final(code: str) -> bool {
+    match code {
+        "insufficient_quota" | "invalid_api_key" | "invalid_request_error" | "invalid_prompt" | "context_length_exceeded" | "model_not_found" | "authentication_error" | "permission_error" | "billing_error" | "not_found_error" => true,
+        _ => false,
+    }
+}

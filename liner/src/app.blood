@@ -563,9 +563,13 @@ priv fn models_of(s: Swarm) -> Vec<Item> {
     out
 }
 
-priv fn App.services(a: App) -> Vec<Item> needs { std.sys.Env, std.sys.Fs } {
+/// The services to choose from, with or without those on this computer.
+priv fn App.services(a: App, local: bool) -> Vec<Item> needs { std.sys.Env, std.sys.Fs } {
     let out: Vec<Item> = []
-    for p in providers(a.settings) { out.push(item(p.name, if key_of(p).is_empty() { "no key yet" } else { "has a key" })) }
+    for p in providers(a.settings) {
+        if p.is_local() && !local { continue }
+        out.push(item(p.name, if p.is_local() { "on this computer" } else if key_of(p).is_empty() { "no key yet" } else { "has a key" }))
+    }
     out
 }
 
@@ -590,8 +594,8 @@ priv fn App.run_command(mut a: App, mut s: Swarm, text: str) -> After needs { st
             for e in s.endpoint.provider.efforts { levels.push(item(e, if e == s.effort() { "now" } else if e == "none" { "leave it to the model" } else { "" })) }
             a.offer(mut s, Picking.Effort, levels, rest)
         },
-        "/provider" => a.offer(mut s, Picking.Service, a.services(), rest),
-        "/login" => a.offer(mut s, Picking.Login, a.services(), rest),
+        "/provider" => a.offer(mut s, Picking.Service, a.services(true), rest),
+        "/login" => a.offer(mut s, Picking.Login, a.services(false), rest),
         "/logout" => {
             let removed: Result<(), Stop> = try {
                 let provider = provider_named(a.settings, if rest.is_empty() { s.endpoint.provider.name } else { rest })?

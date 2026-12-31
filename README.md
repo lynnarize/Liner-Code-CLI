@@ -26,7 +26,8 @@ Measured on Linux over HTTPS with a fake model, so that every run is the same. T
 - **Tools:** read, write and edit files, search them, and run commands.
 - **Permission:** it asks before it runs a command or changes a file outside your project. One answer can cover many agents.
 - **Conversations:** saved as they happen. Go back to one with `/resume`. Long ones are shortened by themselves.
-- **Your setup:** `AGENTS.md`, skills, saved prompts, and any service that speaks Claude's Messages format. Fireworks and Anthropic are built in.
+- **Your setup:** `AGENTS.md`, skills, saved prompts, and your own AI service.
+- **AI services:** Anthropic, OpenAI, Gemini, Grok, DeepSeek, Fireworks, Groq, OpenRouter and Ollama, or any other that speaks OpenAI's or Claude's format.
 - **Disk use:** the chat shows live what it has read and written.
 - **A second terminal:** `liner-code agents` lists the agents at work, and `liner-code agents stop 3` stops one.
 - **Other apps:** `liner-code acp` plugs into the Liner Code app, or any app that speaks the [Agent Client Protocol](https://agentclientprotocol.com).
@@ -58,7 +59,7 @@ This is an early version, and Blood itself is an early pre-alpha language.
 
 - Tested on Linux, with 100 agents on the real Fireworks API.
 - The macOS build (Apple Silicon) passes its tests on GitHub, with a fake model. It has not been tried with a real one yet.
-- Anthropic's API is supported but has not been tried yet.
+- Only Fireworks has been tried with a real key. The other AI services follow their documentation.
 - It is not a sandbox: a command that you allow runs with your permissions.
 - Pi's images, themes, conversation branches and TypeScript extensions are [not in it](liner/README.md#not-in-it).
 
