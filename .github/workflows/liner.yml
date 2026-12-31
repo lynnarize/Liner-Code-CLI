@@ -4,17 +4,20 @@ name: Liner Code Cli
 on:
   push:
     branches: [main]
-    paths: ['liner/**', '.github/workflows/liner.yml']
+    paths: ['liner/**', 'install.sh', '.github/workflows/*.yml']
   pull_request:
     branches: [main]
-    paths: ['liner/**', '.github/workflows/liner.yml']
+    paths: ['liner/**', 'install.sh', '.github/workflows/*.yml']
   workflow_dispatch:
+  # For release.yml, which tests what it publishes.
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: liner-${{ github.ref }}
+  # A push must not cancel the tests of a release.
+  group: liner-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -42,6 +45,8 @@ jobs:
         run: blood test
       - name: Build and pack
         run: ./package.sh
+      - name: The installer
+        run: ./bench/install.sh
       # The benchmark needs OpenSSL 3 for its certificates, and macOS comes with LibreSSL.
       - name: Install tools for the benchmark
         if: runner.os == 'macOS'

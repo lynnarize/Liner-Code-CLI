@@ -1,7 +1,7 @@
 // Tries to break Liner: endless output, files that never end, a server that stalls, lies or goes away, a full disk, a
 // killed process. Each case is one Liner process against a small scripted model, and all of them run at once.
 // Usage: node bench/break.mjs [CASE...]
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -45,7 +45,8 @@ const junk = (text) => (res) => {
 };
 
 // `turns` are the replies in order: calls, a final text, or a function that answers the request itself and is asked again.
-// `check` gets what came of it and returns what is wrong. `within` is how many seconds it may take.
+// `check` gets what came of it and says whether that is right. `within` is how many seconds it may take after its first
+// request, since 20 programs that start at once hold each other up.
 const cases = {
 	"endless output": {
 		turns: [[bash("yes"), bash("echo fine")], "END"],
@@ -89,6 +90,7 @@ const server = createServer(async (req, res) => {
 	for await (const part of req) parts.push(part);
 	const { messages } = JSON.parse(Buffer.concat(parts));
 	state.requests++;
+	state.first();
 	const last = messages.at(-1).content;
 	if (Array.isArray(last)) state.results.push(...last.filter((part) => part.type === "tool_result").map((part) => (typeof part.content === "string" ? part.content : JSON.stringify(part.content))));
 	if (last === "go on") return say(res, `RESUMED ${messages.length}`, "r");
@@ -101,6 +103,26 @@ await new Promise((done) => server.listen(0, "127.0.0.1", done));
 /** The processes that work in `work`, which every command of Liner does. */
 const left = (work) => (linux ? readdirSync("/proc").filter((pid) => { try { return readlinkSync(`/proc/${pid}/cwd`).startsWith(work); } catch { return false; } }) : []);
 
+/** How many seconds a program may take to its first request while all the others start too. */
+const START = 20;
+
+/** The most memory seen of each running Liner, by its process id. */
+const peaks = new Map();
+function look() {
+	const pids = [...peaks.keys()];
+	const seen = (pid, mb) => peaks.has(pid) && peaks.set(pid, Math.max(peaks.get(pid), mb));
+	if (linux) {
+		for (const pid of pids) try { seen(pid, usageOf(pid).rssMb); } catch {}
+		return setTimeout(look, 50);
+	}
+	// One `ps` for all, and without waiting for it: this process is also the model, and has to answer meanwhile.
+	execFile("ps", ["-o", "pid=,rss=", "-p", pids.join() || "1"], (_, out) => {
+		for (const line of out.trim().split("\n")) seen(...line.trim().split(/\s+/).map((part, i) => (i ? part / 1024 : Number(part))));
+		setTimeout(look, 100);
+	});
+}
+look();
+
 async function attempt(name, { turns, args = [], setup, within, code = 0, check, away, full, kill, resumes, ends }) {
 	const work = join(scratch, name.replaceAll(" ", "-"));
 	const home = join(work, "..", `${name.replaceAll(" ", "-")}-home`);
@@ -108,6 +130,7 @@ async function attempt(name, { turns, args = [], setup, within, code = 0, check,
 	mkdirSync(home);
 	setup?.(work);
 	const state = { turns: [...turns], results: [], requests: 0 };
+	const first = new Promise((done) => (state.first = done));
 	states.set(name, state);
 	let port = server.address().port;
 	let late;
@@ -131,11 +154,13 @@ async function attempt(name, { turns, args = [], setup, within, code = 0, check,
 		run.done = new Promise((done) => child.once("close", (code, signal) => done(code ?? signal)));
 		return run;
 	};
-	const began = performance.now();
+	const spawned = performance.now();
 	const run = start("--prompt", "begin");
-	let rssMb = 0;
-	const timer = setInterval(() => { try { rssMb = Math.max(rssMb, usageOf(run.child.pid).rssMb); } catch {} }, 50);
-	const wrong = [];
+	peaks.set(run.child.pid, 0);
+	// One without a server is also given the time that it waits for one.
+	if (!away) await Promise.race([first, run.done, sleep(START * 1000)]);
+	const began = performance.now();
+	const wrong = !away && !state.requests ? [`made no request within ${START} s`] : [];
 	if (kill) {
 		while (state.requests < 2 && performance.now() - began < 5000) await sleep(20);
 		await sleep(300);
@@ -143,7 +168,8 @@ async function attempt(name, { turns, args = [], setup, within, code = 0, check,
 	}
 	const ended = await Promise.race([run.done, sleep(within * 1000).then(() => "too slow")]);
 	const seconds = (performance.now() - began) / 1000;
-	clearInterval(timer);
+	const rssMb = peaks.get(run.child.pid);
+	peaks.delete(run.child.pid);
 	if (ended === "too slow") {
 		wrong.push(`still running after ${within} s`);
 		run.child.kill("SIGKILL");
@@ -161,10 +187,27 @@ async function attempt(name, { turns, args = [], setup, within, code = 0, check,
 	if (ended !== "too slow" && check && !check({ ...state, ...run, rssMb, seconds })) wrong.push("the outcome was wrong");
 	for (const pid of left(work)) try { process.kill(Number(pid), "SIGKILL"); } catch {}
 	late?.close();
-	console.log(`${wrong.length ? "FAIL" : "PASS"} ${name}: ${seconds.toFixed(1)} s, ${rssMb.toFixed(0)} MB${wrong.length ? `\n  ${wrong.join("; ")}\n  results: ${JSON.stringify(state.results.map((text) => text.slice(0, 120))).slice(0, 900)}\n  err: ${run.err.slice(-300)}` : ""}`);
+	console.log(`${wrong.length ? "FAIL" : "PASS"} ${name}: ${seconds.toFixed(1)} s after a start of ${((began - spawned) / 1000).toFixed(1)} s, ${rssMb.toFixed(0)} MB${wrong.length ? `\n  ${wrong.join("; ")}\n  results: ${JSON.stringify(state.results.map((text) => text.slice(0, 120))).slice(0, 900)}\n  err: ${run.err.slice(-300)}` : ""}`);
 	return wrong.length;
 }
 
+/** How long Liner takes to its first request when nothing else runs, in milliseconds. */
+async function startTime() {
+	const work = join(scratch, "start");
+	mkdirSync(work);
+	const began = performance.now();
+	const child = spawn(join(root, "liner-code"), ["--base-url", `http://127.0.0.1:${server.address().port}/start`, "--prompt", "begin"], { cwd: work, env: { ...process.env, ANTHROPIC_API_KEY: "test-key", LINER_CODE_CLI_HOME: work }, stdio: "ignore" });
+	const over = new Promise((done) => child.once("close", done));
+	const took = await new Promise((done) => states.set("start", { turns: ["END"], results: [], requests: 0, first: () => done(performance.now() - began) }));
+	await over;
+	states.delete("start");
+	rmSync(work, { recursive: true });
+	return Math.round(took);
+}
+
+const times = [];
+for (let i = 0; i < 3; i++) times.push(await startTime());
+console.log(`from the start to the first request, alone: ${times.join(", ")} ms`);
 const chosen = process.argv.slice(2);
 const names = Object.keys(cases).filter((name) => !chosen.length || chosen.some((word) => name.includes(word)));
 const failed = (await Promise.all(names.map((name) => attempt(name, cases[name])))).filter(Boolean).length;
