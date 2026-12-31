@@ -8,7 +8,7 @@ This is the full guide. The [main README](../README.md) is the short introductio
 
 ## Build and test
 
-Needs Blood 0.0.28 and Clang 16 or newer.
+Needs Blood 0.0.29 and Clang 16 or newer.
 
 ```sh
 blood test

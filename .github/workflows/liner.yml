@@ -43,9 +43,9 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '22'
-      - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
+      - uses: anomalyco/blood/.github/actions/setup-blood@e81cbcb1b714fe58b5f7105029795fb684385674 # v0.0.29
         with:
-          version: 0.0.28
+          version: 0.0.29
       - name: Unit tests
         run: blood test
       - name: Build and pack
