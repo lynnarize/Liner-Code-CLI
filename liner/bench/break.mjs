@@ -1,7 +1,7 @@
 // Tries to break Liner: endless output, files that never end, a server that stalls, lies or goes away, a full disk, a
 // killed process. Each case is one Liner process against a small scripted model, and all of them run at once.
 // Usage: node bench/break.mjs [CASE...]
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -101,6 +101,23 @@ await new Promise((done) => server.listen(0, "127.0.0.1", done));
 /** The processes that work in `work`, which every command of Liner does. */
 const left = (work) => (linux ? readdirSync("/proc").filter((pid) => { try { return readlinkSync(`/proc/${pid}/cwd`).startsWith(work); } catch { return false; } }) : []);
 
+/** The most memory seen of each running Liner, by its process id. */
+const peaks = new Map();
+function look() {
+	const pids = [...peaks.keys()];
+	const seen = (pid, mb) => peaks.has(pid) && peaks.set(pid, Math.max(peaks.get(pid), mb));
+	if (linux) {
+		for (const pid of pids) try { seen(pid, usageOf(pid).rssMb); } catch {}
+		return setTimeout(look, 50);
+	}
+	// One `ps` for all, and without waiting for it: this process is also the model, and has to answer meanwhile.
+	execFile("ps", ["-o", "pid=,rss=", "-p", pids.join() || "1"], (_, out) => {
+		for (const line of out.trim().split("\n")) seen(...line.trim().split(/\s+/).map((part, i) => (i ? part / 1024 : Number(part))));
+		setTimeout(look, 100);
+	});
+}
+look();
+
 async function attempt(name, { turns, args = [], setup, within, code = 0, check, away, full, kill, resumes, ends }) {
 	const work = join(scratch, name.replaceAll(" ", "-"));
 	const home = join(work, "..", `${name.replaceAll(" ", "-")}-home`);
@@ -133,8 +150,7 @@ async function attempt(name, { turns, args = [], setup, within, code = 0, check,
 	};
 	const began = performance.now();
 	const run = start("--prompt", "begin");
-	let rssMb = 0;
-	const timer = setInterval(() => { try { rssMb = Math.max(rssMb, usageOf(run.child.pid).rssMb); } catch {} }, 50);
+	peaks.set(run.child.pid, 0);
 	const wrong = [];
 	if (kill) {
 		while (state.requests < 2 && performance.now() - began < 5000) await sleep(20);
@@ -143,7 +159,8 @@ async function attempt(name, { turns, args = [], setup, within, code = 0, check,
 	}
 	const ended = await Promise.race([run.done, sleep(within * 1000).then(() => "too slow")]);
 	const seconds = (performance.now() - began) / 1000;
-	clearInterval(timer);
+	const rssMb = peaks.get(run.child.pid);
+	peaks.delete(run.child.pid);
 	if (ended === "too slow") {
 		wrong.push(`still running after ${within} s`);
 		run.child.kill("SIGKILL");
