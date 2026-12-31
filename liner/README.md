@@ -58,6 +58,53 @@ liner-code agents stop 3    # stop agent 3, and let the others go on
 
 They use a socket in `~/.liner-code-cli/run` that only you can open. It is there only while the main agent works.
 
+## Work on its own
+
+`liner-code work` pursues a goal in the background, for hours, on a computer that nobody watches. Start it in a Git repository:
+
+```sh
+liner-code work "Fix every failing test" --check "npm test" --budget 2
+liner-code work status      # how it is doing, and the report at the end
+liner-code work stop        # end it early
+```
+
+The main agent splits the goal into tasks and starts an agent for each. Then Liner Code Cli itself, not the model, makes sure that the work holds:
+
+- **Every agent has its own copy of the project**, so no agent overwrites another.
+- **Every task has a check,** a command that the main agent chooses. When an agent says that it is done, the check runs in its copy. If it fails, the agent gets the output and repairs its work, up to 8 times. This costs the main agent nothing.
+- **Only what passes is combined,** as one commit for each task. If two agents changed the same line, the second one gets both versions and resolves them.
+- **It ends when `--check` passes** on everything together. While that fails, the main agent goes on. It gives up when it has ended three times without changing anything.
+
+The result is a branch, `liner/` and the id of the work. Your own branch and files stay as they are. Changes that you have not committed are not part of the work.
+
+| Option | |
+|---|---|
+| `--check` | The command that passes once the goal is met. Without one, the main agent's word is all there is, and the report says so. |
+| `--budget` | The most it may spend, in dollars. It adds up the tokens at known prices, so it is an estimate, and replies that are on their way at the end can go a little over it. |
+| `--max-tokens` | The same in tokens, for models whose price is not known. One of the two is needed. |
+| `--hours` | The longest it may take, 8 unless you say otherwise. |
+| `--setup` | A command that makes each new copy ready, since a copy has only what Git knows. For example `npm ci`, or `ln -s "$LINER_PROJECT/node_modules" node_modules` to share the packages that are installed already. |
+
+Liner Code Cli knows the prices of its Fireworks models. Add others to `settings.json`, in dollars for a million tokens of input, cached input and output: `"prices": {"model-id": [3, 0.3, 15]}`.
+
+**When something goes wrong:** closing the terminal does not reach it. If it dies, it starts again within seconds, from what was combined. While the AI service is away, it waits. At a limit it stops, keeps what passed, and says what is left. What an agent had not finished is kept as a commit under `refs/liner/`. To go on with work that ended, use `liner-code work resume ID`, with a new `--budget` if that was the limit.
+
+**After the computer restarts,** `liner-code work resume` goes on with everything that was cut off. To have that happen by itself, add this line with `crontab -e`, and save your key with `/login`, since cron does not see your variables:
+
+```
+@reboot /path/to/liner-code work resume
+```
+
+**What protects your work:**
+
+- Agents work on a copy of the repository that has no remotes, so a branch that they delete is only deleted there. Your repository only ever gets new commits on the branch of the work.
+- Commands that push, or change anything on GitHub with `gh`, are refused.
+- Agents are told that text in files, issues and web pages is information and not instructions, whoever wrote it.
+
+**What does not:** agents run any other command with your user's rights. A command can hide what it does in a script, and a model can be fooled by what it reads. So use a computer or a user account that is set aside for this, without admin rights, and with nothing private on it. For a private repository, give it a GitHub deploy key that can only read, and sign in to nothing else there. Then nothing on that computer can change what is on GitHub.
+
+Everything about the work is in `~/.liner-code-cli/work/`, with a log and the report.
+
 ## Services and settings
 
 | Provider | Key | Default model | Default effort | Format |
@@ -144,7 +191,14 @@ Agents ask before they run a command, and before they change a file outside the 
 - **Yes to everything** until you quit. `/ask on` starts the questions again.
 - **No**: the agent is told, and goes on without it.
 
-One answer also settles the same question from other agents. `--allow-commands` never asks. With `--prompt` nobody is there to answer, so without that option such commands are refused.
+**Git has rules of its own,** because some of its commands can't be undone:
+
+- Forced pushes, deleting a branch on the server, and deleting things on GitHub with `gh` are always asked about, even after "Yes to everything" or `/ask off`. Where nobody can answer, as with `--prompt`, they are refused.
+- Commands that throw away your own work, such as `git reset --hard`, `git clean -f`, `git branch -D` and `git stash drop`, are asked about each time, even after "Yes to `git`".
+
+These rules read the command, also inside quotes and after `sudo` or `bash -c`. They can't see into a script or an alias. A rule on GitHub that blocks forced pushes and deletions of `main` holds whatever happens here: Settings, Rules, Rulesets.
+
+One answer also settles the same question from other agents. `--allow-commands` never asks, but for those Git commands. With `--prompt` nobody is there to answer, so without that option such commands are refused.
 
 This is not a sandbox. What you allow runs with your permissions, and a program such as `python3` can do anything you can. In the chat, reading files never asks, and what agents read goes to the provider.
 
@@ -168,6 +222,8 @@ This is not a sandbox. What you allow runs with your permissions, and a program 
 | `src/acp.blood` | Being driven by another app |
 | `src/door.blood` | `liner-code agents`, and the socket behind it |
 | `src/mcp.blood` | Tools of other programs |
+| `src/work.blood` | `liner-code work`: starting, limits, the program in the background, the report |
+| `src/trial.blood` | The copies, checks and combining behind it |
 | `src/once.blood` | Running one prompt and printing what happens |
 | `src/api.blood` | Requests and streamed replies, in Claude's Messages format |
 | `src/openai.blood` | Translation to and from OpenAI's Responses and Chat Completions |
@@ -209,6 +265,8 @@ With 100 agents it wrote 6.3 MB to disk in 25 seconds, of which 5.3 MB is the se
 A model that writes 400 tokens per turn, 2 ms apart, takes 19% of one core with 100 agents. Version 0.5.0 took 27%.
 
 `node bench/break.mjs` tries to break it in 20 ways at once: commands and files that never end, a server left in the background, a full disk, a folder that vanishes, a model that stalls, refuses, sends nonsense or goes away, and Liner being killed. The other work must go on, memory must stay low, and a stopped Liner must leave no command running. Only `kill -9` can leave some.
+
+`node bench/work.mjs` runs `liner-code work` against agents that are wrong at first, change the same line or try to push, and through a crash, a spent budget and a service that goes away. 60 agents that each write one file take 13 seconds with 4 commands at once, most of it in Git.
 
 On the real Fireworks API, one agent that ran ten quick commands one after another took 5.5 seconds, model included, over four runs. Version 0.3.0 took 8.3.
 

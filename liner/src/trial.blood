@@ -1,0 +1,495 @@
+/// Work that nobody watches: every agent changes its own copy of the project, and only what passes its check is combined.
+///
+/// None of it happens in the person's repository. `repo.git` is a copy of that without its remotes, so whatever an agent
+/// does to branches stays in there, and there is nowhere to push. What is combined goes to the person as a branch.
+///
+/// The main agent works in `tree`, a Git worktree on the branch of this work. Each agent it starts gets a worktree of its
+/// own in `copies`. When one says that it is done, Liner runs its check there, sends it back what failed, and puts what
+/// passed on the branch as one commit. When the main agent ends, Liner runs the check of the whole work.
+namespace liner
+
+/// Calls with these numbers are Liner's own commands, not the model's.
+pub const OWN_CALLS: u64 = 1_000_000_000
+priv const COPYING: u64 = 1_000_000_001
+priv const TRYING: u64 = 1_000_000_002
+priv const IN_TREE: u64 = 1_000_000_003
+priv const PUTTING_ASIDE: u64 = 1_000_000_004
+
+/// How Liner's own scripts end when something is wrong with the work and not with them.
+priv const CONFLICT: u64 = 90
+priv const MARKERS: u64 = 91
+priv const CHECK_FAILED: u64 = 92
+priv const SETUP_FAILED: u64 = 93
+
+/// How often an agent may repair its work before it is given up.
+priv const MOST_FIXES: u64 = 8
+/// How often the main agent may end in vain without a change.
+priv const MOST_IDLE: u64 = 3
+/// How much of a failed check an agent sees.
+priv const SHOWN: u64 = 12_000
+/// A check may be the whole test suite.
+priv const OWN_LIMIT_NS: u64 = 3_600_000_000_000
+
+/// What a piece of work is about, and where it happens.
+pub struct Trial {
+    /// Whether this is such work at all.
+    pub on: bool = false,
+    pub id: str = "",
+    /// Holds `repo.git`, `tree`, `copies` and `hooks`.
+    pub home: str = "",
+    /// The top folder of the person's repository, which nothing here changes.
+    pub project: str = "",
+    /// The folder in it where the work was started, or empty for the top.
+    pub part: str = "",
+    /// The command that says whether the whole work is done, or empty.
+    pub check: str = "",
+    /// What makes a new copy ready to work in, or empty.
+    pub setup: str = "",
+    /// Whether the check of the whole work passed at the end.
+    pub passed: bool = false,
+    /// How many tasks were combined, and how often a check sent an agent back.
+    pub combined: u64 = 0,
+    pub sent_back: u64 = 0,
+    priv attempts: Map<u64, Attempt> = Map.new(),
+    /// What waits for its turn in `tree`, where one thing happens at a time.
+    priv line: std.VecDeque<Stage> = std.VecDeque.new(),
+    priv step: Option<Stage> = .None,
+    /// Whether the main agent has ended before its agents, and goes on when they have.
+    priv rests: bool = false,
+    /// The main agent's last words.
+    priv words: str = "",
+    /// The commit that the last failed check of the whole work saw, and how often it was the same.
+    priv head: str = "",
+    priv idle: u64 = 0,
+}
+
+/// One agent's task.
+priv struct Attempt {
+    check: str,
+    fixes: u64 = 0,
+    words: str = "",
+}
+
+priv enum Stage {
+    /// Makes `tree` ready, runs the check, and then tells the main agent `news`.
+    Begin { news: str },
+    /// Saves what the main agent changed, so that the copies of these agents have it.
+    Save { agents: Vec<u64> },
+    Combine { agent: u64 },
+    /// Checks the whole work.
+    Finish,
+}
+
+pub fn sh_quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+pub fn Trial.branch(t: Trial) -> str { "liner/${t.id}" }
+pub fn Trial.tree(t: Trial) -> str { std.path.join(t.home, "tree") }
+priv fn Trial.repo(t: Trial) -> str { std.path.join(t.home, "repo.git") }
+priv fn Trial.copies(t: Trial) -> str { std.path.join(t.home, "copies") }
+priv fn Trial.copy_of(t: Trial, id: u64) -> str { std.path.join(t.copies(), "agent-$id") }
+priv fn Trial.kept_as(t: Trial, id: u64) -> str { "refs/liner/${t.id}/agent-$id" }
+priv fn Trial.in_part(t: Trial, folder: str) -> str { if t.part.is_empty() { folder.clone() } else { std.path.join(folder, t.part) } }
+/// Where the main agent works.
+pub fn Trial.lead_folder(t: Trial) -> str { t.in_part(t.tree()) }
+/// Where the person started the work.
+pub fn Trial.place(t: Trial) -> str { t.in_part(t.project) }
+
+/// What the main agent said when it last ended its turn.
+pub fn Trial.last_words(t: Trial) -> str { t.words.clone() }
+
+/// Git's settings for work that nobody watches: commits need no name or signature, and none of the person's hooks run. The
+/// only hook refuses to push.
+pub fn Trial.git_settings(t: Trial) -> str {
+    let hooks = std.path.join(t.home, "hooks").replace("\\", "\\\\").replace("\"", "\\\"")
+    "[core]\n\thooksPath = \"$hooks\"\n[user]\n\tname = Liner Code Cli\n\temail = liner-code-cli@localhost\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n"
+}
+
+/// `script` for the shell, with those settings after any that the environment has already.
+pub fn Trial.wrapped(t: Trial, script: str) -> str {
+    if !t.on { return script.clone() }
+    let out = "export LINER_PROJECT=${sh_quoted(t.place())} LINER_GIT=${sh_quoted(std.path.join(t.home, "gitconfig"))}\n"
+    out.push(r#"liner_n=${GIT_CONFIG_COUNT:-0}
+eval "export GIT_CONFIG_KEY_$liner_n=include.path GIT_CONFIG_VALUE_$liner_n=\"\$LINER_GIT\""
+export GIT_CONFIG_COUNT=$((liner_n+1))"#)
+    // A command says that it runs, so that a Liner that comes after a crash finds it.
+    let mark = "${sh_quoted(std.path.join(t.home, "running"))}/$$$$"
+    "$out\n{ true >$mark; } 2>/dev/null; trap ${sh_quoted("rm -f $mark")} EXIT\n$script"
+}
+
+/// Ends the commands that a crash left running. Its process number may have passed to something else since, so its words count.
+pub fn Trial.sweep_script(t: Trial) -> str {
+    """
+cd ${sh_quoted(std.path.join(t.home, "running"))} || exit 0
+for pid in *; do
+  ps -ww -o command= -p "$$pid" 2>/dev/null | grep -q LINER_PROJECT && kill -KILL "-$$pid"
+  rm -f "$$pid"
+done
+"""
+}
+
+priv fn Trial.add_all(t: Trial) -> str { "git -c core.excludesFile=${sh_quoted(std.path.join(t.home, "ignored"))} add -A" }
+
+/// Commits what changed in the current folder's worktree, if anything did.
+priv fn Trial.commit(t: Trial, message: str) -> str { "${t.add_all()}\ngit diff --cached --quiet || git commit -q -m ${sh_quoted(message)}" }
+
+/// The last lines of a script: a check that fails says how it ended.
+priv fn check_lines(check: str) -> str {
+    if check.is_empty() { "exit 0" } else { "sh -c ${sh_quoted(check)} && exit 0\necho \"[exit code $$?]\"\nexit $CHECK_FAILED" }
+}
+
+/// Keeps what is in every copy as a commit under `refs/liner`, and removes the copies.
+priv fn Trial.keep_copies(t: Trial) -> str {
+    """
+for copy in ${sh_quoted(t.copies())}/agent-*; do
+  [ -d "$$copy" ] || continue
+  (cd "$$copy" && { ${t.add_all()}; git commit -q -m 'Unfinished work'; git update-ref "refs/liner/${t.id}/$${copy##*/}" HEAD; }) >/dev/null 2>&1 || :
+  git worktree remove --force "$$copy" 2>/dev/null || rm -rf "$$copy"
+done
+git worktree prune
+"""
+}
+
+/// Copies the person's repository, unless that was done. Without remotes, nothing can be pushed by accident.
+pub fn Trial.clone_script(t: Trial, base: str) -> str {
+    let repo = sh_quoted(t.repo())
+    """
+set -e
+cd ${sh_quoted(t.project)}
+if [ ! -d $repo ]; then
+  rm -rf $repo.new
+  git clone -q --bare --local . $repo.new
+  git -C $repo.new remote remove origin
+  git -C $repo.new fetch -q ${sh_quoted(t.project)} 'refs/liner/${t.id}/*:refs/liner/${t.id}/*'
+  git -C $repo.new show-ref -q --verify refs/heads/${t.branch()} || git -C $repo.new branch ${t.branch()} $base
+  mv $repo.new $repo
+fi
+"""
+}
+
+/// Gives the person what was combined so far, as a branch of their repository. It never overwrites one.
+priv fn Trial.deliver(t: Trial) -> str { "git -C ${sh_quoted(t.project)} fetch -q ${sh_quoted(t.repo())} ${t.branch()}:${t.branch()} 'refs/liner/${t.id}/*:refs/liner/${t.id}/*'" }
+
+/// Saves the main agent's changes, but not a combination that was cut off halfway.
+priv fn Trial.tidy_tree(t: Trial) -> str { "if [ -n \"$$(git ls-files -u)\" ]; then git reset -q --hard; fi\n${t.commit("Changes by the main agent")}" }
+
+/// Gets `tree` ready, also after a crash, and runs the check there.
+pub fn Trial.begin_script(t: Trial) -> str {
+    let repo = sh_quoted(t.repo())
+    let tree = sh_quoted(t.tree())
+    let ready = sh_quoted(std.path.join(t.home, "ready"))
+    let ignored = sh_quoted(std.path.join(t.home, "ignored"))
+    let setup = if t.setup.is_empty() { ":" } else { "sh -c ${sh_quoted(t.setup)}" }
+    """
+${t.clone_script(t.branch())}
+cd $repo
+touch $ignored
+${t.keep_copies()}
+if [ ! -e $tree/.git ]; then rm -f $ready; git worktree add -q $tree ${t.branch()}; fi
+mkdir -p ${sh_quoted(t.lead_folder())}
+if [ ! -e $ready ]; then
+  (cd ${sh_quoted(t.lead_folder())} && $setup) || exit $SETUP_FAILED
+  cd $tree
+  # What the setup leaves, such as a link to installed packages, is not part of the work.
+  own=$$(git config --path core.excludesFile || echo "$$HOME/.config/git/ignore")
+  { cat "$$own" 2>/dev/null || :; git ls-files --others --exclude-standard --directory | sed 's,/$$,,;s,^,/,'; } >$ignored
+  touch $ready
+fi
+cd $tree
+${t.tidy_tree()}
+cd ${sh_quoted(t.lead_folder())}
+${check_lines(t.check)}
+"""
+}
+
+priv fn Trial.save_script(t: Trial) -> str { "set -e\ncd ${sh_quoted(t.tree())}\n${t.commit("Changes by the main agent")}" }
+
+priv fn Trial.copy_script(t: Trial, id: u64) -> str {
+    let copy = t.copy_of(id)
+    let setup = if t.setup.is_empty() { "" } else { "\nsh -c ${sh_quoted(t.setup)}" }
+    "set -e\ngit -C ${sh_quoted(t.tree())} worktree add -q --detach ${sh_quoted(copy)} ${t.branch()}\nmkdir -p ${sh_quoted(t.in_part(copy))}\ncd ${sh_quoted(t.in_part(copy))}$setup"
+}
+
+/// Commits an agent's work, brings in what others have finished since, and runs its check.
+priv fn Trial.try_script(t: Trial, id: u64, name: str, check: str) -> str {
+    let copy = t.copy_of(id)
+    """
+set -e
+cd ${sh_quoted(copy)}
+${t.add_all()}
+merging=$$(git rev-parse --git-path MERGE_HEAD)
+if [ -e "$$merging" ] && git diff --cached --check | grep 'leftover conflict marker'; then exit $MARKERS; fi
+if [ -e "$$merging" ] || ! git diff --cached --quiet; then git commit -q -m ${sh_quoted(name)}; fi
+if ! git merge -q --no-edit ${t.branch()} >/dev/null 2>&1; then git diff --name-only --diff-filter=U; exit $CONFLICT; fi
+cd ${sh_quoted(t.in_part(copy))}
+${check_lines(check)}
+"""
+}
+
+/// Puts an agent's work on the branch as one commit.
+priv fn Trial.combine_script(t: Trial, id: u64, name: str) -> str {
+    let copy = sh_quoted(t.copy_of(id))
+    """
+${t.save_script()}
+work=$$(git -C $copy rev-parse HEAD)
+if ! git merge --squash "$$work" >/dev/null 2>&1; then git reset -q --hard; exit $CONFLICT; fi
+git diff --cached --quiet || git commit -q -m ${sh_quoted(name)}
+git worktree remove --force $copy || :
+# The person can look at it already. A copy that waits until the end does no harm.
+${t.deliver()} 2>/dev/null || :
+"""
+}
+
+priv fn Trial.finish_script(t: Trial) -> str {
+    "${t.save_script()}\necho \"$$(git rev-parse HEAD)\"\ncd ${sh_quoted(t.lead_folder())}\n${check_lines(t.check)}"
+}
+
+priv fn Trial.put_aside_script(t: Trial, id: u64) -> str {
+    let copy = sh_quoted(t.copy_of(id))
+    "cd $copy || exit 0\n${t.commit("Unfinished work")}\ngit update-ref ${t.kept_as(id)} HEAD\ncd ${sh_quoted(t.repo())}\ngit worktree remove --force $copy"
+}
+
+/// What is left to do when nobody works any more: unfinished work is kept, and only the branch stays. With `checks`, its
+/// last lines are the check's.
+pub fn Trial.last_script(t: Trial, checks: bool) -> str {
+    let tree = sh_quoted(t.tree())
+    """
+cd ${sh_quoted(t.repo())} || exit 1
+${t.keep_copies()}
+[ -e $tree/.git ] || exit 1
+cd $tree
+${t.tidy_tree()}
+(cd ${sh_quoted(t.lead_folder())}
+${if checks { check_lines(t.check) } else { "exit 0" }}
+) </dev/null
+code=$$?
+cd ${sh_quoted(t.repo())}
+git worktree remove --force $tree
+if ${t.deliver()}; then cd ..; rm -rf repo.git; fi
+rm -f ${sh_quoted(std.path.join(t.home, "ready"))}
+exit $$code
+"""
+}
+
+/// How a script ended, and what it printed before that.
+priv fn ending_of(text: str) -> (u64, str) {
+    let at = text.len()
+    let from: u64 = 0
+    while (try text.find_from("\n[exit code ", from)) is .Ok(next) {
+        at = next
+        from = next + 1
+    }
+    if at == text.len() || !text.ends_with("]") { return (1, text.clone()) }
+    let code = std.num.parse_u64(text[at + 12..text.len() - 1]) ?? 1
+    (code, text[0..at].clone())
+}
+
+/// The end of what a check printed, where it says what went wrong.
+priv fn last_part(text: str) -> str {
+    let all = text.trim()
+    if all.len() <= SHOWN { return all.clone() }
+    let from = all.len() - SHOWN
+    while !all.is_char_boundary(from) { from += 1 }
+    "[only the end is shown]\n${all[from..all.len()]}"
+}
+
+// In the loop
+
+/// Where an agent works.
+pub fn Swarm.folder_of(s: Swarm, i: u64) -> str {
+    if !s.trial.on || i == LEAD { s.folder.clone() } else { s.trial.in_part(s.trial.copy_of(s.public_id(i))) }
+}
+
+/// Starts work that nobody watches, or goes on with it. The main agent hears `news`, and how the check goes now.
+pub fn Swarm.begin_work(mut s: Swarm, news: str) needs { std.sys.Host } {
+    s.agents[LEAD].revive()
+    s.agents[LEAD].activity = "getting ready"
+    s.trial.line.push_back(Stage.Begin { news: news.clone() })
+    s.next_in_line()
+}
+
+priv fn Swarm.run_script(mut s: Swarm, agent: u64, call: u64, script: str) {
+    let job = Job.new(agent, call, s.trial.home, s.trial.wrapped(script))
+    job.limit_ns = OWN_LIMIT_NS
+    s.jobs.push(move job)
+}
+
+/// Does the next thing in `tree`, unless something is being done there.
+priv fn Swarm.next_in_line(mut s: Swarm) {
+    if s.trial.step.is_some() { return }
+    let .Some(step) = s.trial.line.pop_front() else { return }
+    let script = match step {
+        Stage.Begin { .. } => s.trial.begin_script(),
+        Stage.Save { .. } => s.trial.save_script(),
+        Stage.Combine { agent } => s.trial.combine_script(s.public_id(agent), s.agents[agent].name),
+        Stage.Finish => s.trial.finish_script(),
+    }
+    if step is Stage.Finish { s.agents[LEAD].activity = "running the check" }
+    s.trial.step = .Some(step.clone())
+    s.run_script(LEAD, IN_TREE, script)
+}
+
+/// Gives new agents their copies, once what the main agent changed is saved.
+pub fn Swarm.make_copies(mut s: Swarm, agents: Vec<u64>, checks: Vec<str>) {
+    for at in 0..agents.len() {
+        s.trial.attempts.insert(agents[at], Attempt { check: checks[at].trim().clone() })
+        s.agents[agents[at]].activity = "getting its copy"
+    }
+    s.trial.line.push_back(Stage.Save { agents: agents.clone() })
+    s.next_in_line()
+}
+
+/// An agent has said its last words. Whether they hold is for its check to say.
+pub fn Swarm.try_out(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
+    s.agents[i].tries = 0
+    let words = s.agents[i].reply.text.clone()
+    let attempt = s.trial.attempts.lookup(i) ?? Attempt { check: "" }
+    if !attempt.check.is_empty() && words.trim().starts_with(CHECK_IS_WRONG) {
+        s.settle(i, State.Failed, words)
+        return
+    }
+    attempt.words = words
+    s.trial.attempts.insert(i, attempt.clone())
+    s.try_again(i, attempt.check)
+}
+
+priv fn Swarm.try_again(mut s: Swarm, i: u64, check: str) {
+    s.agents[i].activity = "its check runs"
+    let script = s.trial.try_script(s.public_id(i), s.agents[i].name, check)
+    s.run_script(i, TRYING, script)
+}
+
+/// Tells an agent what is wrong with its work, unless it has had enough chances.
+priv fn Swarm.send_back(mut s: Swarm, i: u64, why: str) needs { std.sys.Host, tls.Tls } {
+    let attempt = s.trial.attempts.lookup(i) ?? Attempt { check: "" }
+    attempt.fixes += 1
+    s.trial.sent_back += 1
+    let fixes = attempt.fixes
+    s.trial.attempts.insert(i, move attempt)
+    if fixes > MOST_FIXES {
+        s.settle(i, State.Failed, "It was given up after $MOST_FIXES repairs. The last time, Liner told it:\n\n$why")
+        return
+    }
+    s.tell(Note.Agent { text: "agent ${s.public_id(i)} (${s.agents[i].name}): sent back, repair $fixes" })
+    s.hear(i, why)
+    s.ready.push_back(i)
+}
+
+/// One of Liner's own commands has ended.
+pub fn Swarm.on_script(mut s: Swarm, done: Finished) needs { std.sys.Host, tls.Tls } {
+    let (code, text) = if done.result.error { ending_of(done.result.text) } else { (0u64, done.result.text.clone()) }
+    let i = done.agent
+    if done.call == IN_TREE {
+        let step = std.mem.replace<Option<Stage>>(mut s.trial.step, .None)
+        if step is .Some(was) { s.on_tree(was, code, text) }
+        s.next_in_line()
+        return
+    }
+    if done.call == PUTTING_ASIDE || s.agents[i].is_settled() { return }
+    if done.call == COPYING {
+        if code == 0 { s.ready.push_back(i) } else { s.settle(i, State.Failed, "its copy of the project could not be made: ${last_part(text)}") }
+        return
+    }
+    match code {
+        0 => {
+            s.agents[i].activity = "being combined"
+            s.trial.line.push_back(Stage.Combine { agent: i })
+            s.next_in_line()
+        },
+        CONFLICT => s.send_back(i, "Other agents have changed the same lines meanwhile. Their work is now merged into your copy, with conflict markers in these files:\n\n${text.trim()}\n\nResolve them so that both changes hold, then end again. Do not undo the others' work."),
+        MARKERS => s.send_back(i, "There are still conflict markers in your files. Resolve them, then end again:\n\n${last_part(text)}"),
+        CHECK_FAILED => {
+            let attempt = s.trial.attempts.lookup(i) ?? Attempt { check: "" }
+            s.send_back(i, "The check of your task failed. Find the cause and repair it, then end again.\n\n${attempt.check}\n\nIt printed:\n\n${last_part(text)}")
+        },
+        _ => s.settle(i, State.Failed, "its work could not be checked: ${last_part(done.result.text)}"),
+    }
+}
+
+/// Something in `tree` has ended.
+priv fn Swarm.on_tree(mut s: Swarm, step: Stage, code: u64, text: str) needs { std.sys.Host, tls.Tls } {
+    if s.agents[LEAD].is_settled() { return }
+    match step {
+        Stage.Begin { news } => {
+            if code != 0 && code != CHECK_FAILED {
+                s.settle(LEAD, State.Failed, "${if code == SETUP_FAILED { "the setup failed" } else { "the copy of the project could not be made ready" }}: ${last_part(text)}")
+                return
+            }
+            let state = if s.trial.check.is_empty() { "" } else if code == 0 { "\n\nThe check passes already, so it can't show whether the goal is met. Make sure of that yourself." } else { "\n\nThe check fails now. It printed:\n\n${last_part(text)}" }
+            s.hear(LEAD, "$news$state")
+            s.ready.push_back(LEAD)
+        },
+        Stage.Save { agents } => {
+            for i in agents {
+                if s.agents[i].is_settled() { continue }
+                if code == 0 { s.run_script(i, COPYING, s.trial.copy_script(s.public_id(i))) } else { s.settle(i, State.Failed, "the main agent's changes could not be saved: ${last_part(text)}") }
+            }
+        },
+        Stage.Combine { agent: i } => {
+            if s.agents[i].is_settled() { return }
+            let attempt = s.trial.attempts.lookup(i) ?? Attempt { check: "" }
+            if code == 0 {
+                s.trial.combined += 1
+                s.settle(i, State.Done, attempt.words)
+            } else if code == CONFLICT {
+                // Somebody else's work came in between. The next try brings it into the copy.
+                s.try_again(i, attempt.check)
+            } else { s.settle(i, State.Failed, "its work could not be combined: ${last_part(text)}") }
+        },
+        Stage.Finish => {
+            if code == 0 {
+                s.trial.passed = !s.trial.check.is_empty()
+                s.settle(LEAD, State.Done, s.trial.words.clone())
+                return
+            }
+            let lines = text.trim().split("\n")
+            let head = lines[0].clone()
+            s.trial.idle = if head == s.trial.head { s.trial.idle + 1 } else { 1 }
+            s.trial.head = head
+            if code != CHECK_FAILED || s.trial.idle >= MOST_IDLE {
+                s.agents[LEAD].cause = "stuck"
+                s.settle(LEAD, State.Failed, if code == CHECK_FAILED { "the check still fails, and the main agent ended $MOST_IDLE times without changing anything" } else { last_part(text) })
+                return
+            }
+            s.tell(Note.Did { text: "the check of the whole work failed, so it goes on" })
+            s.hear(LEAD, "The check of the whole work failed, so you are not done. Go on until it passes.\n\n${s.trial.check}\n\nIt printed:\n\n${last_part(std.text.join(lines.slice(1, lines.len()), "\n"))}")
+            s.ready.push_back(LEAD)
+        },
+    }
+}
+
+/// The main agent has said its last words. It goes on if its agents still work, or if the check fails.
+pub fn Swarm.lead_ended(mut s: Swarm) needs { std.sys.Host } {
+    s.agents[LEAD].tries = 0
+    s.trial.words = s.agents[LEAD].reply.text.clone()
+    s.trial.rests = true
+    s.agents[LEAD].activity = "waiting for agents"
+    s.wake_lead()
+}
+
+/// Goes on with a main agent that ended before its agents, once they have ended too.
+pub fn Swarm.wake_lead(mut s: Swarm) needs { std.sys.Host } {
+    if !s.trial.rests { return }
+    let unseen: Vec<u64> = []
+    for i in 1..s.agents.len() {
+        if !s.agents[i].is_settled() { return }
+        if !s.agents[i].reported { unseen.push(i) }
+    }
+    s.trial.rests = false
+    if unseen.is_empty() {
+        s.trial.line.push_back(Stage.Finish)
+        s.next_in_line()
+        return
+    }
+    s.hear(LEAD, "Your agents have ended.\n\n${s.replies(unseen)}")
+    s.ready.push_back(LEAD)
+}
+
+/// Keeps what an agent leaves unfinished, and says where.
+pub fn Swarm.put_aside(mut s: Swarm, i: u64) {
+    let id = s.public_id(i)
+    s.agents[i].outcome.push("\n\nNothing of it was combined. What it had changed is kept as the commit ${s.trial.kept_as(id)}.")
+    s.run_script(LEAD, PUTTING_ASIDE, s.trial.put_aside_script(id))
+}
+
+/// Whether the service has not answered for a while.
+pub fn Swarm.is_cut_off(s: Swarm) -> bool { s.agents.any { a => a.tries >= 3 && a.status != 200 && !a.is_settled() } }
