@@ -19,6 +19,8 @@ pub struct Settings {
     pub compact_at: u64 = 150_000,
     /// Services the person described. One with the name of a built-in service replaces it.
     pub own: Vec<Provider> = [],
+    /// What models cost that Liner has no price for.
+    pub prices: Vec<(str, Price)> = [],
 }
 
 /// `~/.liner-code-cli`, or `LINER_CODE_CLI_HOME`.
@@ -81,6 +83,17 @@ pub fn settings_from(text: str) -> Settings fails { std.json.Bad, Stop } {
             })
         }
     }
+    let prices: Vec<(str, Price)> = []
+    if root.opt_field("prices")? is .Some(found) {
+        let all = found
+        while all.next_field()? is .Some(field) {
+            let parts: Vec<f64> = []
+            let listed = field.value
+            while listed.next_elem()? is .Some(part) { parts.push(part.as_f64()?) }
+            if parts.len() != 3 { fail Stop { why: "a price is three numbers: dollars for a million tokens of input, cached input and output" } }
+            prices.push((std.bytes.to_str(field.key_raw) ?? "", Price { input: parts[0], cached: parts[1], output: parts[2] }))
+        }
+    }
     Settings {
         provider: root.str_or("provider", "")?,
         model: root.str_or("model", "")?,
@@ -92,6 +105,7 @@ pub fn settings_from(text: str) -> Settings fails { std.json.Bad, Stop } {
         max_turns: root.u64_or("max_turns", usual.max_turns)?,
         compact_at: root.u64_or("compact_at", usual.compact_at)?,
         own,
+        prices,
     }
 }
 

@@ -6,7 +6,7 @@ priv const READ_CHUNK: u64 = 16_384
 priv const SECOND_NS: u64 = 1_000_000_000
 priv const MAX_TRIES: u64 = 8
 priv const MAX_WAIT_NS: u64 = 60_000_000_000
-priv const LEAD: u64 = 0
+pub const LEAD: u64 = 0
 /// Stands for the person in the command queue.
 priv const PERSON: u64 = std.u64.MAX
 /// How long searches may run before the loop looks at everything else.
@@ -82,6 +82,10 @@ pub linear struct Swarm {
     /// Where agents work, with every link resolved.
     pub folder: str,
     pub guard: Guard,
+    /// Set when nobody watches this work.
+    pub trial: Trial,
+    /// The part of `usage` that is not the main agent's.
+    pub agents_usage: Usage,
     /// What waits for the person, oldest first.
     pub questions: Vec<Question>,
     priv asked: u64,
@@ -101,10 +105,11 @@ pub linear struct Swarm {
     /// Which agent each reactor slot works for.
     priv owners: Map<u32, u64>,
     priv pool: CommandPool,
-    priv jobs: Vec<Job>,
+    pub jobs: Vec<Job>,
     pub mcp: Connections,
     priv door: Door,
-    priv ready: std.VecDeque<u64>,
+    /// Agents whose next request is due.
+    pub ready: std.VecDeque<u64>,
     priv naps: Vec<Nap>,
     /// Agents whose reply gathers, with the slot and generation of their request, the first due first.
     priv gathering: std.VecDeque<(u64, http.ReactorTicket)>,
@@ -148,6 +153,8 @@ pub fn Swarm.open(move start: Start, endpoint: Endpoint, limits: Limits, rule: R
     let s = Swarm {
         agents: [],
         usage: Usage {},
+        trial: Trial {},
+        agents_usage: Usage {},
         speed: Speed {},
         disk: Disk {},
         peak_requests: 0,
@@ -224,7 +231,7 @@ pub fn Swarm.begin(mut s: Swarm, move start: Start, endpoint: Endpoint) needs { 
     s.agents[LEAD].state = State.Done
 }
 
-priv fn Swarm.tell(mut s: Swarm, move note: Note) { s.notes.push(move note) }
+pub fn Swarm.tell(mut s: Swarm, move note: Note) { s.notes.push(move note) }
 
 pub fn Swarm.take_notes(mut s: Swarm) -> Vec<Note> {
     if !s.session.trouble.is_empty() {
@@ -411,7 +418,7 @@ pub fn Swarm.close(move s: Swarm) needs { std.sys.Host, tls.Tls } {
 }
 
 /// The id people and the model see. Only the main agent's is 0.
-priv fn Swarm.public_id(s: Swarm, i: u64) -> u64 { if i == LEAD { 0 } else { s.first_id + i - 1 } }
+pub fn Swarm.public_id(s: Swarm, i: u64) -> u64 { if i == LEAD { 0 } else { s.first_id + i - 1 } }
 
 priv fn Swarm.index_of(s: Swarm, id: u64) -> Option<u64> {
     if id < s.first_id || id - s.first_id + 1 >= s.agents.len() { .None } else { .Some(id - s.first_id + 1) }
@@ -431,7 +438,7 @@ priv fn Swarm.record(mut s: Swarm, i: u64, message: str) needs { std.sys.Host } 
 }
 
 /// Gives an agent a message from whoever it works for.
-priv fn Swarm.hear(mut s: Swarm, i: u64, text: str) needs { std.sys.Host } {
+pub fn Swarm.hear(mut s: Swarm, i: u64, text: str) needs { std.sys.Host } {
     s.agents[i].said.push(text.clone())
     s.record(i, user_message(text))
 }
@@ -452,6 +459,10 @@ pub fn Swarm.step(mut s: Swarm, max_wait_ns: u64) needs { std.sys.Host, tls.Tls,
     for done in s.pool.collect() {
         if done.agent == PERSON {
             s.finish_own(done)
+            continue
+        }
+        if done.call > OWN_CALLS {
+            s.on_script(done)
             continue
         }
         s.give(done.agent, done.call, done.result, done.result.text)
@@ -517,7 +528,8 @@ priv fn Swarm.ask(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
     // An agent that was stopped and told to go on can be in the queue twice.
     if s.agents[i].is_settled() || s.agents[i].ticket.is_some() { return }
     if s.agents[i].tries == 0 {
-        if s.agents[i].turns >= s.limits.max_turns {
+        // The main agent of work that nobody watches is held by its limits on money and time.
+        if s.agents[i].turns >= s.limits.max_turns && !(s.trial.on && i == LEAD) {
             s.agents[i].cause = "max_turns"
             s.settle(i, State.Failed, "it used all ${s.limits.max_turns} turns")
             return
@@ -668,6 +680,11 @@ priv fn Swarm.finish_reply(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, 
     s.usage.input += s.agents[i].reply.usage.input
     s.usage.cached += s.agents[i].reply.usage.cached
     s.usage.output += s.agents[i].reply.usage.output
+    if i != LEAD {
+        s.agents_usage.input += s.agents[i].reply.usage.input
+        s.agents_usage.cached += s.agents[i].reply.usage.cached
+        s.agents_usage.output += s.agents[i].reply.usage.output
+    }
     if s.agents[i].compacting {
         match s.agents[i].ending() {
             Ending.Retry { why } => s.retry(i, why),
@@ -690,6 +707,10 @@ priv fn Swarm.finish_reply(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, 
                 s.agents[i].tries = 0
                 s.send_pending()
                 s.ready.push_back(i)
+                return
+            }
+            if s.trial.on {
+                if i == LEAD { s.lead_ended() } else { s.try_out(i) }
                 return
             }
             let last = s.agents[i].reply.text.clone()
@@ -729,11 +750,12 @@ priv fn Swarm.compact(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
 priv fn Swarm.retry(mut s: Swarm, i: u64, why: str) needs { std.sys.Host, tls.Tls } {
     s.agents[i].tries += 1
     let tries = s.agents[i].tries
-    if tries > MAX_TRIES {
+    // When nobody watches, it waits as long as the service is away.
+    if tries > MAX_TRIES && (!s.trial.on || s.agents[i].status == 200) {
         s.settle(i, State.Failed, "$why (after $MAX_TRIES retries)")
         return
     }
-    let doubled = std.num.min(SECOND_NS << (tries - 1), MAX_WAIT_NS)
+    let doubled = std.num.min(SECOND_NS << std.num.min(tries - 1, 10), MAX_WAIT_NS)
     // Different pauses keep many agents from coming back at the same moment.
     let pause = doubled / 2 + s.jitter.below(doubled / 2)
     let now = std.sys.Clock.now()
@@ -749,7 +771,7 @@ priv fn Swarm.retry(mut s: Swarm, i: u64, why: str) needs { std.sys.Host, tls.Tl
 }
 
 /// Ends an agent's work and tells whoever waits for it. The main agent takes the others with it.
-priv fn Swarm.settle(mut s: Swarm, i: u64, state: State, outcome: str) needs { std.sys.Host, tls.Tls } {
+pub fn Swarm.settle(mut s: Swarm, i: u64, state: State, outcome: str) needs { std.sys.Host, tls.Tls } {
     s.agents[i].settle(state, outcome)
     if i == LEAD {
         if state == State.Failed { s.tell(Note.Trouble { text: outcome.clone() }) }
@@ -760,7 +782,9 @@ priv fn Swarm.settle(mut s: Swarm, i: u64, state: State, outcome: str) needs { s
     // The session file still has it.
     s.agents[i].history = std.bytes.Bytes.new()
     s.tell(Note.Agent { text: "agent ${s.agents[i].id} (${s.agents[i].name}): ${state_name(state)}" })
+    if s.trial.on && state != State.Done { s.put_aside(i) }
     s.answer_waits()
+    if s.trial.on { s.wake_lead() }
 }
 
 /// Takes back an agent's request, commands and pauses.
@@ -803,7 +827,7 @@ priv fn Swarm.answer_door(mut s: Swarm, request: str) needs { std.sys.Host, tls.
         let a = s.agents[i]
         agents.push(AgentInfo { id: a.id, state: state_name(a.state), turns: a.turns, name: a.name.clone(), activity: a.activity.clone() })
     }
-    s.door.reply(list_text(s.folder, agents))
+    s.door.reply(list_text(if s.trial.on { s.trial.place() } else { s.folder.clone() }, agents))
 }
 
 /// What an agent said last, or `None` if there is no such agent.
@@ -829,6 +853,7 @@ pub fn state_name(state: State) -> str {
 
 /// Runs the tools of a finished reply. Commands and waits answer later, the rest at once.
 priv fn Swarm.act(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Libc } {
+    let folder = s.folder_of(i)
     s.agents[i].expect_results()
     let calls = s.agents[i].reply.calls.clone()
     for at in 0..calls.len() {
@@ -840,10 +865,10 @@ priv fn Swarm.act(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Li
             continue
         }
         if !s.guard.allows(tool) {
-            if s.guard.rule == Rule.Refuse {
+            if s.guard.rule == Rule.Refuse || !s.guard.attended {
                 s.refused += 1
                 s.tell(Note.Trouble { text: "refused: ${headline(tool)}" })
-                s.give(i, at, failed(NOT_ALLOWED), "")
+                s.give(i, at, failed(if s.guard.rule == Rule.Alone { NOT_ALONE } else if s.guard.rule == Rule.Allow { NOT_UNSEEN } else { NOT_ALLOWED }), "")
             } else {
                 s.asked += 1
                 s.questions.push(Question { number: s.asked, agent: i, call: at, tool: tool.clone() })
@@ -853,11 +878,11 @@ priv fn Swarm.act(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Li
         }
         let result: ToolResult = match tool {
             Tool.Bash { command } => {
-                s.jobs.push(Job.new(i, at, s.folder, command))
+                s.jobs.push(Job.new(i, at, folder, s.trial.wrapped(command)))
                 continue
             },
             Tool.Search { pattern, path, glob, any_case, limit } => {
-                match (try Search.new(i, at, s.folder, path, pattern, glob, any_case, limit)) {
+                match (try Search.new(i, at, folder, path, pattern, glob, any_case, limit)) {
                     .Ok(search) => {
                         s.searches.push(move search)
                         continue
@@ -865,9 +890,9 @@ priv fn Swarm.act(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Li
                     .Err(e) => failed(e.why),
                 }
             },
-            Tool.Read { path, offset, limit } => read_file(mut s.disk, s.folder, path, offset, limit),
-            Tool.Write { path, content } => write_file(mut s.disk, s.folder, path, content),
-            Tool.Edit { path, changes } => edit_file(mut s.disk, s.folder, path, changes),
+            Tool.Read { path, offset, limit } => read_file(mut s.disk, folder, path, offset, limit),
+            Tool.Write { path, content } => write_file(mut s.disk, folder, path, content),
+            Tool.Edit { path, changes } => edit_file(mut s.disk, folder, path, changes),
             Tool.Bad { why } => failed(why),
             _ if i != LEAD => failed("only the main agent has ${calls[at].name}"),
             Tool.StartAgents { tasks } => s.start_agents(tasks),
@@ -1008,12 +1033,24 @@ priv fn Swarm.start_agents(mut s: Swarm, tasks: Vec<Task>) -> ToolResult needs {
     }
     s.door.open()
     let text = "Started:"
+    let first = s.agents.len()
+    let checks: Vec<str> = []
     for task in tasks {
         let i = s.add_agent(first_line(task.name))
         s.session.agent_started(s.public_id(i), s.agents[i].name)
-        s.hear(i, task.task)
-        s.ready.push_back(i)
+        checks.push(task.check.clone())
+        if s.trial.on {
+            s.hear(i, if task.check.trim().is_empty() { task.task.clone() } else { "${task.task}\n\nThe check of this task, which has to pass:\n\n${task.check.trim()}" })
+        } else {
+            s.hear(i, task.task)
+            s.ready.push_back(i)
+        }
         text.push("\n${s.public_id(i)}: ${s.agents[i].name}")
+    }
+    if s.trial.on {
+        let new: Vec<u64> = []
+        for i in first..s.agents.len() { new.push(i) }
+        s.make_copies(new, checks)
     }
     ToolResult { text }
 }
@@ -1062,7 +1099,7 @@ priv fn Swarm.answer_waits(mut s: Swarm) needs { std.sys.Host } {
 }
 
 /// The last words of `ids`, sharing `MAX_OUTPUT` between them.
-priv fn Swarm.replies(mut s: Swarm, ids: Vec<u64>) -> str {
+pub fn Swarm.replies(mut s: Swarm, ids: Vec<u64>) -> str {
     let share = MAX_OUTPUT / std.num.max(ids.len(), 1)
     let text = ""
     for i in ids {

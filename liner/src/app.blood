@@ -173,7 +173,11 @@ priv fn App.show_question(mut a: App, s: Swarm) needs { std.sys.Clock } {
     let agent = s.agents[q.agent].clone()
     let who = if q.agent == 0 { "The main agent" } else { "Agent ${agent.id} (${agent.name})" }
     match q.tool {
-        Tool.Bash { command } => a.question.ask("$who wants to run:", command),
+        Tool.Bash { command } => a.question.ask(match harm_in(command) {
+            Harm.Shared => "$who wants to overwrite or delete something that others see:",
+            Harm.OwnWork => "$who wants to throw work away:",
+            _ => "$who wants to run:",
+        }, command),
         Tool.Write { path, content } => a.question.ask("$who wants to write a file outside this folder, or one of Git's:", "$path\n\n$content"),
         Tool.Edit { path, changes } => {
             let detail = path.clone()
@@ -190,11 +194,14 @@ priv fn App.show_question(mut a: App, s: Swarm) needs { std.sys.Clock } {
 priv fn answers(q: Question) -> Vec<(Answer, Item)> {
     let out: Vec<(Answer, Item)> = [(Answer.Yes, item("Yes", "just this once"))]
     if q.tool is Tool.Bash { command } {
-        if programs_of(command) is .Some(programs) {
+        let harm = harm_in(command)
+        // A yes to everything does not cover what others would suffer from, and a yes to git does not cover lost work either.
+        if harm == Harm.Shared { return [(Answer.Yes, item("Yes", "just this once")), (Answer.No, item("No", "the agent goes on without it"))] }
+        if harm != Harm.OwnWork && programs_of(command) is .Some(programs) {
             out.push((Answer.YesToPrograms, item("Yes to ${std.text.join(programs, ", ")}", "don't ask about ${if programs.len() == 1 { "it" } else { "them" }} again until you quit")))
         }
     }
-    out.push((Answer.YesToAll, item("Yes to everything", "stop asking until you quit")))
+    out.push((Answer.YesToAll, item("Yes to everything", "stop asking until you quit, but for forced pushes and the like")))
     out.push((Answer.No, item("No", "the agent goes on without it")))
     out
 }

@@ -1,0 +1,600 @@
+/// `liner-code work`: a goal that Liner pursues by itself, for hours, on a computer that nobody watches.
+///
+/// Everything about one piece of work is in `~/.liner-code-cli/work/<id>`. `plan.json` is what the person asked for, and
+/// `progress.json` how far it is. A program in the background does the work and starts again if it dies.
+namespace liner
+
+priv const TICK_NS: u64 = 200_000_000
+priv const SAVE_NS: u64 = 2_000_000_000
+/// How often it looks up the service's address again while there is no answer.
+priv const LOOKUP_NS: u64 = 60_000_000_000
+priv const LAST_CHECK_NS: u64 = 3_600_000_000_000
+priv const NS: i64 = 1_000_000_000
+
+/// What the person asked for. Nothing here changes later but the limits.
+@derive(std.Json)
+pub struct Plan {
+    pub id: str,
+    pub goal: str,
+    pub check: str,
+    pub setup: str,
+    /// The top folder of the repository, and the folder in it where the work was started.
+    pub project: str,
+    pub part: str,
+    /// The commit that it began with.
+    pub base: str,
+    pub provider: str,
+    pub model: str,
+    pub agent_model: str,
+    pub effort: str,
+    pub base_url: str,
+    pub ca_file: str,
+    /// In dollars, or 0 for no such limit.
+    pub budget: f64,
+    pub max_tokens: u64,
+    pub hours: f64,
+    /// When it has to end, in seconds since 1970.
+    pub until_s: i64,
+    pub max_agents: u64,
+    pub max_commands: u64,
+    pub max_turns: u64,
+    pub compact_at: u64,
+    /// Where its commands find programs. A computer that has just started knows fewer places.
+    pub search_path: str,
+}
+
+@derive(std.Json)
+pub struct TaskLine {
+    pub id: u64,
+    pub name: str,
+    pub state: str,
+    pub doing: str,
+}
+
+/// How far it is.
+@derive(std.Json)
+pub struct Progress {
+    /// `working`, or how it ended: `done`, `stopped`, `limit` or `failed`.
+    pub state: str,
+    pub why: str,
+    /// Whether the check passes at the end: `yes`, `no`, or empty when nobody knows.
+    pub passes: str,
+    /// Where the result is, if it could not be put into the person's repository.
+    pub kept: str,
+    pub session: str,
+    pub input: u64,
+    pub cached: u64,
+    pub output: u64,
+    pub cost: f64,
+    pub combined: u64,
+    pub sent_back: u64,
+    pub starts: u64,
+    pub started_s: i64,
+    pub updated_s: i64,
+    pub doing: str,
+    /// The main agent's last words.
+    pub words: str,
+    pub tasks: Vec<TaskLine>,
+}
+
+/// Dollars for a million tokens.
+@derive(Copy)
+pub struct Price {
+    pub input: f64,
+    pub cached: f64,
+    pub output: f64,
+}
+
+/// What the command line says about new work.
+pub struct WorkArgs {
+    pub check: str,
+    pub setup: str,
+    pub budget: str,
+    pub max_tokens: u64,
+    pub hours: str,
+    pub ca_file: str,
+}
+
+/// From docs.fireworks.ai/serverless/pricing on 2026-12-31. Other prices belong in `settings.json`.
+pub fn price_of(settings: Settings, model: str) -> Option<Price> {
+    for (name, price) in settings.prices { if name == model { return .Some(price) } }
+    match model {
+        "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast" => .Some(Price { input: 0.375, cached: 0.0075, output: 1.5 }),
+        "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast" => .Some(Price { input: 1.2, cached: 0.024, output: 4.8 }),
+        "accounts/fireworks/models/deepseek-v4p1-flash-1017" => .Some(Price { input: 0.3, cached: 0.006, output: 1.2 }),
+        _ => .None,
+    }
+}
+
+pub fn cost_of(usage: Usage, price: Price) -> f64 {
+    (usage.input.to_f64() * price.input + usage.cached.to_f64() * price.cached + usage.output.to_f64() * price.output) / 1000000.0
+}
+
+pub fn dollars(amount: f64) -> str {
+    let cents = (amount * 100.0 + 0.5).to_u64()
+    "$$${cents / 100}.${if cents % 100 < 10 { "0" } else { "" }}${cents % 100}"
+}
+
+priv fn work_home() -> str needs { std.sys.Env } { std.path.join(home_folder(), "work") }
+priv fn home_of(id: str) -> str needs { std.sys.Env } { std.path.join(work_home(), id) }
+priv fn now_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / NS }
+
+priv fn trial_of(plan: Plan) -> Trial needs { std.sys.Env } {
+    Trial { on: true, id: plan.id.clone(), home: home_of(plan.id), project: plan.project.clone(), part: plan.part.clone(), check: plan.check.clone(), setup: plan.setup.clone() }
+}
+
+priv fn load_plan(id: str) -> Plan needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    try { std.json.decode<Plan>(std.sys.Fs.read_text(std.path.join(home_of(id), "plan.json"))?)? } catch { _ => fail Stop { why: "there is no work $id" } }
+}
+
+priv fn load_progress(id: str) -> Progress needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    try { std.json.decode<Progress>(std.sys.Fs.read_text(std.path.join(home_of(id), "progress.json"))?)? } catch { _ => fail Stop { why: "could not read how far work $id is" } }
+}
+
+priv fn save_as(id: str, name: str, text: str) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Stop } {
+    let path = std.path.join(home_of(id), name)
+    save(path, text, 384) catch { e => fail Stop { why: "could not save $path: $e" } }
+}
+
+/// Whether these words are for `liner-code work`, and not a message. A goal is one word for the shell, in quotes, so
+/// that a message can still begin with "work".
+pub fn is_work_command(words: Vec<str>) -> bool {
+    if words.is_empty() || words[0] != "work" { return false }
+    words.len() <= 2 || (words.len() == 3 && (words[1] == "run" || words[1] == "status" || words[1] == "stop" || words[1] == "resume"))
+}
+
+/// Every piece of work, the newest last.
+priv fn all_work() -> Vec<(Plan, Progress)> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<(Plan, Progress)> = []
+    for entry in std.sys.Fs.list(work_home()) ?? [] {
+        let plan: Option<Plan> = try load_plan(entry.name)
+        let progress: Option<Progress> = try load_progress(entry.name)
+        if plan is .Some(p) { if progress is .Some(q) { out.push((p.clone(), q.clone())) } }
+    }
+    out.sort_by_key { pair => pair.1.started_s }
+    out
+}
+
+/// The work that `id` names, or the newest that was started in this folder.
+priv fn chosen(id: str, folder: str) -> (Plan, Progress) needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    if !id.is_empty() {
+        if id.contains("/") { fail Stop { why: "there is no work $id" } }
+        return (load_plan(id)?, load_progress(id)?)
+    }
+    let all = all_work()
+    let found: Option<(Plan, Progress)> = .None
+    for pair in all { if std.path.join(pair.0.project, pair.0.part) == folder || pair.0.project == folder { found = .Some(pair.clone()) } }
+    found ?? fail Stop { why: "no work was started in this folder: liner-code work \"the goal\" --check \"the tests\" --budget 2" }
+}
+
+/// Whether a program is at it.
+priv fn is_running(id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let got: Result<Option<std.sys.Fs.Lock>, std.sys.IoError> = try std.sys.Fs.try_lock_path(std.path.join(home_of(id), "run"))
+    let .Ok(maybe) = move got else { return false }
+    let .Some(lock) = move maybe else { return true }
+    std.sys.Fs.Lock.release(move lock)
+    false
+}
+
+/// Runs a short command of Git and returns what it printed.
+priv fn git(folder: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Stop } {
+    let command = std.sys.command("git")
+    command.args = args.clone()
+    command.cwd = folder.clone()
+    let out = std.sys.Process.run_status(command) catch { _ => fail Stop { why: "could not run git, which this needs" } }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) { fail Stop { why: "git ${std.text.join(args, " ")}: ${out.stderr.trim()}" } }
+    out.stdout.trim().clone()
+}
+
+priv fn amount(text: str, name: str) -> f64 fails { Stop } {
+    if text.is_empty() { return 0.0 }
+    let value: f64 = std.num.parse_f64(text) catch { _ => fail Stop { why: "$name must be a number, such as 2 or 0.5" } }
+    if !(value > 0.0 && value < 1000000.0) { fail Stop { why: "$name must be more than 0" } }
+    value
+}
+
+/// Whether these words of `liner-code work` are about work that has started.
+pub fn is_about_work(words: Vec<str>) -> bool { words.len() == 1 || words[1] == "status" || words[1] == "stop" || words[1] == "resume" }
+
+/// `liner-code work status`, `stop` and `resume`.
+pub fn tend_work(words: Vec<str>, args: WorkArgs, folder: str) -> u8 needs { std.sys.Host, std.os.Libc } fails { Stop } {
+    let what = if words.len() > 1 { words[1].clone() } else { "status" }
+    let id = if words.len() > 2 { words[2].clone() } else { "" }
+    match what {
+        "status" => {
+            let (plan, progress) = chosen(id, folder)?
+            print_work(status_text(plan, progress, is_running(plan.id), now_s()))
+        },
+        "stop" => {
+            let (plan, _) = chosen(id, folder)?
+            if !is_running(plan.id) { fail Stop { why: "work ${plan.id} is not running" } }
+            save_as(plan.id, "stop", "")?
+            print_work("Work ${plan.id} stops, keeps what it has combined and checks it once more.\n")
+        },
+        _ => {
+            // Without a name, this is for a computer that has just started: everything that was cut off goes on.
+            if id.is_empty() {
+                let count: u64 = 0
+                for (plan, progress) in all_work() {
+                    if progress.state != "working" || is_running(plan.id) { continue }
+                    launch(plan)?
+                    count += 1
+                }
+                print_work(if count == 0 { "No work was cut off. To go on with work that ended, name it: liner-code work resume ID\n" } else { "$count ${if count == 1 { "piece" } else { "pieces" }} of work go on.\n" })
+                return 0
+            }
+            let (plan, progress) = chosen(id, folder)?
+            if is_running(plan.id) { fail Stop { why: "work ${plan.id} is running already" } }
+            let more = amount(args.budget, "--budget")?
+            // New limits count from here on.
+            if more > 0.0 { plan.budget = progress.cost + more }
+            if args.max_tokens > 0 { plan.max_tokens = progress.input + progress.cached + progress.output + args.max_tokens }
+            let hours = amount(args.hours, "--hours")?
+            if hours > 0.0 { plan.hours = hours }
+            if over_limit(plan, progress) is .Some(why) { fail Stop { why: "$why; say how much more it may use, such as --budget 1" } }
+            plan.until_s = now_s() + (plan.hours * 3600.0).to_i64()
+            save_as(plan.id, "plan.json", std.json.encode(plan))?
+            progress.state = "working"
+            save_as(plan.id, "progress.json", std.json.encode(progress))?
+            launch(plan)?
+            print_work("Work ${plan.id} goes on. See how it is doing with: liner-code work status\n")
+        },
+    }
+    0
+}
+
+priv fn print_work(text: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    terminal.push_sanitized(mut out, text, true)
+    let _ = try std.sys.Stdio.write_out(out.view_of())
+}
+
+/// `liner-code work` with a goal.
+pub fn start_work(goal: str, args: WorkArgs, settings: Settings, provider: Provider, choice: Choice, limits: Limits, folder: str) -> u8
+    needs { std.sys.Host, http.HostLookup, std.os.Libc } fails { Stop }
+{
+    if goal.trim().is_empty() { fail Stop { why: "the goal is empty" } }
+    let budget = amount(args.budget, "--budget")?
+    let hours = amount(args.hours, "--hours")?
+    if budget == 0.0 && args.max_tokens == 0 { fail Stop { why: "say how much it may spend: --budget 2 for 2 dollars, or --max-tokens 20000000" } }
+    if budget > 0.0 {
+        for model in [choice.model.clone(), choice.agent_model.clone()] {
+            if price_of(settings, model).is_none() { fail Stop { why: "the price of $model is not known, so --budget can't work: add it to \"prices\" in settings.json, or use --max-tokens" } }
+        }
+    }
+    let endpoint = connect(provider)?
+    if !endpoint.trouble.is_empty() { fail Stop { why: if endpoint.key.is_empty() && !provider.key_name.is_empty() { "${endpoint.trouble}: open the chat and type /login" } else { endpoint.trouble.clone() } } }
+    let project = git(folder, ["rev-parse", "--show-toplevel"])?
+    let base = git(folder, ["rev-parse", "--verify", "HEAD"]) catch { _ => fail Stop { why: "this repository has no commit yet, and the work begins with the last one" } }
+    let part = std.text.strip_prefix(folder, "$project/") ?? ""
+    let long = (std.Uuid.v7() catch { _ => fail Stop { why: "could not make an id" } }).text()
+    let id = long[long.len() - 6..long.len()].clone()
+    let now = now_s()
+    let plan = Plan {
+        id: id.clone(), goal: goal.trim().clone(), check: args.check.trim().clone(), setup: args.setup.trim().clone(), project: project.clone(), part, base,
+        provider: provider.name.clone(), model: choice.model.clone(), agent_model: choice.agent_model.clone(), effort: choice.effort.clone(), base_url: provider.url.clone(), ca_file: args.ca_file.clone(),
+        budget, max_tokens: args.max_tokens, hours: if hours > 0.0 { hours } else { 8.0 }, until_s: now,
+        max_agents: limits.max_agents, max_commands: limits.max_commands, max_turns: limits.max_turns, compact_at: limits.compact_at,
+        search_path: std.sys.Env.var("PATH") ?? "",
+    }
+    plan.until_s = now + (plan.hours * 3600.0).to_i64()
+    let progress = Progress { state: "working", why: "", passes: "", kept: "", session: "", input: 0, cached: 0, output: 0, cost: 0.0, combined: 0, sent_back: 0, starts: 0, started_s: now, updated_s: now, doing: "getting ready", words: "", tasks: [] }
+    let home = home_of(id)
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(home, "hooks"))?
+        std.sys.Fs.make_dir_all(std.path.join(home, "copies"))?
+        std.sys.Fs.make_dir_all(std.path.join(home, "running"))?
+        save(std.path.join(home, "hooks/pre-push"), "#!/bin/sh\necho 'Liner Code Cli does not push while nobody watches.' >&2\nexit 1\n", 448)?
+        save(std.path.join(home, "gitconfig"), trial_of(plan).git_settings(), 384)?
+    } catch { e => fail Stop { why: "could not write to $home: $e" } }
+    save_as(id, "plan.json", std.json.encode(plan))?
+    save_as(id, "progress.json", std.json.encode(progress))?
+    let trial = trial_of(plan)
+    let made = std.sys.Process.run_status(std.sys.shell_command(trial.wrapped(trial.clone_script(plan.base)))) catch { _ => fail Stop { why: "could not run git, which this needs" } }
+    if !(made.status is std.sys.Exit.Code { code: 0 }) { fail Stop { why: "could not copy the repository: ${made.stderr.trim()}" } }
+    let unsaved = !git(project, ["status", "--porcelain"])?.is_empty()
+    launch(plan)?
+    let out = "Work $id has started, and its result will be the branch liner/$id. You can close this terminal.\n\n"
+    out.push("  liner-code work status   how it is doing, and the report at the end\n  liner-code agents        what each agent does now\n  liner-code work stop     end it early\n\n")
+    out.push("It ends once ${if plan.check.is_empty() { "the main agent says so, since there is no --check" } else { "this passes: ${plan.check}" }}\n")
+    out.push("It stops at ${limits_text(plan)}.\n")
+    out.push("Agents run any command with your user's rights, so use a computer or a user account that is set aside for this.\n")
+    if unsaved { out.push("It begins with your last commit. Changes that you have not committed are not part of it.\n") }
+    print_work(out)
+    0
+}
+
+priv fn hours_text(hours: f64) -> str {
+    if hours * 3600.0 < 59.5 { return "${(hours * 3600.0 + 0.5).to_u64()} s" }
+    let minutes = (hours * 60.0 + 0.5).to_u64()
+    if minutes < 60 { "$minutes min" } else if minutes % 60 == 0 { "${minutes / 60} h" } else { "${minutes / 60} h ${minutes % 60} min" }
+}
+
+priv fn limits_text(plan: Plan) -> str {
+    let out: Vec<str> = []
+    if plan.budget > 0.0 { out.push(dollars(plan.budget)) }
+    if plan.max_tokens > 0 { out.push("${plan.max_tokens} tokens") }
+    out.push(hours_text(plan.hours))
+    std.text.join(out, " or ")
+}
+
+/// Which limit is reached, if any.
+pub fn over_limit(plan: Plan, progress: Progress) -> Option<str> {
+    if plan.budget > 0.0 && progress.cost >= plan.budget { return .Some("it has spent its ${dollars(plan.budget)}") }
+    let tokens = progress.input + progress.cached + progress.output
+    if plan.max_tokens > 0 && tokens >= plan.max_tokens { return .Some("it has used its ${plan.max_tokens} tokens") }
+    .None
+}
+
+/// Starts the program that does the work, in a session of its own so that closing the terminal does not reach it. A shell
+/// starts it again when it dies.
+priv fn launch(plan: Plan) needs { std.sys.Host } fails { Stop } {
+    let home = home_of(plan.id)
+    let _ = try std.sys.Fs.remove(std.path.join(home, "stop"))
+    let me = std.sys.Process.self_path() catch { _ => fail Stop { why: "could not find liner-code itself" } }
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", "n=0; until ${sh_quoted(me)} work run ${plan.id}; do n=$$((n+1)); [ $$n -lt 20 ] || exit 1; sleep 5; done"]
+    // Not a folder that somebody may delete.
+    command.cwd = home.clone()
+    if !plan.search_path.is_empty() {
+        let env: Vec<str> = ["PATH=${plan.search_path}"]
+        for (name, value) in std.sys.Env.vars() { if name != "PATH" { env.push("$name=$value") } }
+        command.env = .Some(env)
+    }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = std.sys.StdinMode.Null
+    options.stdout = std.sys.Stream.File { path: std.path.join(home, "log"), append: true }
+    options.stderr = std.sys.Stream.MergeStdout
+    options.detached = true
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(command, options)
+    match move started {
+        .Ok(child) => match std.sys.IoChild.detach(move child) {
+            .Ok(_) => (),
+            .Err(e) => {
+                let std.sys.IoDetachError { child: back, .. } = move e
+                back.abort()
+                fail Stop { why: "could not start it in the background" }
+            },
+        },
+        .Err(e) => fail Stop { why: "could not start it in the background: $e" },
+    }
+}
+
+/// How work is doing, for the person.
+pub fn status_text(plan: Plan, p: Progress, running: bool, now: i64) -> str {
+    let branch = "liner/${plan.id}"
+    let title = match p.state {
+        "working" => if running { "is running: ${p.doing}" } else { "was cut off. Go on with it: liner-code work resume ${plan.id}" },
+        "done" => if p.passes == "yes" { "is done, and its check passes" } else { "is done. It had no check, so look at it before you rely on it" },
+        "limit" => "stopped at its limit: ${p.why}",
+        "stopped" => "was stopped",
+        _ => "failed: ${p.why}",
+    }
+    let out = "Work ${plan.id} $title\n\n"
+    out.push("Goal:   ${one_line(plan.goal)}\n")
+    if !plan.check.is_empty() {
+        out.push("Check:  ${one_line(plan.check)}${if p.passes == "yes" { " (passes)" } else if p.passes == "no" { " (still fails)" } else { "" }}\n")
+    }
+    let ended = if p.state == "working" && running { now } else { p.updated_s }
+    let spent = if p.cost > 0.0 { "about ${dollars(p.cost)}" } else { "${p.input + p.cached + p.output} tokens" }
+    out.push("Used:   $spent in ${hours_text((ended - p.started_s).to_f64() / 3600.0)}, of at most ${limits_text(plan)}\n")
+    let working: u64 = 0
+    let failed: Vec<str> = []
+    for task in p.tasks {
+        if task.state == "working" { working += 1 }
+        if task.state == "failed" { failed.push(task.name.clone()) }
+    }
+    out.push("Tasks:  ${p.combined} combined, $working at work, ${failed.len()} failed, ${p.sent_back} repairs after a check\n")
+    if p.starts > 1 { out.push("        it was started ${p.starts} times\n") }
+    if working > 0 && running {
+        out.push("\n")
+        let shown: u64 = 0
+        for task in p.tasks {
+            if task.state != "working" || shown == 10 { continue }
+            shown += 1
+            out.push("  ${task.id}  ${task.name}: ${task.doing}\n")
+        }
+        if working > shown { out.push("  and ${working - shown} more: liner-code agents\n") }
+    }
+    if p.state == "working" { return out }
+    if !p.words.trim().is_empty() { out.push("\n${p.words.trim()}\n") }
+    if !failed.is_empty() { out.push("\nTasks that failed: ${std.text.join(failed, "; ")}\n") }
+    if !p.kept.is_empty() {
+        out.push("\nThe branch $branch could not be put into your repository. It is in ${p.kept}\n")
+        return out
+    }
+    out.push("\nSee what changed:  git diff ${plan.base[0..std.num.min(plan.base.len(), 10)]}..$branch\nTake it over:      git merge $branch\n")
+    if p.state != "done" { out.push("Go on with it:     liner-code work resume ${plan.id}${if over_limit(plan, p).is_none() { "" } else if plan.budget > 0.0 && p.cost >= plan.budget { " --budget 1" } else { " --max-tokens 10000000" }}\n") }
+    out
+}
+
+// The program in the background
+
+priv fn worker_of(lead: Setup, model: str, place: str) -> Setup needs { std.sys.Env, std.sys.Fs } {
+    Setup { model: model.clone(), system: work_prompt(false, place, []), tools: tools_json(file_tools()), ..lead.clone() }
+}
+
+/// What the main agent hears after a restart. Its agents are gone, and what they had done is kept as commits.
+priv fn restart_news(id: str, lost: Vec<TaskLine>) -> str {
+    let out = "Liner was started again, and this work goes on from what was combined. No agent runs any more."
+    let named: Vec<str> = []
+    for task in lost { if task.state == "working" { named.push("- agent ${task.id}: ${task.name} (refs/liner/$id/agent-${task.id})") } }
+    if named.is_empty() { return out }
+    out.push(" These did not finish. Start new ones for what is still needed. What each had changed is in the commit behind its name, if it had changed anything:\n\n${std.text.join(named, "\n")}")
+    out
+}
+
+/// Does the work named `id`. It returns once there is nothing left to do, and dies only of accidents.
+pub fn do_work(id: str, settings: Settings) -> u8
+    needs { std.sys.Host, http.HostLookup, tls.Tls, std.os.Libc } fails { Stop, SessionError, std.sys.IoError }
+{
+    let plan = load_plan(id)?
+    let got: Result<Option<std.sys.Fs.Lock>, std.sys.IoError> = try std.sys.Fs.try_lock_path(std.path.join(home_of(id), "run"))
+    let .Ok(maybe) = move got else { fail Stop { why: "could not lock work $id" } }
+    let .Some(lock) = move maybe else { return 0 }
+    defer std.sys.Fs.Lock.release(move lock)
+    let progress = load_progress(id)?
+    if progress.state != "working" { return 0 }
+    progress.starts += 1
+    let _ = try std.sys.Process.run_status(std.sys.shell_command(trial_of(plan).sweep_script()))
+    say_log("started")
+    let failure: Option<str> = try {
+        pursue(plan, mut progress, settings)?
+        .None
+    } catch {
+        // These would only happen again.
+        Stop { why } => .Some(why),
+        SessionError { why } => .Some(why),
+        _ => ?,
+    }
+    if failure is .Some(why) {
+        progress.state = "failed"
+        progress.why = why.clone()
+    }
+    progress.updated_s = now_s()
+    save_as(id, "progress.json", std.json.encode(progress))?
+    save_as(id, "report.md", status_text(plan, progress, false, progress.updated_s))?
+    say_log("ended: ${progress.state} ${progress.why}")
+    0
+}
+
+priv fn say_log(text: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.wall()
+    std.sys.Stdio.eprintln("${std.time.format_rfc3339(std.time.Timestamp { ns: now.ns - now.ns % NS })} $text")
+}
+
+priv fn asked_to_stop(id: str) -> bool needs { std.sys.Env, std.sys.Fs } { std.sys.Fs.exists(std.path.join(home_of(id), "stop")) ?? false }
+
+/// Works until the goal is met or something ends it, and writes into `progress` how.
+priv fn pursue(plan: Plan, mut progress: Progress, settings: Settings)
+    needs { std.sys.Host, http.HostLookup, tls.Tls, std.os.Libc } fails { Stop, SessionError, std.sys.IoError }
+{
+    let id = plan.id.clone()
+    let provider = provider_named(settings, plan.provider)?
+    provider.url = plan.base_url.clone()
+    let trial = trial_of(plan)
+    let endpoint = connect(provider)?
+    // A computer that has just started may not be online yet.
+    while !endpoint.trouble.is_empty() {
+        if endpoint.key.is_empty() && !provider.key_name.is_empty() { fail Stop { why: endpoint.trouble.clone() } }
+        if asked_to_stop(id) || now_s() >= plan.until_s { fail Stop { why: endpoint.trouble.clone() } }
+        std.sys.Clock.sleep(std.time.seconds(5))
+        endpoint = connect(provider)?
+    }
+    let place = trial.place()
+    let folder = trial.lead_folder()
+    let saved: Option<Saved> = if progress.session.is_empty() { .None } else { try find_session(progress.session) }
+    let start = if saved is .Some(old) {
+        Start { lead: old.setup.clone(), worker: worker_of(old.setup, plan.agent_model, place), session: old.session.clone(), messages: old.messages.clone(), said: old.said.clone(), news: [], first_id: old.next_id }
+    } else {
+        let lead = Setup { provider: provider.name.clone(), model: plan.model.clone(), effort: plan.effort.clone(), system: work_prompt(true, place, load_extras(place).skills), tools: tools_json(work_tools()) }
+        Start { worker: worker_of(lead, plan.agent_model, place), session: Session.create(session_folder(folder), lead)?, lead, messages: [], said: [], news: [], first_id: 1 }
+    }
+    let limits = Limits { max_agents: plan.max_agents, max_commands: plan.max_commands, max_turns: plan.max_turns, compact_at: plan.compact_at }
+    let trusted: Result<tls.TrustStore, tls.Error> = try load_roots(if plan.ca_file.is_empty() { .None } else { .Some(plan.ca_file.clone()) })
+    let .Ok(roots) = move trusted else { fail Stop { why: "could not load the trusted certificates" } }
+    let s = Swarm.open(move start, endpoint, limits, Rule.Alone, folder, move roots)?
+    defer s.close()
+    s.trial = trial.clone()
+    s.guard.attended = false
+    let news = if saved.is_some() { restart_news(id, progress.tasks) } else {
+        "The goal:\n\n${plan.goal}${if plan.check.is_empty() { "" } else { "\n\nThe check of the whole work, which has to pass at the end:\n\n${plan.check}" }}"
+    }
+    let before = progress.clone()
+    let old_tasks = progress.tasks.clone()
+    for task in mut old_tasks { if task.state == "working" { task.state = "lost" } }
+    progress.session = s.session.id.clone()
+    s.begin_work(news)
+
+    let saved_ns: u64 = 0
+    let looked_ns: u64 = 0
+    let why = ""
+    while s.is_busy() {
+        s.step(TICK_NS)?
+        for note in s.take_notes() { log_note(note) }
+        let now = std.sys.Clock.now()
+        count(settings, plan, before, s, mut progress)
+        if over_limit(plan, progress) is .Some(limit) {
+            progress.state = "limit"
+            why = limit
+        }
+        if s.is_cut_off() && now - looked_ns > LOOKUP_NS {
+            looked_ns = now
+            let again = connect(provider)?
+            if again.trouble.is_empty() { s.endpoint.addrs = again.addrs.clone() }
+        }
+        if now - saved_ns > SAVE_NS || !why.is_empty() {
+            saved_ns = now
+            if why.is_empty() && now_s() >= plan.until_s {
+                progress.state = "limit"
+                why = "its ${hours_text(plan.hours)} are over"
+            }
+            if why.is_empty() && asked_to_stop(id) {
+                progress.state = "stopped"
+                why = "you stopped it"
+            }
+            list_tasks(s, old_tasks, mut progress)
+            progress.updated_s = now_s()
+            // On a full disk the work itself may still go on.
+            let shown = progress.clone()
+            shown.state = "working"
+            let _ = try save_as(id, "progress.json", std.json.encode(shown))
+        }
+        if !why.is_empty() { break }
+    }
+    if why.is_empty() {
+        let lead = s.agents[LEAD].clone()
+        progress.state = if lead.state == State.Done { "done" } else { "failed" }
+        if lead.state != State.Done { why = lead.outcome.clone() }
+        progress.passes = if s.trial.passed { "yes" } else { "" }
+    } else { let _ = s.interrupt() }
+    list_tasks(s, old_tasks, mut progress)
+    progress.why = why
+    progress.words = s.trial.last_words()
+    progress.doing = "the last check"
+    // The commands of agents have to be gone before their copies go.
+    let checks = progress.state != "done" && !plan.check.is_empty()
+    let last = std.sys.shell_command(s.trial.wrapped(s.trial.last_script(checks)))
+    last.cwd = home_of(id)
+    last.timeout_ns = LAST_CHECK_NS
+    last.stdout = std.sys.Stream.File { path: std.path.join(home_of(id), "last-check"), append: false }
+    last.stderr = std.sys.Stream.File { path: std.path.join(home_of(id), "last-check"), append: false }
+    let ended: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(last)
+    let repo = std.path.join(home_of(id), "repo.git")
+    progress.kept = if std.sys.Fs.exists(repo) ?? false { repo } else { "" }
+    if checks { progress.passes = if ended is .Ok(out) { if out.status is std.sys.Exit.Code { code: 0 } { "yes" } else { "no" } } else { "" } }
+}
+
+/// Adds what this run has used to what earlier ones did.
+priv fn count(settings: Settings, plan: Plan, before: Progress, s: Swarm, mut progress: Progress) {
+    let all = s.usage
+    let theirs = s.agents_usage
+    progress.input = before.input + all.input
+    progress.cached = before.cached + all.cached
+    progress.output = before.output + all.output
+    let own = Usage { input: all.input - theirs.input, cached: all.cached - theirs.cached, output: all.output - theirs.output }
+    let cost = before.cost
+    if price_of(settings, plan.model) is .Some(price) { cost += cost_of(own, price) }
+    if price_of(settings, plan.agent_model) is .Some(price) { cost += cost_of(theirs, price) }
+    progress.cost = cost
+    progress.combined = before.combined + s.trial.combined
+    progress.sent_back = before.sent_back + s.trial.sent_back
+}
+
+priv fn list_tasks(s: Swarm, old: Vec<TaskLine>, mut progress: Progress) {
+    progress.tasks = old.clone()
+    for i in 1..s.agents.len() {
+        let a = s.agents[i]
+        progress.tasks.push(TaskLine { id: a.id, name: a.name.clone(), state: state_name(a.state), doing: one_line(a.activity) })
+    }
+    progress.doing = if s.agents[LEAD].activity.is_empty() { "thinking" } else { one_line(s.agents[LEAD].activity) }
+}
+
+priv fn log_note(note: Note) needs { std.sys.Clock, std.sys.Stdio } {
+    match note {
+        Note.Text { .. } | Note.Result { .. } | Note.Own { .. } => (),
+        Note.Call { tool, .. } => say_log("main: ${headline(tool)}"),
+        Note.Did { text } => say_log("main: $text"),
+        Note.Agent { text } | Note.Trouble { text } => say_log(text),
+    }
+}

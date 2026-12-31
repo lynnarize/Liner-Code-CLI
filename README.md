@@ -24,7 +24,8 @@ Measured on Linux over HTTPS with a fake model, so that every run is the same. T
 
 - **Subagents:** the main agent starts, waits for and stops other agents, and a list shows what each one is doing.
 - **Tools:** read, write and edit files, search them, and run commands.
-- **Permission:** it asks before it runs a command or changes a file outside your project. One answer can cover many agents.
+- **Work on its own:** `liner-code work "Fix every failing test" --check "npm test" --budget 2` works in the background, for example on a server, until the check passes. [How it works](liner/README.md#work-on-its-own).
+- **Permission:** it asks before it runs a command or changes a file outside your project. One answer can cover many agents, but never a forced push.
 - **Conversations:** saved as they happen. Go back to one with `/resume`. Long ones are shortened by themselves.
 - **Your setup:** `AGENTS.md`, skills, saved prompts, and your own AI service.
 - **AI services:** Anthropic, OpenAI, Gemini, Grok, DeepSeek, Fireworks, Groq, OpenRouter and Ollama, or any other that speaks OpenAI's or Claude's format.

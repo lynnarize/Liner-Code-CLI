@@ -52,6 +52,8 @@ jobs:
         run: TLS=1 PROVIDER=fireworks node bench/run.mjs 100 4
       - name: Trying to break it
         run: node bench/break.mjs
+      - name: Working on its own
+        run: node bench/work.mjs
       - name: The chat
         run: node bench/chat.mjs 20
       - name: Another app
