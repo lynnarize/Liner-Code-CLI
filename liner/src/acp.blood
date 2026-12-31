@@ -23,6 +23,8 @@ priv struct Row {
     /// Its place in the reply.
     at: u64,
     id: str,
+    /// What the app gets besides, to know the tool of a server by.
+    name: str,
 }
 
 /// A question that the app has not answered.
@@ -67,6 +69,8 @@ priv struct Acp {
     count: u64 = 0,
     /// The id of the message that text goes to, or empty between messages.
     message: str = "",
+    /// The ids of the requests for the tools' names that wait for the servers.
+    tools_asked: Vec<str> = [],
     /// Whether the app is gone.
     closed: bool = false,
 }
@@ -79,7 +83,7 @@ pub fn run_acp(mut s: Swarm, settings: Settings) -> u8 needs { std.sys.Host, htt
     let rest = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.new()
     while !a.closed && std.sys.Signals.try_recv(signals)? is .None {
-        let working = s.is_active() || s.mcp.is_waiting() || a.text.is_some()
+        let working = s.is_active() || s.mcp.is_waiting() || a.text.is_some() || !a.tools_asked.is_empty()
         let wait = if working { 0 } else if a.has_open_rows() { BUSY_NS } else { IDLE_NS }
         loop {
             chunk.clear()
@@ -100,6 +104,7 @@ pub fn run_acp(mut s: Swarm, settings: Settings) -> u8 needs { std.sys.Host, htt
             }
             break
         }
+        if !a.tools_asked.is_empty() && s.mcp.is_settled() { a.name_tools(mut s) }
         if a.text.is_some() && s.mcp.is_settled() { a.begin(mut s) }
         if s.is_active() || s.mcp.is_waiting() { s.step(if a.asking.is_empty() { BUSY_NS } else { SOON_NS })? }
         a.report(mut s)
@@ -143,8 +148,13 @@ priv fn Acp.on_line(mut a: Acp, mut s: Swarm, line: str) needs { std.sys.Host, t
             a.on_prompt(id, params)?
             return
         }
+        if method == "_liner-code/tools" {
+            a.check_session(params)?
+            a.tools_asked.push(id)
+            return
+        }
         let result = match method {
-            "initialize" => HELLO.replace("VERSION", VERSION),
+            "initialize" => HELLO.replace("VERSION", VERSION).replace("\"loadSession\"", if s.talks_only { CHAT_MARK } else { "\"loadSession\"" }),
             "session/new" => a.open(mut s, params, false)?,
             "session/resume" | "session/load" => a.open(mut s, params, true)?,
             "session/set_config_option" => a.set_option(mut s, params)?,
@@ -155,7 +165,7 @@ priv fn Acp.on_line(mut a: Acp, mut s: Swarm, line: str) needs { std.sys.Host, t
             },
         }
         a.reply(id, result)
-        if method == "session/new" || method == "session/resume" || method == "session/load" { a.list_commands() }
+        if method == "session/new" || method == "session/resume" || method == "session/load" { a.list_commands(s.talks_only) }
     } catch {
         Refusal { code, why } => a.refuse(if id.is_empty() { "null" } else { id }, code, why),
         std.json.Bad { .. } => a.refuse(if id.is_empty() { "null" } else { id }, if id.is_empty() { -32700 } else { -32602 }, "the message is not valid"),
@@ -163,6 +173,26 @@ priv fn Acp.on_line(mut a: Acp, mut s: Swarm, line: str) needs { std.sys.Host, t
 }
 
 priv const HELLO: str = r#"{"protocolVersion":1,"agentInfo":{"name":"liner-code","title":"Liner Code Cli","version":"VERSION"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}},"promptCapabilities":{"image":false,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":false,"sse":false}},"authMethods":[]}"#
+
+/// By this the app knows that it started a process that only talks.
+priv const CHAT_MARK: str = r#""_meta":{"liner-code":{"chat":1}},"loadSession""#
+
+/// Answers with the names of the tools that the model gets, once every server has listed its own.
+priv fn Acp.name_tools(mut a: Acp, mut s: Swarm) needs { std.sys.Host } {
+    // In the middle of a turn the tools stay as they are.
+    if !s.is_busy() { s.offer_tools() }
+    let names: Vec<str> = []
+    for name in s.tool_names() ?? [] { names.push(quoted(name)) }
+    for id in std.mem.replace<Vec<str>>(mut a.tools_asked, []) { a.reply(id, "{\"tools\":[${std.text.join(names, ",")}]}") }
+}
+
+/// The system prompt that the app gives a chat.
+priv fn system_in(params: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let .Some(meta) = params.opt_field("_meta")? else { return .None }
+    let .Some(ours) = meta.opt_field("liner-code")? else { return .None }
+    let .Some(system) = ours.opt_field("systemPrompt")? else { return .None }
+    .Some(system.as_str()?)
+}
 
 priv fn cant(why: str) -> Refusal { Refusal { code: -32602, why: why.clone() } }
 
@@ -173,15 +203,18 @@ priv fn Acp.open(mut a: Acp, mut s: Swarm, params: std.json.Cursor, saved: bool)
     let cwd = params.field("cwd")?.as_str()?
     let folder = std.sys.Fs.resolve(cwd) catch { _ => fail cant("there is no folder $cwd") }
     let specs = servers_in(params)?
-    a.extras = load_extras(folder)
+    if s.talks_only { specs.retain { spec => spec.trusted } }
+    let system: Option<str> = if s.talks_only { system_in(params)? } else { .None }
+    if s.talks_only && !saved && system.is_none() { fail cant("a chat needs a system prompt in _meta") }
+    a.extras = if s.talks_only { Extras {} } else { load_extras(folder) }
     let wanted = if saved { params.field("sessionId")?.as_str()? } else { "" }
     let (start, provider): (Start, Provider) = try {
         if saved {
-            let old = find_session(wanted)?
-            (saved_start(folder, old, .None), provider_named(a.settings, old.setup.provider)?)
+            let old = if s.talks_only { find_chat(wanted)? } else { find_session(wanted)? }
+            (if s.talks_only { saved_chat(old) } else { saved_start(folder, old, .None) }, provider_named(a.settings, old.setup.provider)?)
         } else {
             let choice = choice_for(a.settings, usual_provider(a.settings)?)
-            (new_start(folder, choice, a.extras)?, choice.provider)
+            (if s.talks_only { new_chat(folder, choice, system ?? "")? } else { new_start(folder, choice, a.extras)? }, choice.provider)
         }
     } catch {
         SessionError { why } => fail Refusal { code: -32002, why },
@@ -191,6 +224,7 @@ priv fn Acp.open(mut a: Acp, mut s: Swarm, params: std.json.Cursor, saved: bool)
     a.report(mut s)
     s.move_to(folder)
     s.begin(move start, unconnected(provider))
+    if saved && system is .Some(told) { s.set_system(told) }
     s.guard.read_only = false
     s.connect_tools(specs)
     a.session = s.session.id.clone()
@@ -225,7 +259,8 @@ priv fn servers_in(params: std.json.Cursor) -> Vec<ServerSpec> fails { std.json.
     out
 }
 
-priv fn Acp.list_commands(mut a: Acp) needs { std.sys.Stdio } {
+priv fn Acp.list_commands(mut a: Acp, chat: bool) needs { std.sys.Stdio } {
+    if chat { return }
     let all: Vec<str> = ["{\"name\":\"compact\",\"description\":\"Shorten the conversation\"}"]
     for t in a.extras.templates { all.push("{\"name\":${quoted(t.name)},\"description\":${quoted(t.description)}}") }
     for k in a.extras.skills { all.push("{\"name\":${quoted("skill:${k.name}")},\"description\":${quoted(k.description)}}") }
@@ -349,7 +384,7 @@ priv fn Acp.begin(mut a: Acp, mut s: Swarm) needs { std.sys.Host, http.HostLooku
         return
     }
     s.offer_tools()
-    if text.trim() == "/compact" {
+    if text.trim() == "/compact" && !s.talks_only {
         a.shortening = s.shorten()
         if !a.shortening { a.say("There is nothing to shorten yet.") }
         return
@@ -388,7 +423,7 @@ priv fn Acp.on_answer(mut a: Acp, mut s: Swarm, root: std.json.Cursor) needs { s
     if yes {
         for q in s.questions {
             if q.number != number || q.agent != 0 { continue }
-            for row in a.rows.clone() { if row.at == q.call { a.update("tool_call_update", "\"toolCallId\":\"${row.id}\",\"status\":\"in_progress\"") } }
+            for row in a.rows.clone() { if row.at == q.call { a.update("tool_call_update", "\"toolCallId\":\"${row.id}\",${row.name}\"status\":\"in_progress\"") } }
         }
     }
     s.answer_one(number, yes)
@@ -430,15 +465,17 @@ priv fn Acp.show(mut a: Acp, s: Swarm, note: Note) needs { std.sys.Stdio } {
             a.message = ""
             // Each started agent has a row of its own.
             if tool is Tool.StartAgents { .. } || tool is Tool.WaitAgents { .. } || tool is Tool.StopAgents { .. } || tool is Tool.Subagent { .. } { return }
+            // A bot's app stops at a call that it doesn't know, and this one is not run.
+            if s.talks_only && !(tool is Tool.Remote { .. }) { return }
             let id = a.next_id("call")
             let waits = s.questions.any { q => q.agent == 0 && q.call == at }
             a.update("tool_call", "\"toolCallId\":\"$id\",\"status\":\"${if waits { "pending" } else { "in_progress" }}\",${call_fields(s.folder, tool, "")}")
-            a.rows.push(Row { at, id })
+            a.rows.push(Row { at, id, name: name_field(tool) })
         },
         Note.Result { at, result, .. } => {
             for row in a.rows.clone() {
                 if row.at != at { continue }
-                a.update("tool_call_update", "\"toolCallId\":\"${row.id}\",\"status\":\"${if result.error { "failed" } else { "completed" }}\",\"content\":[${text_content(result.text)}]")
+                a.update("tool_call_update", "\"toolCallId\":\"${row.id}\",${row.name}\"status\":\"${if result.error { "failed" } else { "completed" }}\",\"content\":[${text_content(result.text)}]")
             }
             a.rows.retain { row => row.at != at }
         },
@@ -446,6 +483,9 @@ priv fn Acp.show(mut a: Acp, s: Swarm, note: Note) needs { std.sys.Stdio } {
         Note.Own { .. } | Note.Agent { .. } => (),
     }
 }
+
+/// The name of a server's tool, which an app can go by. A title is only for people.
+priv fn name_field(tool: Tool) -> str { if tool is Tool.Remote { tool: remote, .. } { "\"name\":${quoted(remote.spec.name)}," } else { "" } }
 
 priv fn text_content(text: str) -> str { "{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":${quoted(text)}}}" }
 
@@ -468,7 +508,7 @@ pub fn call_fields(folder: str, tool: Tool, who: str) -> str {
         },
         Tool.Read { path, .. } => "\"title\":${quoted("Read $path")},\"kind\":\"read\",${place(folder, path)},\"rawInput\":{\"path\":${quoted(path)}}",
         Tool.Search { path, .. } => "\"title\":${quoted(headline(tool))},\"kind\":\"search\",${place(folder, path)}",
-        Tool.Remote { tool: remote, input } => "\"title\":${quoted(remote.spec.name)},\"kind\":\"other\",\"rawInput\":$input",
+        Tool.Remote { tool: remote, input } => "${name_field(tool)}\"title\":${quoted(remote.spec.name)},\"kind\":\"other\",\"rawInput\":$input",
         _ => "\"title\":${quoted(headline(tool))},\"kind\":\"other\"",
     }
 }

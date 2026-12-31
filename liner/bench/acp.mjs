@@ -40,8 +40,8 @@ const expect = (ok, what) => {
 
 const text = (row) => (row.content ?? []).map((c) => c.content?.text ?? "").join("");
 
-function open() {
-	const args = ["acp", "--provider", "fireworks", "--base-url", `http://127.0.0.1:${port}/inference`, "--max-agents", agents + 2, "--max-commands", 8].map(String);
+function open(...more) {
+	const args = ["acp", ...more, "--provider", "fireworks", "--base-url", `http://127.0.0.1:${port}/inference`, "--max-agents", agents + 2, "--max-commands", 8].map(String);
 	const child = spawn(join(root, "liner-code"), args, { cwd: work, env: { ...process.env, FIREWORKS_API_KEY: "test-key", LINER_CODE_CLI_HOME: join(work, "home") }, stdio: ["pipe", "pipe", "inherit"] });
 	const app = { child, text: "", rows: new Map(), asked: [], open: new Map(), clash: false };
 	const waiting = new Map();
@@ -87,10 +87,13 @@ try {
 	const { sessionId, configOptions } = await app.ask("session/new", { cwd: work, mcpServers });
 	expect(configOptions.map((o) => o.id).join() === "model,effort,mode", "a new conversation has its options");
 
+	const { tools: given } = await app.ask("_liner-code/tools", { sessionId });
+	expect(given.includes("bash") && given.includes("subagent") && given.includes("liner_echo") && !given.includes("liner_subagent"), `the app learns the names of the tools (${given.length})`);
 	const remote = await app.ask("session/prompt", prompt(sessionId, "remote 1"));
 	const calls = [...app.rows.values()].map((row) => `${row.title} ${row.status}`).join();
 	expect(remote.stopReason === "end_turn" && calls === "liner_echo completed,other_echo completed", `the tools of servers work (${calls})`);
-	expect(app.asked.map((call) => call.title).join() === "other_echo", "only the other server's tool asks");
+	expect(app.asked.map((call) => `${call.title} ${call.name}`).join() === "other_echo other_echo", "only the other server's tool asks");
+	expect([...app.rows.values()].every((row) => row.name === row.title), "each call carries the name of its tool");
 
 	const next = await app.ask("session/new", { cwd: work, mcpServers });
 	app.rows.clear();
@@ -158,6 +161,27 @@ try {
 	await again.ask("session/prompt", prompt(more.sessionId, "continue"));
 	expect(again.text.includes("RESUMED at"), "the conversation goes on in a new process");
 	again.child.stdin.end();
+
+	// A bot, which has nothing but the tools of the app's own server.
+	const bot = open("--chat");
+	const { agentCapabilities } = await bot.ask("initialize", { protocolVersion: 1, clientCapabilities: {} });
+	expect(agentCapabilities._meta?.["liner-code"]?.chat === 1 && agentCapabilities.loadSession, "a chat says that it is one");
+	const told = (systemPrompt) => ({ cwd: work, mcpServers, _meta: { "liner-code": { systemPrompt } } });
+	expect((await bot.ask("session/new", { cwd: work, mcpServers })).error, "a chat without a system prompt is refused");
+	const chat = await bot.ask("session/new", told("Bot 1"));
+	const names = (await bot.ask("_liner-code/tools", { sessionId: chat.sessionId })).tools.join();
+	expect(names === "liner_echo", `a chat has only the app's own tools (${names})`);
+	await bot.ask("session/prompt", prompt(chat.sessionId, "chatter 1"));
+	expect(bot.text.includes("CHATTED") && !existsSync(join(work, "chatted.txt")) && bot.asked.length === 0 && [...bot.rows.values()].map((row) => row.name).join() === "liner_echo", "a tool that a chat was not given does nothing, and the app sees no call");
+	bot.child.stdin.end();
+	const later = open("--chat");
+	await later.ask("session/resume", { ...told("Bot 2"), sessionId: chat.sessionId });
+	await later.ask("session/prompt", prompt(chat.sessionId, "continue"));
+	expect(later.text.includes("RESUMED at"), "a chat goes on under a new system prompt");
+	expect((await later.ask("session/resume", { ...told("Bot 2"), sessionId: more.sessionId })).error, "a chat can't open an ordinary conversation");
+	later.child.stdin.end();
+	expect(readdirSync(join(home, "sessions")).every((folder) => !readdirSync(join(home, "sessions", folder)).some((file) => file.includes(chat.sessionId))), "chats are kept apart");
+
 	model.kill("SIGUSR2");
 	const stats = JSON.parse(await new Promise((done) => model.stdout.once("data", done)));
 	expect(stats.bad.length === 0, `no request was refused ${stats.bad.slice(0, 3).join("; ")}`);

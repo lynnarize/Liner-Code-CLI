@@ -1,7 +1,7 @@
 /// Liner Code Cli: a light coding agent that runs many subagents in one process.
 namespace liner
 
-pub const VERSION: str = "0.3.0"
+pub const VERSION: str = "0.4.0"
 
 @derive(cli.Command)
 @cli.Command(name: "liner-code", about: "Liner Code Cli: a light coding agent that runs many subagents at once")
@@ -21,6 +21,7 @@ priv struct Args {
     @cli.Command(last_wins: true, value_name: "TOKENS", help: "shorten a conversation once it is this long, or 0 for never (default: 150000)") compact_at: Option<u64>,
     @cli.Command(last_wins: true, value_name: "URL", help: "server to use instead of the provider's") base_url: Option<str>,
     @cli.Command(last_wins: true, value_name: "FILE", help: "PEM certificates to trust instead of the system's") ca_file: Option<str>,
+    @cli.Command(help: "with acp: only talk, with no tools but those of the app's own server") chat: bool,
     @cli.Command(help: "print the version") version: bool,
 }
 
@@ -57,7 +58,9 @@ priv fn run(args: Args) -> u8
     }
     if limits.compact_at > 0 && limits.compact_at < LEAST_COMPACT_AT { fail Stop { why: "--compact-at must be 0 or at least $LEAST_COMPACT_AT" } }
     let folder = std.sys.Fs.resolve(".")?
-    if args.message.len() == 1 && args.message[0] == "acp" && args.prompt.is_none() { return serve(args, settings, limits, folder, move roots)? }
+    let for_app = args.message.len() == 1 && args.message[0] == "acp" && args.prompt.is_none()
+    if args.chat && !for_app { fail Stop { why: "--chat goes with acp: liner-code acp --chat" } }
+    if for_app { return serve(args, settings, limits, folder, move roots)? }
     let sessions = session_folder(folder)
     let saved: Option<Saved> = if args.resume is .Some(id) {
         .Some(find_session(id)?)
@@ -127,6 +130,7 @@ priv fn serve(args: Args, settings: Settings, limits: Limits, folder: str, move 
     let start = new_start(folder, choice, Extras {})?
     let swarm = Swarm.open(move start, unconnected(provider), limits, if args.allow_commands { Rule.Allow } else { Rule.Each }, folder, move roots)?
     defer swarm.close()
+    swarm.talks_only = args.chat
     run_acp(mut swarm, used)?
 }
 

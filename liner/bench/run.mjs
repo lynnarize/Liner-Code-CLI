@@ -130,7 +130,7 @@ console.log(
 	`${problems.length ? "FAIL" : "PASS"} provider=${provider} tls=${secure} agents=${agents} correct=${right} seconds=${seconds.toFixed(1)} ` +
 		`peak_rss_mb=${seen.rssMb.toFixed(1)} peak_private_mb=${seen.privateMb.toFixed(1)} cpu_ms=${seen.cpuMs} ` +
 		`cpu_percent_of_one_core=${(seen.cpuMs / seconds / 10).toFixed(1)} threads=${seen.threads} disk_read_kb=${seen.readKb.toFixed(0)} disk_written_kb=${seen.writtenKb.toFixed(0)} session_kb=${(sessionBytes / 1024).toFixed(0)} streams_at_once=${stats.peak} ` +
-		`counted_by_itself="${/disk: (.*)/.exec(main.err)?.[1]}" commands_at_once=${seen.commandsAtOnce} requests=${stats.requests} failed_on_purpose=${stats.faults} shortened=${stats.notes} largest_request_kb=${(stats.maxBody / 1024).toFixed(0)}`,
+		`counted_by_itself="${/disk: (.*)/.exec(main.err)?.[1]}" commands_at_once=${seen.commandsAtOnce} requests=${stats.requests} connections=${stats.connections} failed_on_purpose=${stats.faults} shortened=${stats.notes} largest_request_kb=${(stats.maxBody / 1024).toFixed(0)}`,
 );
 for (const problem of problems) console.log(`- ${problem}`);
 process.exit(problems.length ? 1 : 0);

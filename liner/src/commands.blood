@@ -13,6 +13,8 @@ pub struct Job {
     priv out: std.bytes.Bytes = std.bytes.Bytes.new(),
     priv dropped: u64 = 0,
     priv started_ns: u64 = 0,
+    /// When it last printed something, or started.
+    priv heard_ns: u64 = 0,
 }
 
 pub fn Job.new(agent: u64, call: u64, folder: str, command: str) -> Job { Job { agent, call, command: command.clone(), folder: folder.clone() } }
@@ -23,6 +25,11 @@ pub struct Finished {
     pub command: str,
     pub result: ToolResult,
 }
+
+/// How long the loop may sleep before it looks at a command again: a twentieth of the time that it has been quiet, so a
+/// quick command is seen to end at once, and a slow one costs next to nothing.
+priv const SHORTEST_NS: u64 = 500_000
+priv const LONGEST_NS: u64 = 50_000_000
 
 /// Up to `limit` running commands, polled from the event loop.
 pub linear struct CommandPool {
@@ -64,6 +71,7 @@ pub fn CommandPool.start_waiting(mut p: CommandPool, mut waiting: Vec<Job>)
         match (try std.sys.spawn_io(command, options)) {
             .Ok(child) => {
                 job.started_ns = std.sys.Clock.now()
+                job.heard_ns = job.started_ns
                 put_child(mut p.children[slot], move child)
                 p.jobs[slot] = .Some(move job)
                 p.busy += 1
@@ -73,6 +81,15 @@ pub fn CommandPool.start_waiting(mut p: CommandPool, mut waiting: Vec<Job>)
     }
 }
 
+/// How long the loop may sleep before the next `collect`.
+pub fn CommandPool.next_look(p: CommandPool, now: u64) -> u64 {
+    let wait = LONGEST_NS
+    for slot in 0..p.limit { if p.jobs[slot] is .Some(job) { wait = std.num.min(wait, pause_after(now - std.num.min(now, job.heard_ns))) } }
+    if p.early.is_empty() { wait } else { 0 }
+}
+
+pub fn pause_after(quiet_ns: u64) -> u64 { std.num.min(std.num.max(quiet_ns / 20, SHORTEST_NS), LONGEST_NS) }
+
 /// Reads what running commands have printed and returns those that ended, without waiting.
 pub fn CommandPool.collect(mut p: CommandPool) -> Vec<Finished> needs { std.sys.Process, std.sys.Clock } {
     let done = std.mem.take(mut p.early)
@@ -80,7 +97,9 @@ pub fn CommandPool.collect(mut p: CommandPool) -> Vec<Finished> needs { std.sys.
         let held = std.mem.replace<Option<std.sys.IoChild>>(mut p.children[slot], .None)
         let .Some(child) = move held else { continue }
         let job = std.mem.replace<Option<Job>>(mut p.jobs[slot], .None) ?? Job { agent: 0, call: 0, command: "", folder: "" }
+        let before = job.out.len() + job.dropped
         let ended = drain(mut child, mut job)
+        if job.out.len() + job.dropped > before { job.heard_ns = std.sys.Clock.now() }
         let expired = std.sys.Clock.now() - job.started_ns > COMMAND_LIMIT_NS
         if !ended && !expired {
             put_child(mut p.children[slot], move child)

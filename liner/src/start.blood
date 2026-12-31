@@ -42,6 +42,17 @@ pub fn new_start(folder: str, choice: Choice, extras: Extras) -> Start needs { s
     Start { worker: worker_setup(folder, lead, choice.agent_model), lead, session, messages: [], said: [], news: [], first_id: 1 }
 }
 
+/// A conversation that only talks: `system` is all that the model is told, and it has no tools before a server lists some.
+pub fn new_chat(folder: str, choice: Choice, system: str) -> Start needs { std.sys.Host } fails { SessionError } {
+    let lead = Setup { provider: choice.provider.name.clone(), model: choice.model.clone(), effort: choice.effort.clone(), system: system.clone(), tools: "[]" }
+    let session = Session.create(chat_folder(folder), lead)?
+    Start { worker: lead.clone(), lead, session, messages: [], said: [], news: [], first_id: 1 }
+}
+
+pub fn saved_chat(saved: Saved) -> Start {
+    Start { news: [], worker: saved.setup.clone(), lead: saved.setup.clone(), session: saved.session.clone(), messages: saved.messages.clone(), said: saved.said.clone(), first_id: saved.next_id }
+}
+
 /// Goes on with a saved conversation. What the model was told at its start stays as it was.
 pub fn saved_start(folder: str, saved: Saved, agent_model: Option<str>) -> Start needs { std.sys.Host } {
     let was = ""

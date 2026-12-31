@@ -57,6 +57,8 @@ pub struct Reply {
     pub text: str = "",
     pub calls: Vec<ToolCall> = [],
     pub usage: Usage = Usage {},
+    /// How much the model has written, thinking and calls included, in bytes.
+    pub written: u64 = 0,
     priv sse: http.SseParser = http.SseParser.new(),
     priv block: Block = Block.None,
     priv signature: str = "",
@@ -259,15 +261,20 @@ priv fn Reply.on_event(mut r: Reply, data: str, mut added: str) fails { std.json
                 Block.Text => {
                     let text = delta.str_or("text", "")?
                     r.text.push(text)
+                    r.written += text.len()
                     added.push(text)
                 },
                 Block.Thinking => {
-                    r.thinking.push(delta.str_or("thinking", "")?)
+                    let thought = delta.str_or("thinking", "")?
+                    r.written += thought.len()
+                    r.thinking.push(thought)
                     r.signature.push(delta.str_or("signature", "")?)
                 },
                 Block.ToolUse => {
                     let last = r.calls.len() - 1
-                    r.calls[last].input.push(delta.str_or("partial_json", "")?)
+                    let input = delta.str_or("partial_json", "")?
+                    r.written += input.len()
+                    r.calls[last].input.push(input)
                 },
                 Block.Verbatim | Block.None => (),
             }

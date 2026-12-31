@@ -1,0 +1,27 @@
+namespace liner
+
+test "only the time in which somebody writes counts" {
+    let ms: u64 = 1_000_000
+    let p = Speed {}
+    assert p.text(0) == ""
+    p.wrote(400, true, 1000 * ms)
+    assert p.text(1050 * ms) == ""
+    // Four bytes to a token, until a service has counted some.
+    assert p.text(1500 * ms) == "~200 tok/s"
+    // Another agent writes at the same time, for as long.
+    p.wrote(400, true, 1500 * ms)
+    p.wrote(400, false, 1800 * ms)
+    p.ended(800, 100, 2000 * ms)
+    p.ended(400, 100, 2000 * ms)
+    assert p.text(9000 * ms) == "200 tok/s"
+    // A pause is over, and one agent writes on.
+    p.wrote(600, true, 9000 * ms)
+    p.ended(600, 0, 10_000 * ms)
+    assert p.text(20_000 * ms) == "150 tok/s"
+}
+
+test "a reply that never began changes nothing" {
+    let p = Speed {}
+    p.ended(0, 5, 10)
+    assert p.rate(1_000_000_000).is_none()
+}

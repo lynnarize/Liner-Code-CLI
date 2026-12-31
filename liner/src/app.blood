@@ -633,11 +633,13 @@ priv fn App.run_command(mut a: App, mut s: Swarm, text: str) -> After needs { st
         "/export" => a.export(s, rest),
         "/session" => {
             let u = s.usage
+            let speed = s.speed.text(std.sys.Clock.now())
             a.transcript.add(Kind.Info, "File: ${if s.session.is_empty() { "none before the first message" } else { s.session.path.clone() }}
 Id: ${s.session.id}
 Service: ${s.endpoint.provider.name}, ${s.lead_model()}
 Length now: ${count_text(s.agents[0].tokens)} tokens
 Used by all agents since it opened: ${count_text(u.input)} in, ${count_text(u.cached)} cached, ${count_text(u.output)} out
+Speed after your last message: ${if speed.is_empty() { "not known yet" } else { speed }}
 Disk, without what commands did: ${s.disk_use()}")
         },
         "/show" => {
@@ -753,7 +755,7 @@ priv fn count_text(n: u64) -> str {
     if n < 1000 { "$n" } else if n < 1_000_000 { "${n / 1000}k" } else { "${n / 1_000_000}.${n / 100_000 % 10}M" }
 }
 
-pub fn App.draw(mut a: App, s: Swarm, mut v: tui.View<u8>) {
+pub fn App.draw(mut a: App, s: Swarm, now: u64, mut v: tui.View<u8>) {
     let cols = v.width().to_u64()
     let rows = v.height().to_u64()
     let menu_rows = std.num.min(a.menu.len(), MAX_MENU_LINES)
@@ -804,7 +806,7 @@ pub fn App.draw(mut a: App, s: Swarm, mut v: tui.View<u8>) {
             dots.set_text("*".repeat(a.key.len()))
             tui.text_input_themed(mut v, "key", mut dots, "Paste the API key for ${provider.name}, then Enter. Esc leaves", look)
         } else { tui.text_input_themed(mut v, "editor", mut a.editor, a.hint(s), look) }
-        draw_status(a, s, th, mut v)
+        draw_status(a, s, th, now, mut v)
     }
 }
 
@@ -927,14 +929,15 @@ priv fn rank(state: State) -> u64 {
     }
 }
 
-priv fn draw_status(a: App, s: Swarm, th: tui.Theme, mut v: tui.View<u8>) {
+priv fn draw_status(a: App, s: Swarm, th: tui.Theme, now: u64, mut v: tui.View<u8>) {
     let left = " ${short_name(s.lead_model())} (${s.effort()})"
     if s.agent_model() != s.lead_model() { left.push(", agents ${short_name(s.agent_model())}") }
     if s.guard.rule == Rule.Allow { left.push(", not asking") }
     let u = s.usage
     // The part of the limit that the conversation has reached.
     let full = if s.agents[0].tokens > 0 && s.compact_at() > 0 { "${std.num.min(s.agents[0].tokens * 100 / s.compact_at(), 100)}% full, " } else { "" }
-    let right = "$full${count_text(u.input + u.cached)} in, ${count_text(u.output)} out "
+    let speed = s.speed.text(now)
+    let right = "$full${if speed.is_empty() { "" } else { "$speed, " }}${count_text(u.input + u.cached)} in, ${count_text(u.output)} out "
     let middle = if a.is_asking(s) && a.question.above > 0 {
         "${a.question.above} more lines: Page Down"
     } else if a.transcript.above > 0 {
@@ -988,7 +991,7 @@ pub fn run_app(mut s: Swarm, mut a: App) -> u8
         if rt.modes.want != 0 { let _ = host.apply(mut rt.modes) }
         let now = host.now()
         if rt.is_dirty() && now >= next_frame {
-            let _ = rt.render(now, { mut v => a.draw(s, mut v) })
+            let _ = rt.render(now, { mut v => a.draw(s, now, mut v) })
             if !rt.flush(mut host) { return 1 }
             next_frame = now + FRAME_NS
         }

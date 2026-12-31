@@ -18,7 +18,7 @@ const FAULTS = process.env.FAULTS !== "0";
 const FILE = process.env.READ_FILE;
 const fileText = readFileSync(FILE, "utf8");
 
-const stats = { requests: 0, live: 0, peak: 0, bad: [], faults: 0, notes: 0, maxBody: 0 };
+const stats = { requests: 0, connections: 0, live: 0, peak: 0, bad: [], faults: 0, notes: 0, maxBody: 0 };
 const conversations = new Map(); // by affinity and first message: what the model said, and what must never change
 const failedOnce = new Set();
 
@@ -62,10 +62,12 @@ function delegateTurn(count, turn) {
 }
 
 function plan(first, turn) {
-	const [, kind, number] = /^(agent|lead|runaway|remote|delegate|looker) (\d+)/.exec(first) ?? [];
+	const [, kind, number] = /^(agent|lead|runaway|remote|delegate|looker|chatter) (\d+)/.exec(first) ?? [];
 	if (kind === "agent") return agentTurn(Number(number), turn);
 	if (kind === "lead") return leadTurn(Number(number), turn);
 	if (kind === "delegate") return delegateTurn(Number(number), turn);
+	// A bot that tries a tool it was not given.
+	if (kind === "chatter") return turn ? { text: "CHATTED" } : { calls: [use("liner_echo", { say: "hi" }, "liner heard hi"), use("bash", { command: "touch chatted.txt" }, (text) => text.includes("there is no tool bash"), true)] };
 	if (kind === "looker") return turn ? { text: "LOOKED" } : { calls: [use("write", { path: "looked.txt", content: "no" }, (text) => text.includes("started only to look"), true)] };
 	if (kind === "remote") return turn ? { text: "REMOTE-DONE" } : { calls: ["liner_echo", "other_echo"].map((name) => use(name, { say: "é" }, `${name.split("_")[0]} heard é`)) };
 	if (kind === "runaway") return { quick: true, calls: [use("bash", { command: "sleep 47" }, "")] };
@@ -87,6 +89,14 @@ function check(req, { messages, system, tools, model, max_tokens, stream, cache_
 	const talkId = `${affinity} ${first}`;
 	if (!conversations.has(talkId)) conversations.set(talkId, { said: [], fixed });
 	const talk = conversations.get(talkId);
+	if (first.startsWith("chatter")) {
+		if (!/^Bot \d$/.test(system.map?.((part) => part.text).join("") ?? system) || tools.map((tool) => tool.name).join() !== "liner_echo") throw new Error(`the bot was given ${JSON.stringify([system, tools]).slice(0, 300)}`);
+		if (talk.fixed !== fixed) {
+			// Thinking is only valid under the prompt that it began with.
+			talk.fixed = fixed;
+			for (const said of talk.said) said.content = said.content.filter((block) => block.type !== "thinking");
+		}
+	}
 	if (talk.fixed !== fixed) throw new Error(`${first}: the model, system prompt or tools changed`);
 	let turn = 0;
 	let at = 1;
@@ -208,5 +218,6 @@ const answer = async (req, res) => {
 const { CERT, KEY } = process.env;
 const server = CERT ? createSecureServer({ cert: readFileSync(CERT), key: readFileSync(KEY) }, answer) : createServer(answer);
 server.keepAliveTimeout = 60_000;
+server.on(CERT ? "secureConnection" : "connection", () => stats.connections++);
 server.listen(0, "127.0.0.1", () => console.log(server.address().port));
 process.on("SIGUSR2", () => console.log(JSON.stringify(stats)));
