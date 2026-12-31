@@ -64,7 +64,9 @@ try {
 	press("C-c");
 	await see("Ctrl-C clears the editor", "Say what to do");
 
-	const pid = execFileSync("pgrep", ["-n", "-x", "liner-code"], { encoding: "utf8" }).trim();
+	// The one in this window, since others may run on this computer.
+	const shell = tmux("display-message", "-p", "-t", name, "#{pane_pid}").trim();
+	const pid = execFileSync("pgrep", ["-P", shell, "-x", "liner-code"], { encoding: "utf8" }).trim();
 	const cpu = () => usageOf(pid).cpuMs;
 	const idleFrom = cpu();
 	await sleep(3000);

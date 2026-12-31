@@ -93,6 +93,8 @@ pub linear struct Swarm {
     priv limits: Limits,
     /// Whether the main agent has no tools but those of servers. It can't read, change or run anything, or start agents.
     pub talks_only: bool,
+    /// Whether each started agent keeps its calls until `Agent.take_steps`.
+    pub keeps_steps: bool,
     /// Trusted certificates, shared by every connection.
     priv roots: std.sync.Shared<tls.TrustStore>,
     priv core: http.ClientReactorCore,
@@ -152,6 +154,7 @@ pub fn Swarm.open(move start: Start, endpoint: Endpoint, limits: Limits, rule: R
         disk: Disk {},
         peak_requests: 0,
         talks_only: false,
+        keeps_steps: false,
         notes: [],
         pending: [],
         heard: [],
@@ -468,6 +471,7 @@ pub fn Swarm.step(mut s: Swarm, max_wait_ns: u64) needs { std.sys.Host, tls.Tls,
 /// Gives an agent the result of a call. `shown` is what the person sees of it.
 priv fn Swarm.give(mut s: Swarm, i: u64, at: u64, result: ToolResult, shown: str) {
     if i == LEAD { s.tell(Note.Result { at, result: result.clone(), shown: if result.error { result.text.clone() } else { shown.clone() } }) }
+    s.agents[i].end_step(at, result.error)
     s.agents[i].set_result(at, result.clone())
 }
 
@@ -834,6 +838,8 @@ priv fn Swarm.act(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Li
     for at in 0..calls.len() {
         let tool = if s.mcp.tool_named(calls[at].name) is .Some(tool) { Tool.Remote { tool, input: calls[at].input.clone() } } else if s.talks_only { Tool.Bad { why: "there is no tool ${calls[at].name}" } } else { tool_of(calls[at]) }
         s.agents[i].activity = headline(tool)
+        s.agents[i].called += 1
+        if s.keeps_steps && i != LEAD { s.agents[i].add_step(at, tool, std.sys.Clock.wall().ns / 1_000_000) }
         if i == LEAD { s.tell(Note.Call { at, call: calls[at].clone(), tool: tool.clone(), change: diff_of(tool) }) }
         if (s.guard.read_only || s.agents[i].reads_only) && (tool is Tool.Write { .. } || tool is Tool.Edit { .. }) {
             s.give(i, at, failed(if s.guard.read_only { READ_ONLY } else { READS_ONLY }), "")

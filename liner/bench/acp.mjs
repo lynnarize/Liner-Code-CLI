@@ -43,7 +43,7 @@ const text = (row) => (row.content ?? []).map((c) => c.content?.text ?? "").join
 function open(...more) {
 	const args = ["acp", ...more, "--provider", "fireworks", "--base-url", `http://127.0.0.1:${port}/inference`, "--max-agents", agents + 2, "--max-commands", 8].map(String);
 	const child = spawn(join(root, "liner-code"), args, { cwd: work, env: { ...process.env, FIREWORKS_API_KEY: "test-key", LINER_CODE_CLI_HOME: join(work, "home") }, stdio: ["pipe", "pipe", "inherit"] });
-	const app = { child, text: "", rows: new Map(), asked: [], open: new Map(), clash: false };
+	const app = { child, bytes: 0, text: "", rows: new Map(), agents: new Map(), asked: [], open: new Map(), clash: false };
 	const waiting = new Map();
 	let last = 0;
 	const send = (message) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
@@ -53,6 +53,7 @@ function open(...more) {
 		send({ id: last, method, params });
 	});
 	createInterface({ input: child.stdout }).on("line", (line) => {
+		app.bytes += line.length;
 		const { id, method, params, result, error } = JSON.parse(line);
 		if (!method) return waiting.get(id)?.(result ?? { error });
 		if (method === "session/request_permission") {
@@ -73,6 +74,12 @@ function open(...more) {
 			const before = app.rows.get(update.toolCallId);
 			const step = /^1\. (.*)$/m.exec(update.status === "in_progress" ? text(update) : "")?.[1];
 			app.rows.set(update.toolCallId, { ...before, ...update, steps: [...(before?.steps ?? []), ...(step ? [{ step, at: performance.now() }] : [])], over: performance.now() });
+			const agent = update._meta?.["liner-code"]?.agent;
+			if (agent) {
+				const known = app.agents.get(update.toolCallId) ?? { list: new Map(), times: [] };
+				for (const one of agent.steps) known.list.set(one.n, [...(known.list.get(one.n) ?? []), one]);
+				app.agents.set(update.toolCallId, { ...agent, list: known.list, times: [...known.times, performance.now()], nows: [...(known.nows ?? []), agent.now] });
+			}
 		}
 		if (update.sessionUpdate === "usage_update") app.context = update;
 	});
@@ -100,10 +107,12 @@ try {
 	app.asked.length = 0;
 	app.text = "";
 	const cpu = usageOf(app.child.pid).cpuMs;
+	const quiet = app.bytes;
 	const started = performance.now();
 	const done = await app.ask("session/prompt", prompt(next.sessionId, `lead ${agents}`));
 	const seconds = (performance.now() - started) / 1000;
 	const { rssMb, cpuMs } = usageOf(app.child.pid);
+	const sent = app.bytes - quiet;
 	const rows = [...app.rows.values()];
 	expect(done.stopReason === "end_turn" && app.text.includes(`ALL-DONE ${agents}`), `the turn ends (${JSON.stringify(done)})`);
 	const { inputTokens, cachedReadTokens, outputTokens, totalTokens } = done.usage ?? {};
@@ -111,6 +120,12 @@ try {
 	const finished = rows.filter((row) => row.status === "completed" && /^Delegation results:\n✓ Task 1: completed \(\d+\.\ds, role=agent \d+\)\nTools: .*\nDONE-\d+$/.test(text(row)));
 	expect(finished.length === agents, `${finished.length} of ${agents} agents end as done`);
 	expect(rows.length === agents + 1 && rows.some((row) => text(row).includes("Task 1: interrupted")), "the stopped agent is the only other row");
+	const listed = [...app.agents.values()];
+	const whole = ({ list, tools }) => list.size === tools && [...list.keys()].every((n) => n >= 1 && n <= tools) && [...list.values()].every((told) => told.length <= 2 && ["done", "failed"].includes(told.at(-1).status));
+	const shape = ({ title, at, kind, path }) => /^(Read|Edit|Write|Run|Search for|Find) \S/.test(title) && Math.abs(Date.now() - at) < 600000 && Boolean(path) === ["read", "edit"].includes(kind);
+	expect(listed.length === rows.length && listed.every((agent) => agent.state !== "working" && agent.report && !agent.now && whole(agent)), `each row has every step of its agent, told at most twice (${listed.reduce((sum, { list }) => sum + list.size, 0)} steps)`);
+	expect(listed.every(({ list }) => [...list.values()].flat().every(shape)), "steps start with a verb the app knows");
+	expect(listed.every(({ times }) => times.slice(1, -2).every((at, i) => at - times[i] >= 950)), "a row changes at most once a second while its agent works");
 	expect(app.asked.length >= agents * 5 && !app.clash, `every command and change is asked about, one at a time (${app.asked.length})`);
 	expect(app.context.used > 0 && app.context.size > 0, "the length of the conversation is known");
 
@@ -143,6 +158,23 @@ try {
 	const last = made.filter((row) => row.steps.length > 1 && !row.title.includes("runaway")).every((row) => !row.steps.at(-1).step.includes(" · ") && row.over - row.steps.at(-1).at >= 290);
 	expect(last, "each row goes back to its task 300 ms before it ends");
 	expect((await terminal()) === "No agents work in this folder.\n" && !existsSync(socket), "the socket goes when the agents end");
+
+	// The app's own Stop button on one agent.
+	const fourth = await app.ask("session/new", { cwd: work, mcpServers });
+	app.agents.clear();
+	const cutting = app.ask("session/prompt", prompt(fourth.sessionId, "delegate 2"));
+	let sleeper;
+	for (let tries = 0; tries < 50 && !sleeper; tries++) {
+		await new Promise((done) => setTimeout(done, 200));
+		sleeper = [...app.agents.values()].find((agent) => agent.now === "Run sleep 47");
+	}
+	const stop = (sessionId, agent) => app.ask("_liner-code/stop_agent", { sessionId, agent });
+	expect((await stop(fourth.sessionId, 999)).stopped === false && (await stop(fourth.sessionId, 0)).stopped === false && (await stop("other", sleeper.id)).error, "only an agent of this conversation can be stopped");
+	expect((await stop(fourth.sessionId, sleeper.id)).stopped === true && (await stop(fourth.sessionId, sleeper.id)).stopped === false, "the app stops one agent, once");
+	const { stopReason: after } = await cutting;
+	const ended = app.agents.get(`agent-${sleeper.id}`);
+	const left = [...app.agents.values()].filter((agent) => agent !== ended);
+	expect(after === "end_turn" && ended.state === "stopped" && ended.list.get(1).map(({ status }) => status).join() === "running,failed" && left.every(({ state }) => state === "done"), `its row ends as stopped, and the others go on (${left.length})`);
 
 	const more = await app.ask("session/new", { cwd: work, mcpServers });
 	const cut = app.ask("session/prompt", prompt(more.sessionId, `lead ${agents + 1}`));
@@ -185,7 +217,7 @@ try {
 	model.kill("SIGUSR2");
 	const stats = JSON.parse(await new Promise((done) => model.stdout.once("data", done)));
 	expect(stats.bad.length === 0, `no request was refused ${stats.bad.slice(0, 3).join("; ")}`);
-	console.log(`agents=${agents} seconds=${seconds.toFixed(1)} peak_rss_mb=${rssMb.toFixed(1)} cpu_percent_of_one_core=${((cpuMs - cpu) / seconds / 10).toFixed(1)}`);
+	console.log(`agents=${agents} sent_kb=${Math.round(sent / 1024)} seconds=${seconds.toFixed(1)} peak_rss_mb=${rssMb.toFixed(1)} cpu_percent_of_one_core=${((cpuMs - cpu) / seconds / 10).toFixed(1)}`);
 } catch (error) {
 	problems.push(error.stack);
 	console.log(`FAIL ${error.stack}`);
