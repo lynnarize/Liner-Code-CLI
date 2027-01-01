@@ -21,7 +21,7 @@ pub struct ToolSpec {
 pub struct Task {
     pub name: str,
     pub task: str,
-    /// The command that says whether it is done, when nobody watches.
+    /// The command that says whether it is done, in Fusion and when nobody watches.
     pub check: str = "",
 }
 
@@ -37,7 +37,8 @@ pub enum Tool {
     Bash { command: str },
     /// Looks for lines, or for names when `pattern` is empty.
     Search { pattern: str, path: str, glob: str, any_case: bool, limit: u64 },
-    StartAgents { tasks: Vec<Task> },
+    /// Without `background`, Fusion's main agent waits for them.
+    StartAgents { tasks: Vec<Task>, background: bool },
     /// No ids means every agent whose result was not given yet.
     WaitAgents { ids: Vec<u64> },
     StopAgents { ids: Vec<u64> },
@@ -160,7 +161,7 @@ pub fn tool_of(call: ToolCall) -> Tool {
                 while agents.next_elem()? is .Some(agent) {
                     tasks.push(Task { name: agent.str_or("name", "")?, task: agent.field("task")?.as_str()?, check: agent.str_or("check", "")? })
                 }
-                Tool.StartAgents { tasks }
+                Tool.StartAgents { tasks, background: if input.opt_field("background")? is .Some(background) { background.as_bool()? } else { false } }
             },
             "wait_agents" => Tool.WaitAgents { ids: ids_in(input)? },
             "stop_agents" => Tool.StopAgents { ids: ids_in(input)? },
