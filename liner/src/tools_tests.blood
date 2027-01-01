@@ -1,0 +1,73 @@
+namespace liner
+
+priv fn swap(old: str, new: str) -> Vec<Change> { [Change { old: old.clone(), new: new.clone() }] }
+
+priv fn why_refused(text: str, changes: Vec<Change>) -> str {
+    match (try apply_changes(text, changes)) {
+        .Ok(_) => "",
+        .Err(e) => "${e.why}. ${e.near}",
+    }
+}
+
+test "an edit fits a file that differs only in what nobody sees" {
+    assert (apply_changes("if x:  \n\treturn 1\t\nend\n", swap("if x:\n\treturn 1\n", "if y:\n")) ?? "") == "if y:\nend\n"
+    assert (apply_changes("say(\u{201C}it\u{2019}s\u{201D}) \u{2014} é\n", swap("say(\"it's\") - é", "done")) ?? "") == "done\n"
+    assert (apply_changes("a\u{00A0}b\nc", swap("a b", "x")) ?? "") == "x\nc"
+    assert (apply_changes("a \r\nb\r\nc\r\n", swap("a\nb\n", "x\ny\n")) ?? "") == "x\r\ny\r\nc\r\n"
+    assert (apply_changes("one\ntwo\n", swap("one  \ntwo  ", "1\n2")) ?? "") == "1\n2\n"
+    // The rest of the file keeps what it has.
+    assert (apply_changes("\u{201C}a\u{201D}  \nb \nc", swap("b\nc", "d")) ?? "") == "\u{201C}a\u{201D}  \nd"
+}
+
+test "an edit that fits two places, or only the start of a word, is refused" {
+    assert why_refused("a \nb\na  \nb\n", swap("a\nb", "x")).contains("occurs more than once")
+    assert why_refused("x = 10\n", swap("x = 1 ", "x = 2")).contains("was not found")
+    assert why_refused("abc", swap("  \n ", "x")).contains("was not found")
+}
+
+test "an edit that was not found shows the lines that are closest" {
+    let why = why_refused("one\n  two(a)\n  three\nfour\n", swap("two(a)\nthree!\n", "x"))
+    assert why.contains("The closest lines are 2 to 3:\n  two(a)\n  three")
+    assert why_refused("one\n", swap("nothing like it", "x")).contains("Read the file again")
+}
+
+test "a part of a file says which line comes next" {
+    assert lines_of("a\nb\nc\n", "f", 1, std.u64.MAX).text == "a\nb\nc\n"
+    assert lines_of("a\nb\nc\n", "f", 2, std.u64.MAX).text == "b\nc\n"
+    assert lines_of("a\nb\nc\n", "f", 1, 2).text == "a\nb\n[lines 1 to 2 of 3; use offset 3 to go on]"
+    assert lines_of("a\nb\nc\n", "f", 3, 1).text == "c"
+    assert lines_of("", "f", 1, 5).text == ""
+    assert lines_of("a\n", "f", 9, 5).error
+    let line = "x".repeat(99)
+    let long = "$line\n".repeat(1000)
+    let first = lines_of(long, "f", 1, std.u64.MAX).text
+    assert first.len() < MAX_OUTPUT + 100 && first.ends_with("x\n[lines 1 to 512 of 1000; use offset 513 to go on]")
+    assert lines_of(long, "f", 513, std.u64.MAX).text.ends_with("x\n")
+    let wide = lines_of("${"y".repeat(60_000)}\nz\n", "f", 1, std.u64.MAX).text
+    assert wide.contains("[line 1 of 2 is longer than") && wide.ends_with("Use offset 2 for the next line.]")
+}
+
+@target(os: "linux", os: "macos")
+test "a file that changed since an agent read it is not written over, once" {
+    provide { std.sys.Host, std.os.Libc } {
+        let disk = Disk {}
+        let mine = Seen {}
+        let other = Seen {}
+        let top = "/tmp/liner-stale-${std.sys.Clock.now()}"
+        assert !write_file(mut disk, mut mine, top, "a", "one\ntwo\n").error
+        assert !write_file(mut disk, mut mine, top, "a", "one\n2\n").error
+        assert !read_file(mut disk, mut other, top, "a", 1, std.u64.MAX).error
+        assert !edit_file(mut disk, mut other, top, "a", swap("one", "1")).error
+        assert write_file(mut disk, mut mine, top, "a", "mine").text.contains("has changed since you last read it")
+        assert (std.sys.Fs.read_text("$top/a") ?? "") == "1\n2\n"
+        assert !write_file(mut disk, mut mine, top, "a", "mine").error
+        // An edit of one place doesn't make the other changes known.
+        assert !edit_file(mut disk, mut other, top, "a", swap("mine", "ours")).error
+        assert write_file(mut disk, mut other, top, "a", "x").error
+        // What nobody has read, or what is gone, can be written.
+        assert !write_file(mut disk, mut Seen {}, top, "a", "new").error
+        assert (try std.sys.Fs.remove("$top/a")) is .Ok(_)
+        assert !write_file(mut disk, mut mine, top, "a", "again").error
+        let _ = try std.sys.Fs.remove_tree(top)
+    }
+}

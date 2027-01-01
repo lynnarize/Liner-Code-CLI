@@ -32,6 +32,52 @@ pub const MOVED: str = "The working folder is now"
 /// Asks an agent whose conversation has grown too long for the notes it will go on with.
 pub const NOTES_PLEASE: str = "This conversation is getting too long. It will now be replaced by your notes and the messages you were given, and you will go on from those alone. Write the notes, in this order: what you have done, with the files you changed; what you found out that you still need, such as paths, commands, names and exact error messages; decisions and the reasons for them; agents you started, with their ids and what each is for; what is left, and the very next step. Be exact and leave out what no longer matters. Reply with only the notes and call no tools."
 
+/// What an agent hears when its reply reached the output limit.
+pub const CUT_SHORT: str = "[Liner: your reply reached the output limit and was cut there. Go on exactly where it stops, without saying it again. A tool call that was cut did not run: make it again in smaller parts, such as a long file in several edits.]"
+
+/// What an agent hears once when it changed code, ran nothing and wants to end.
+pub const CHECK_FIRST: str = "[Liner: you changed code and have run nothing since. Before you end, check it the way this project does, with its tests, its type check or its build, or run the part that you changed. Repair what fails. If nothing here can be run, leave it. Then give your whole final answer, and say what you ran or that you could not.]"
+
+/// How many bytes of one message or result go into a history that was too long.
+priv const MOST_OF_ONE: u64 = 3000
+
+/// What an agent has done so far, as text, for its notes: newest messages first when there is no room for all. `times` says how often
+/// the service has found the conversation too long, and each time halves it.
+pub fn short_history(history: std.bytes.Bytes, times: u64) -> str {
+    let room = history.len() >> std.num.min(times, 10)
+    let parts: Vec<str> = []
+    try {
+        let all = std.json.Cursor.new("[${history.to_str() ?? ""}]")
+        while all.next_elem()? is .Some(message) {
+            for part in parts_in(std.bytes.to_str(message.raw()?) ?? "")? {
+                match part {
+                    Part.User { text } => parts.push("User: ${middle_cut(text)}"),
+                    Part.Picture { .. } => parts.push("User: (an image)"),
+                    Part.Model { text } => parts.push("You: ${middle_cut(text)}"),
+                    Part.Call { call } => parts.push("You called ${call.name}: ${middle_cut(call.input)}"),
+                    Part.Result { result, .. } => parts.push("${if result.error { "It failed" } else { "Result" }}: ${middle_cut(result.text)}"),
+                }
+            }
+        }
+    } catch { std.json.Bad { .. } => () }
+    let from = parts.len()
+    let size: u64 = 0
+    while from > 0 && size + parts[from - 1].len() <= room {
+        from -= 1
+        size += parts[from].len()
+    }
+    let out = "This is the conversation that you are in, with long parts cut"
+    out.push(if from > 0 { " and the first $from parts left out:" } else { ":" })
+    "$out\n\n<conversation>\n${std.text.join(parts.slice(from, parts.len()), "\n\n")}\n</conversation>\n\n$NOTES_PLEASE"
+}
+
+priv fn middle_cut(text: str) -> str {
+    if text.len() <= MOST_OF_ONE { return text.clone() }
+    let head = text[0..text.floor_char_boundary(MOST_OF_ONE / 2)]
+    let from = text.floor_char_boundary(text.len() - MOST_OF_ONE / 2)
+    "$head\n[${from - head.len()} bytes left out]\n${text[from..text.len()]}"
+}
+
 /// What to add when the conversation has images.
 pub const NOTES_ON_PICTURES: str = "You won't see the images in this conversation again either, so write down what matters of what they show."
 
@@ -78,7 +124,10 @@ pub const OWN_COMMAND: str = "I ran this command myself, for you to know:"
 pub const FILES_MOVED: str = "Files have changed, because I used"
 
 /// Whether Liner wrote this message about something that the person did.
-pub fn is_note(text: str) -> bool { text.starts_with(OWN_COMMAND) || text.starts_with(FILES_MOVED) }
+pub fn is_note(text: str) -> bool { text.starts_with(OWN_COMMAND) || text.starts_with(FILES_MOVED) || text.starts_with(FROM_LINER) }
+
+/// How what Liner itself tells an agent begins.
+pub const FROM_LINER: str = "[Liner: "
 
 // Work that nobody watches
 

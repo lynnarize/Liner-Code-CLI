@@ -64,17 +64,18 @@ test "a shortened conversation keeps the latest messages and the notes" {
 test "saving keeps permissions and links" {
     provide { std.sys.Host, std.os.Libc } {
         let disk = Disk {}
+        let seen = Seen {}
         let top = "/tmp/liner-save-${std.sys.Clock.now()}"
         assert (try std.sys.Fs.make_dir_all(top)) is .Ok(_)
         let script = std.bytes.of_str("$top/run.sh")
         assert (try std.os.replace_file_bytes_with_mode(script.view_of(), [], std.os.Durability.RenameOnly, 448)) is .Ok(_)
         assert (try std.os.symlink("run.sh", "$top/link")) is .Ok(_)
-        assert !write_file(mut disk, "/", "$top/link", "two").error
-        assert !edit_file(mut disk, "/", "$top/link", [Change { old: "two", new: "three" }]).error
+        assert !write_file(mut disk, mut seen, "/", "$top/link", "two").error
+        assert !edit_file(mut disk, mut seen, "/", "$top/link", [Change { old: "two", new: "three" }]).error
         assert (std.sys.Fs.read_text("$top/run.sh") ?? "") == "three"
         assert (std.sys.Fs.read_link("$top/link") ?? "") == "run.sh"
         assert (try std.sys.Fs.stat("$top/run.sh")) is .Ok(stat) && stat.mode & 511 == 448
-        assert write_file(mut disk, "/", top, "x").error
+        assert write_file(mut disk, mut seen, "/", top, "x").error
         assert disk.read == 3 && disk.written == 8
         let _ = try std.sys.Fs.remove_tree(top)
     }

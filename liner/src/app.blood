@@ -255,7 +255,7 @@ priv fn App.show_question(mut a: App, s: Swarm) needs { std.sys.Clock } {
         Tool.Bash { command } => a.question.ask(if s.guard.plan && harm_in(command) == Harm.None && !looks_only(q.tool) { "$who only plans, but this may change something:" } else { match harm_in(command) {
             Harm.Shared => "$who wants to overwrite or delete something that others see:",
             Harm.OwnWork => "$who wants to throw work away:",
-            _ => "$who wants to run:",
+            _ => if s.box.boxing != Boxing.Off && is_outside(command) { "$who wants to run this outside the sandbox:" } else { "$who wants to run:" },
         } }, command),
         Tool.Write { path, content } => a.question.ask("$who wants to write a file outside this folder, or one of Git's:", "$path\n\n$content"),
         Tool.Edit { path, changes } => {
@@ -308,7 +308,7 @@ priv fn App.answer_plan(mut a: App, mut s: Swarm, value: str) needs { std.sys.Ho
 }
 
 /// Turns plan mode on or off.
-priv fn App.set_plan(mut a: App, mut s: Swarm, on: bool) needs { std.sys.Host, std.os.Libc } {
+priv fn App.set_plan(mut a: App, mut s: Swarm, on: bool) needs { std.sys.Host, std.os.Libc, tls.Tls } {
     a.plan_from_ns = 0
     s.guard.plan = on
     if !on { s.release_allowed() }
@@ -1176,7 +1176,8 @@ priv fn App.export(mut a: App, s: Swarm, path: str) needs { std.sys.Host, std.os
         },
     }
     let disk = Disk {}
-    let written = write_file(mut disk, s.folder, to, as_markdown(saved.shown))
+    let seen = Seen {}
+    let written = write_file(mut disk, mut seen, s.folder, to, as_markdown(saved.shown))
     a.transcript.add(if written.error { Kind.Trouble } else { Kind.Info }, if written.error { written.text.clone() } else { "Saved this conversation in $to." })
 }
 

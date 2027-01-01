@@ -83,7 +83,7 @@ priv fn phrase(tool: Tool) -> (str, str, str, str) {
         Tool.Read { path, .. } => ("Reading", "Read", "Read", path.clone()),
         Tool.Write { path, .. } => ("Writing", "Wrote", "Write", path.clone()),
         Tool.Edit { path, .. } => ("Changing", "Changed", "Change", path.clone()),
-        Tool.Bash { command } => ("Running", "Ran", "Run", first_line(command)),
+        Tool.Bash { command } => ("Running", "Ran", "Run", first_line(shown_command(command))),
         Tool.Search { pattern, path, glob, .. } => {
             let place = if path.is_empty() || path == "." { "" } else { " in $path" }
             if pattern.is_empty() { ("Listing", "Listed", "List", "$glob$place") } else { ("Searching", "Searched", "Search", "$pattern$place${if glob.is_empty() { "" } else { " ($glob)" }}") }

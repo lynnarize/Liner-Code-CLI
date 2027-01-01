@@ -60,7 +60,7 @@ pub fn file_tools() -> Vec<ToolSpec> {
     [
         ToolSpec {
             name: "read",
-            description: "Read a text file, or look at a PNG, JPEG, GIF or WebP image. Long files are cut at $MAX_OUTPUT bytes: use offset (first line, from 1) and limit (number of lines) to read more.",
+            description: "Read a text file, or look at a PNG, JPEG, GIF or WebP image. Long files are cut at $MAX_OUTPUT bytes, with a note on the line to go on from: use offset (first line, from 1) and limit (number of lines) to read more.",
             schema: r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}"#,
         },
         ToolSpec {
@@ -75,7 +75,7 @@ pub fn file_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "bash",
-            description: "Run a shell command in the working folder and return its output. It is stopped after ${COMMAND_LIMIT_NS / 1_000_000_000} seconds. A long output loses its middle. What it leaves running in the background, such as a server, ends when this session does.",
+            description: "Run a shell command in the working folder and return its output. It is stopped after ${COMMAND_LIMIT_NS / 1_000_000_000} seconds. Of a long output you get the start and the end, and the path of a file with all of it. What it leaves running in the background, such as a server, ends when this session does.",
             schema: r#"{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}"#,
         },
         ToolSpec {
@@ -224,6 +224,15 @@ pub fn one_line(text: str) -> str {
 /// The start of a line, for places with little room.
 pub fn shortened(line: str) -> str { if line.len() <= SHORT { line.clone() } else { "${line[0..line.floor_char_boundary(SHORT)].trim()}..." } }
 
+/// Endings of files that nobody runs or builds.
+priv const ONLY_WORDS: [str; 10] = [".md", ".mdx", ".markdown", ".txt", ".rst", ".adoc", ".csv", ".log", "LICENSE", ".gitignore"]
+
+/// Whether a change of `path` can break something that a command would show.
+pub fn can_break(path: str) -> bool {
+    for ending in ONLY_WORDS { if path.ends_with(ending) { return false } }
+    true
+}
+
 priv fn ids_in(input: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
     let out: Vec<u64> = []
     let .Some(ids) = input.opt_field("ids")? else { return out }
@@ -250,18 +259,57 @@ priv fn trouble_with(folder: str, path: str, whole: bool) -> Option<str> needs {
     if whole && stat.len > MAX_READ { .Some("$path has ${stat.len} bytes; use bash to work on a part of it") } else { .None }
 }
 
-pub fn read_file(mut disk: Disk, folder: str, path: str, offset: u64, limit: u64) -> ToolResult needs { std.sys.Fs } {
+/// What an agent knows of the files that it has read and written: a fingerprint of each, as it saw it last.
+pub struct Seen { priv files: Map<str, str> = Map.new() }
+
+/// Tells one content of a file from another.
+pub fn print_of_bytes(bytes: [u8]) -> str {
+    let print = std.hash.blake3(bytes)
+    std.enc.hex_str(print[0..16])
+}
+
+priv fn Seen.note(mut seen: Seen, path: str, text: str) { seen.files.insert(path.clone(), print_of_bytes(std.bytes.of_str(text).view_of())) }
+
+/// Whether the file at `path` is no longer what the agent saw. A file that it never saw doesn't count, and neither does one that is gone.
+priv fn Seen.is_stale(seen: Seen, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(print) = seen.files.lookup(path) else { return false }
+    let now: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, MAX_READ)
+    if now is .Some(bytes) { print_of_bytes(bytes.view_of()) != print } else { false }
+}
+
+pub fn read_file(mut disk: Disk, mut seen: Seen, folder: str, path: str, offset: u64, limit: u64) -> ToolResult needs { std.sys.Fs } {
     try {
         if trouble_with(folder, path, true)? is .Some(why) { return failed(why) }
         let bytes = std.sys.Fs.read_regular_bounded(within(folder, path), MAX_READ)?
         disk.read += bytes.len()
-        let text = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move bytes))
-        if offset <= 1 && limit == std.u64.MAX { return ToolResult { text: cut(text) } }
-        let lines = text.split("\n")
-        let from = std.num.min(std.num.max(offset, 1) - 1, lines.len())
-        let to = from + std.num.min(limit, lines.len() - from)
-        ToolResult { text: cut(std.text.join(lines.slice(from, to), "\n")) }
+        seen.files.insert(within(folder, path), print_of_bytes(bytes.view_of()))
+        lines_of(std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move bytes)), path, offset, limit)
     } catch { e => failed("$e") }
+}
+
+/// The lines of `text` from `offset` on, whole, as many as fit. A note says where to go on when there are more.
+priv fn lines_of(text: str, path: str, offset: u64, limit: u64) -> ToolResult {
+    if offset <= 1 && limit == std.u64.MAX && text.len() <= MAX_OUTPUT { return ToolResult { text: text.clone() } }
+    let lines = text.split("\n")
+    // The last line break ends a line and begins none.
+    let count = if text.ends_with("\n") { lines.len() - 1 } else { lines.len() }
+    let from = std.num.max(offset, 1) - 1
+    if from > 0 && from >= count { return failed("$path has only $count lines") }
+    let to = from + std.num.min(limit, lines.len() - from)
+    let end = from
+    let size: u64 = 0
+    while end < to && size + lines[end].len() + 1 <= MAX_OUTPUT + 1 {
+        size += lines[end].len() + 1
+        end += 1
+    }
+    if end == from && end < to {
+        // A file made by a program can be one line.
+        let next = if end + 1 < count { " Use offset ${end + 2} for the next line." } else { "" }
+        return ToolResult { text: "${cut(lines[end])}\n[line ${end + 1} of $count is longer than $MAX_OUTPUT bytes; use bash to see a part of its rest.$next]" }
+    }
+    let out = std.text.join(lines.slice(from, end), "\n")
+    if end < count { out.push("\n[lines ${from + 1} to $end of $count; use offset ${end + 1} to go on]") }
+    ToolResult { text: out }
 }
 
 /// Replaces `path` in one step, so nobody sees half a file. A file that exists keeps its permissions, and a link stays a
@@ -280,21 +328,28 @@ pub fn save_bytes(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs, std.os.
     }
 }
 
-pub fn write_file(mut disk: Disk, folder: str, path: str, content: str) -> ToolResult needs { std.sys.Fs, std.os.Libc } {
+pub fn write_file(mut disk: Disk, mut seen: Seen, folder: str, path: str, content: str) -> ToolResult needs { std.sys.Fs, std.os.Libc } {
     try {
         let real = within(folder, path)
         std.sys.Fs.make_dir_all(parent_of(real) ?? "/")?
         if std.sys.Fs.exists(real)? && trouble_with(folder, path, false)? is .Some(why) { return failed(why) }
+        if seen.is_stale(real) {
+            // It is said once. An agent that means it can write again.
+            let _ = seen.files.remove(real)
+            return failed("$path has changed since you last read it, perhaps by another agent, a command or the user, so it was not written. Read it again, and prefer edit, which keeps what others changed.")
+        }
         save(real, content)?
         disk.written += content.len()
+        seen.note(real, content)
         ToolResult { text: "Wrote ${content.len()} bytes to $path" }
     } catch { e => failed("$e") }
 }
 
-pub fn edit_file(mut disk: Disk, folder: str, path: str, changes: Vec<Change>) -> ToolResult needs { std.sys.Fs, std.os.Libc } {
+pub fn edit_file(mut disk: Disk, mut seen: Seen, folder: str, path: str, changes: Vec<Change>) -> ToolResult needs { std.sys.Fs, std.os.Libc } {
+    let real = within(folder, path)
     let before: str = try {
         if trouble_with(folder, path, true)? is .Some(why) { return failed(why) }
-        std.sys.Fs.read_text(within(folder, path))?
+        std.sys.Fs.read_text(real)?
     } catch {
         std.Malformed { .. } => return failed("$path is not a text file"),
         std.sys.IoError { kind, .. } => return failed("could not read $path: $kind"),
@@ -302,42 +357,159 @@ pub fn edit_file(mut disk: Disk, folder: str, path: str, changes: Vec<Change>) -
     disk.read += before.len()
     let after: str = match (try apply_changes(before, changes)) {
         .Ok(text) => text,
-        .Err(e) => return failed("${e.why}; $path was not changed"),
+        .Err(e) => return failed("${e.why}; $path was not changed${if e.near.is_empty() { "" } else { ". ${e.near}" }}"),
     }
     try {
-        save(within(folder, path), after)?
+        // What others changed elsewhere in the file is still news to this agent.
+        let known = seen.files.lookup(real) ?? ""
+        let is_current = known == print_of_bytes(std.bytes.of_str(before).view_of())
+        save(real, after)?
         disk.written += after.len()
+        if is_current { seen.note(real, after) }
         ToolResult { text: "Made ${changes.len()} edits in $path" }
     } catch { e => failed("$e") }
 }
 
-priv struct EditRefused { why: str }
+/// `near` shows what the file has instead, if anything in it is close.
+priv struct EditRefused { why: str, near: str = "" }
+
+/// Where an edit goes in a file, in bytes, and which edit it is.
+@derive(Copy)
+priv struct Spot { from: u64, to: u64, edit: u64 }
 
 /// Every change is matched against `before`, so their order does not matter.
 priv fn apply_changes(before: str, changes: Vec<Change>) -> str fails { EditRefused } {
     if changes.is_empty() { fail EditRefused { why: "edits is empty" } }
     let windows = before.contains("\r\n")
-    let spots: Vec<(u64, u64)> = []
+    let spots: Vec<Spot> = []
+    let plain: Option<Plain> = .None
     for i in 0..changes.len() {
         let old = to_endings(changes[i].old, windows)
         if old.is_empty() { fail EditRefused { why: "oldText of edit ${i + 1} is empty" } }
-        let at = before.find(old) catch { NotFound { .. } => fail EditRefused { why: "oldText of edit ${i + 1} was not found" } }
-        if (try before.find_from(old, at + 1)) is .Ok(_) {
-            fail EditRefused { why: "oldText of edit ${i + 1} occurs more than once" }
+        if (try before.find(old)) is .Ok(at) {
+            if (try before.find_from(old, at + 1)) is .Ok(_) { fail EditRefused { why: "oldText of edit ${i + 1} occurs more than once" } }
+            spots.push(Spot { from: at, to: at + old.len(), edit: i })
+            continue
         }
-        spots.push((at, i))
+        if plain.is_none() { plain = .Some(plain_of(before)) }
+        let .Some(simple) = plain else { continue }
+        let found = simple.places_of(changes[i].old)
+        if found.is_empty() { fail EditRefused { why: "oldText of edit ${i + 1} was not found", near: closest(before, changes[i].old) } }
+        if found.len() > 1 { fail EditRefused { why: "oldText of edit ${i + 1} occurs more than once, apart from spaces at the end of lines and the kind of quotes and dashes" } }
+        spots.push(Spot { from: found[0].0, to: found[0].1, edit: i })
     }
-    spots.sort_by_key { spot => spot.0 }
+    spots.sort_by_key { spot => spot.from }
     let out = ""
     let done: u64 = 0
-    for (at, i) in spots {
-        if at < done { fail EditRefused { why: "edits overlap" } }
-        out.push(before[done..at])
-        out.push(to_endings(changes[i].new, windows))
-        done = at + to_endings(changes[i].old, windows).len()
+    for spot in spots {
+        if spot.from < done { fail EditRefused { why: "edits overlap" } }
+        out.push(before[done..spot.from])
+        out.push(to_endings(changes[spot.edit].new, windows))
+        done = spot.to
     }
     out.push(before[done..before.len()])
     out
+}
+
+/// A text without what nobody sees: spaces at the end of lines, and the kind of its quotes, dashes and spaces.
+priv struct Plain {
+    text: str,
+    /// For each byte of `text`, where its character begins in the original, and where that ends.
+    from: Vec<u32>,
+    to: Vec<u32>,
+}
+
+/// What models write for a character that looks almost the same, or an empty text to leave it out.
+priv fn plain_char(c: str) -> str {
+    match c {
+        "\u{2018}" | "\u{2019}" | "\u{201A}" | "\u{201B}" => "'",
+        "\u{201C}" | "\u{201D}" | "\u{201E}" | "\u{201F}" => "\"",
+        "\u{2010}" | "\u{2011}" | "\u{2012}" | "\u{2013}" | "\u{2014}" | "\u{2015}" | "\u{2212}" => "-",
+        "\u{00A0}" | "\u{2002}" | "\u{2003}" | "\u{2004}" | "\u{2005}" | "\u{2006}" | "\u{2007}" | "\u{2008}" | "\u{2009}" | "\u{200A}" | "\u{202F}" | "\u{205F}" | "\u{3000}" => " ",
+        "\u{200B}" | "\u{FEFF}" => "",
+        _ => c.clone(),
+    }
+}
+
+/// A larger file has to be matched exactly, since this takes many times its size in memory.
+priv const MOST_PLAIN: u64 = 1_000_000
+
+priv fn plain_of(text: str) -> Plain {
+    let out = Plain { text: "", from: [], to: [] }
+    if text.len() > MOST_PLAIN { return out }
+    let at: u64 = 0
+    // Spaces count only once something follows them on their line.
+    let spaces: Vec<(u32, u32, str)> = []
+    while at < text.len() {
+        let first = text.byte(at)
+        let size: u64 = if first < 128 { 1 } else if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+        let c = plain_char(text[at..at + size].clone())
+        let place = (at.to_u32(), (at + size).to_u32(), c)
+        at += size
+        if place.2 == " " || place.2 == "\t" || place.2 == "\r" {
+            spaces.push(place)
+            continue
+        }
+        if place.2 != "\n" { for space in spaces { out.add(space) } }
+        spaces.clear()
+        out.add(place)
+    }
+    out
+}
+
+priv fn Plain.add(mut p: Plain, place: (u32, u32, str)) {
+    p.text.push(place.2)
+    for _ in 0..place.2.len() {
+        p.from.push(place.0)
+        p.to.push(place.1)
+    }
+}
+
+/// The first places, at most two, where the original has `wanted` apart from what nobody sees.
+priv fn Plain.places_of(p: Plain, wanted: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let old = plain_of(wanted).text
+    if old.trim().is_empty() { return out }
+    // Without the spaces after it, `x = 1` would also fit the start of `x = 10`.
+    let ends_line = wanted.ends_with(" ") || wanted.ends_with("\t") || wanted.ends_with("\r")
+    let at: u64 = 0
+    while out.len() < 2 {
+        at = p.text.find_from(old, at) catch { NotFound { .. } => return out }
+        let end = at + old.len()
+        if !ends_line || end == p.text.len() || p.text.byte(end) == '\n' { out.push((p.from[at].to_u64(), p.to[end - 1].to_u64())) }
+        at += 1
+        while at < p.text.len() && !p.text.is_char_boundary(at) { at += 1 }
+    }
+    out
+}
+
+/// How much of a file is shown when an edit does not fit it, and how much comparing that may take.
+priv const SHOWN_LINES: u64 = 20
+priv const MOST_COMPARED: u64 = 2_000_000
+
+/// The lines of a file that are most like `wanted`, for an agent whose edit was not found, or an empty text.
+priv fn closest(text: str, wanted: str) -> str {
+    let want: Vec<str> = []
+    for line in wanted.trim().split("\n") { want.push(line.trim().clone()) }
+    let lines = text.split("\n")
+    if want.len() * lines.len() > MOST_COMPARED { return "" }
+    let have: Vec<str> = []
+    for line in lines { have.push(line.trim().clone()) }
+    let best: u64 = 0
+    let place: u64 = 0
+    for at in 0..have.len() {
+        let same: u64 = 0
+        for i in 0..std.num.min(want.len(), have.len() - at) { if !want[i].is_empty() && want[i] == have[at + i] { same += 1 } }
+        if same > best {
+            best = same
+            place = at
+        }
+    }
+    if best == 0 { return "Read the file again and copy the text from there." }
+    let end = std.num.min(place + std.num.min(want.len(), SHOWN_LINES), lines.len())
+    let shown = std.text.join(lines.slice(place, end), "\n")
+    if shown.len() > 4000 { shown = "${shown[0..shown.floor_char_boundary(4000)]}..." }
+    "The closest lines are ${place + 1} to $end:\n$shown"
 }
 
 /// Models write `\n`. In a file that uses `\r\n`, their text gets the file's line endings.

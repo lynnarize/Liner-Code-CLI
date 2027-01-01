@@ -1,0 +1,266 @@
+/// The sandbox for the commands of agents: bubblewrap on Linux, and the one that comes with macOS there.
+///
+/// In it, a command can write only in the working folder and in a folder for temporary files, finds no keys in the usual
+/// places, and reaches no network unless that was allowed. Liner itself stays outside. Its own tools do too, and the guard
+/// holds them to the same places. The servers with tools and the commands that the person types have no such limits.
+namespace liner
+
+@derive(Copy, Eq)
+pub enum Boxing {
+    Off,
+    /// Without a network, so commands need no yes: nothing that they read can leave.
+    Closed,
+    /// With a network, for installing packages and the like.
+    Net,
+}
+
+pub fn boxing_named(name: str) -> Boxing fails { Stop } {
+    match name {
+        "" | "off" => Boxing.Off,
+        "on" => Boxing.Closed,
+        "net" => Boxing.Net,
+        _ => fail Stop { why: "the sandbox can be on, net (which leaves commands the network) or off, not $name" },
+    }
+}
+
+pub fn boxing_name(boxing: Boxing) -> str { match boxing { Boxing.Off => "off", Boxing.Closed => "on", Boxing.Net => "net" } }
+
+/// The sandbox as the start of a shell command, which takes what to run as its last words.
+pub struct Box {
+    pub boxing: Boxing = Boxing.Off,
+    /// For commands, and the same with a network.
+    priv usual: str = "",
+    priv open: str = "",
+    /// What commands find as `/tmp`, when that is not the real one.
+    pub temporary: str = "",
+}
+
+/// How a command begins that has to run outside. To a shell it is a comment.
+pub const OUTSIDE: str = "# outside the sandbox"
+
+pub fn is_outside(command: str) -> bool { command.trim().split("\n")[0].trim() == OUTSIDE }
+
+/// `command` for people to read.
+pub fn shown_command(command: str) -> str {
+    if !is_outside(command) { return command.clone() }
+    let text = command.trim()
+    "(outside the sandbox) ${text[OUTSIDE.len()..text.len()].trim()}"
+}
+
+/// `script` so that it runs in the sandbox, in the folder where the shell is, which is the one that it may change.
+pub fn Box.wrap(box: Box, script: str) -> str {
+    if box.boxing == Boxing.Off { script.clone() } else { "d=$$(pwd -P); exec ${box.usual} sh -c ${sh_quoted(script)}" }
+}
+
+/// The same for what the person wants done to get a copy of the project ready, such as `npm ci`. That mostly needs the network.
+pub fn Box.wrap_setup(box: Box, script: str) -> str {
+    if box.boxing == Boxing.Off { script.clone() } else { "d=$$(pwd -P); exec ${box.open} sh -c ${sh_quoted(script)}" }
+}
+
+/// What an agent hears when a command in the sandbox failed.
+pub fn Box.note(box: Box, attended: bool) -> str {
+    let limits = if box.boxing == Boxing.Closed { "has no network and can write only in the working folder, without its .git, and in /tmp" } else { "can write only in the working folder, without its .git, and in /tmp" }
+    let rest = if attended { "call it again with \"$OUTSIDE\" as its first line, and the user is asked." } else { "go on without it and say what you needed, since nobody is here to allow more." }
+    "\n[Liner: this ran in a sandbox that $limits. If that is why it failed, $rest]"
+}
+
+/// Places in the person's folder with keys, passwords and sign-ins.
+priv const PRIVATE: [str; 30] = [
+    ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".netrc", ".npmrc", ".yarnrc.yml", ".pypirc", ".git-credentials", ".pgpass", ".my.cnf", ".password-store", ".terraform.d",
+    ".config/gh", ".config/git/credentials", ".config/gcloud", ".config/op", ".config/google-chrome", ".config/chromium", ".mozilla", ".local/share/keyrings", ".cargo/credentials.toml",
+    ".claude", ".codex", ".local/share/opencode", "Library/Keychains", "Library/Application Support/Google/Chrome", "Library/Application Support/Firefox",
+]
+
+/// Endings of the names of settings that hold a secret, and settings that lead to programs outside.
+priv const SECRET_ENDINGS: [str; 6] = ["API_KEY", "ACCESS_KEY", "TOKEN", "SECRET", "PASSWORD", "PASSPHRASE"]
+priv const WAYS_OUT: [str; 5] = ["SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY", "GPG_AGENT_INFO"]
+
+priv fn lost_settings(key_names: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for (name, _) in std.sys.Env.vars() {
+        let lost = key_names.contains(name)
+        let large = std.text.ascii_upper_str(name)
+        for ending in SECRET_ENDINGS { if large.ends_with(ending) { lost = true } }
+        for way in WAYS_OUT { if name == way { lost = true } }
+        if lost { out.push(name.clone()) }
+    }
+    out
+}
+
+/// The private places that exist, with every link resolved, and whether each is a folder.
+priv fn private_places() -> Vec<(str, bool)> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<(str, bool)> = []
+    let places: Vec<str> = [home_folder()]
+    for name in PRIVATE { places.push(joined(person_folder(), name)) }
+    for place in places {
+        if !(std.sys.Fs.exists(place) ?? false) { continue }
+        let real = std.sys.Fs.resolve(place) catch { _ => continue }
+        let stat = std.sys.Fs.stat(real) catch { _ => continue }
+        out.push((real, stat.kind is .Dir))
+    }
+    out
+}
+
+/// Makes the sandbox for commands in `folder`, or in folders below it. They find what is in `temporary` as `/tmp`, and can
+/// read `shown`, though it lies in a private place. `key_names` are settings that no command gets.
+///
+/// It fails where there is none, since somebody who asked for it relies on it.
+pub fn make_box(boxing: Boxing, folder: str, temporary: str, shown: Vec<str>, key_names: Vec<str>) -> Box needs { std.sys.Host, std.os.Libc } fails { Stop } {
+    if boxing == Boxing.Off { return Box {} }
+    if on_windows() { fail Stop { why: "the sandbox works on Mac and Linux only. On Windows, install Liner inside WSL" } }
+    if folder == "/" { fail Stop { why: "the sandbox can't protect anything when the working folder is /" } }
+    let mac = std.os.target() is .MacOs
+    let box = if mac {
+        Box { boxing, usual: mac_box(boxing == Boxing.Net, folder, shown, key_names), open: mac_box(true, folder, shown, key_names) }
+    } else {
+        std.sys.Fs.make_dir_all(temporary) catch { e => fail Stop { why: "could not make $temporary for the sandbox: $e" } }
+        Box { boxing, usual: linux_box(boxing == Boxing.Net, folder, temporary, shown, key_names), open: linux_box(true, folder, temporary, shown, key_names), temporary: temporary.clone() }
+    }
+    let command = std.sys.shell_command(box.wrap("exit 0"))
+    command.cwd = folder.clone()
+    let tried = std.sys.Process.run_status(command) catch { _ => fail Stop { why: "could not try the sandbox" } }
+    if tried.status is std.sys.Exit.Code { code: 0 } { return box }
+    let help = if mac { "" } else if std.sys.which("bwrap", std.sys.WhichMode.BinaryOnly).is_none() { " It needs bubblewrap: install the package with that name." } else { " Some systems, such as Ubuntu 24.04 and containers, don't let bubblewrap work before an administrator allows it." }
+    fail Stop { why: "the sandbox does not work here: ${one_line(tried.stderr)}.$help Leave it out with --sandbox off" }
+}
+
+/// Words for a shell, in quotes. `"$d"` stays as it is.
+priv fn line_of(words: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for word in words { out.push(if word.starts_with("\"$$d") { word.clone() } else { sh_quoted(word) }) }
+    std.text.join(out, " ")
+}
+
+priv fn linux_box(net: bool, folder: str, temporary: str, shown: Vec<str>, key_names: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    // Everything ends with the command, and it has no terminal that it could type into.
+    let out: Vec<str> = ["bwrap", "--unshare-user", "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run"]
+    if net {
+        // Where names of computers are looked up.
+        for path in ["/run/systemd/resolve", "/run/resolvconf", "/run/NetworkManager/resolv.conf"] { add(mut out, "--ro-bind-try", path, path) }
+    } else { out.push("--unshare-net") }
+    // Sockets of other programs lie in the real one.
+    add(mut out, "--bind", temporary, "/tmp")
+    let places = private_places()
+    for (path, is_folder) in places { if holds(path, folder) { hide(mut out, path, is_folder) } }
+    for path in shown { add(mut out, "--ro-bind", path, path) }
+    add(mut out, "--bind", "\"$$d\"", "\"$$d\"")
+    for (path, is_folder) in places { if !holds(path, folder) { hide(mut out, path, is_folder) } }
+    // Git runs what its own files name, and it does that for the person too. Were only some of them closed, a command could
+    // move the folder away and put a changed copy in its place.
+    add(mut out, "--ro-bind-try", "\"$$d/.git\"", "\"$$d/.git\"")
+    // So that a command that writes there hears that it can't, now that all that lies in them has its place.
+    for (path, is_folder) in places { if is_folder { add(mut out, "--remount-ro", path) } }
+    for name in lost_settings(key_names) { add(mut out, "--unsetenv", name) }
+    // Caches that have to take something new, and lie where nothing can be written.
+    for (name, path) in [("TMPDIR", "/tmp"), ("npm_config_cache", "/tmp/.npm"), ("GOCACHE", "/tmp/.go-build"), ("PIP_CACHE_DIR", "/tmp/.pip")] { add(mut out, "--setenv", name, path) }
+    add(mut out, "--chdir", "\"$$d\"", "--")
+    line_of(out)
+}
+
+/// Whether `folder` is `path` or lies in it.
+pub fn holds(path: str, folder: str) -> bool { folder == path || folder.starts_with("$path/") }
+
+priv fn hide(mut out: Vec<str>, path: str, is_folder: bool) { if is_folder { add(mut out, "--tmpfs", path) } else { add(mut out, "--ro-bind", "/dev/null", path) } }
+
+priv fn add(mut out: Vec<str>, option: str, a: str, b: str = "") {
+    out.push(option.clone())
+    out.push(a.clone())
+    if !b.is_empty() { out.push(b.clone()) }
+}
+
+/// What programs on a Mac need to work at all.
+priv const MAC_BASE: str = """
+(version 1)
+(deny default)
+(allow process-exec) (allow process-fork)
+(allow process-info* (target same-sandbox))
+(allow signal (target same-sandbox))
+(allow file-read*) (allow file-map-executable)
+(allow sysctl-read) (allow user-preference-read) (allow pseudo-tty) (allow system-socket)
+(allow ipc-posix-sem) (allow ipc-posix-shm*)
+(allow iokit-open (iokit-registry-entry-class "RootDomainUserClient"))
+(allow mach-lookup
+  (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.opendirectoryd.membership")
+  (global-name "com.apple.system.logger") (global-name "com.apple.system.notification_center") (global-name "com.apple.logd")
+  (global-name "com.apple.bsd.dirhelper") (global-name "com.apple.PowerManagement.control"))
+(allow file-write-data (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (literal "/dev/stdout") (literal "/dev/stderr"))
+(allow file-read* file-write* file-ioctl (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$$"))
+(allow file-write* (subpath "/private/tmp"))
+"""
+
+/// With a network, programs also look up names and check certificates.
+priv const MAC_NET: str = """
+(allow network-outbound (remote ip)) (allow network-inbound (local ip)) (allow network-bind (local ip))
+(allow network-outbound (literal "/private/var/run/mDNSResponder"))
+(allow mach-lookup
+  (global-name "com.apple.trustd") (global-name "com.apple.trustd.agent") (global-name "com.apple.dnssd.service")
+  (global-name "com.apple.SystemConfiguration.configd") (global-name "com.apple.SystemConfiguration.DNSConfiguration") (global-name "com.apple.networkd"))
+"""
+
+/// Tests often start a server and talk to it.
+priv const MAC_LOCAL: str = """
+(allow network-bind (local ip "localhost:*")) (allow network-inbound (local ip "localhost:*")) (allow network-outbound (remote ip "localhost:*"))
+"""
+
+priv fn mac_box(net: bool, folder: str, shown: Vec<str>, key_names: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    // The last rule that fits counts.
+    let rules = "$MAC_BASE${if net { MAC_NET } else { MAC_LOCAL }}"
+    let own = std.sys.Fs.resolve(std.sys.temp_dir()) ?? "/private/tmp"
+    rules.push("(allow file-write* (subpath ${quoted(own)}))\n")
+    let places = private_places()
+    for (path, _) in places { if holds(path, folder) { rules.push("(deny file-read* file-write* (subpath ${quoted(path)}))\n") } }
+    for path in shown { rules.push("(allow file-read* (subpath ${quoted(path)}))\n") }
+    rules.push("(allow file-read* file-write* (subpath (param \"FOLDER\")))\n")
+    for (path, _) in places { if !holds(path, folder) { rules.push("(deny file-read* file-write* (subpath ${quoted(path)}))\n") } }
+    rules.push("(deny file-write* (subpath (string-append (param \"FOLDER\") \"/.git\")))\n")
+    let out: Vec<str> = ["env"]
+    for name in lost_settings(key_names) { add(mut out, "-u", name) }
+    for (name, path) in [("npm_config_cache", "/tmp/liner-npm"), ("GOCACHE", "/tmp/liner-go-build"), ("PIP_CACHE_DIR", "/tmp/liner-pip")] { out.push("$name=$path") }
+    add(mut out, "/usr/bin/sandbox-exec", "-p", rules)
+    "${line_of(out)} -D FOLDER=\"$$d\""
+}
+
+// In the loop
+
+/// Puts the commands of agents into the sandbox from here on. `shown` is what they may read in Liner's own folder,
+/// and `writable` where its tools may write.
+pub fn Swarm.box_in(mut s: Swarm, boxing: Boxing, folder: str, shown: Vec<str>, writable: Vec<str>) needs { std.sys.Host, std.os.Libc } fails { Stop } {
+    let names: Vec<str> = [s.endpoint.provider.key_name.clone()]
+    if s.fusion.sidekick is .Some(k) { names.push(k.provider.key_name.clone()) }
+    s.box = make_box(boxing, folder, joined(s.guard.outputs, "tmp"), shown, names)?
+    s.guard.boxing = boxing
+    if boxing == Boxing.Off { return }
+    s.guard.private = private_places().map({ place => place.0.clone() })
+    s.guard.shown = shown.clone()
+    s.guard.shown.push(s.guard.outputs.clone())
+    s.guard.writable = writable.clone()
+    let own = if s.box.temporary.is_empty() { "/tmp" } else { s.box.temporary.clone() }
+    s.guard.writable.push(std.sys.Fs.resolve(own) ?? own)
+}
+
+/// A command of agent `i`.
+pub fn Swarm.job_of(s: Swarm, i: u64, call: u64, folder: str, command: str) -> Job {
+    let job = Job.new(i, call, folder, command)
+    if s.box.boxing != Boxing.Off && !is_outside(command) { job.runs = if s.trial.on { s.trial.wrapped("(${s.box.wrap(command)})") } else { s.box.wrap(command) } } else if s.trial.on { job.runs = s.trial.wrapped(command) }
+    job
+}
+
+/// The file that an agent means by a path in `/tmp`: that of its commands, unless only the real one has it.
+pub fn Swarm.unboxed(s: Swarm, tool: Tool) -> Tool needs { std.sys.Fs } {
+    if s.box.temporary.is_empty() { return tool.clone() }
+    match tool {
+        Tool.Read { path, offset, limit } => Tool.Read { path: s.box.path_of(s.folder, path), offset, limit },
+        Tool.Write { path, content } => Tool.Write { path: s.box.path_of(s.folder, path), content: content.clone() },
+        Tool.Edit { path, changes } => Tool.Edit { path: s.box.path_of(s.folder, path), changes: changes.clone() },
+        Tool.Search { pattern, path, glob, any_case, limit } => Tool.Search { pattern: pattern.clone(), path: s.box.path_of(s.folder, path), glob: glob.clone(), any_case, limit },
+        _ => tool.clone(),
+    }
+}
+
+priv fn Box.path_of(box: Box, folder: str, path: str) -> str needs { std.sys.Fs } {
+    // The working folder itself is the same one in the sandbox, also when it lies in /tmp.
+    if holds(folder, path) { return path.clone() }
+    let .Ok(rest) = try std.text.strip_prefix(path, "/tmp/") else { return path.clone() }
+    let own = joined(box.temporary, rest)
+    if !(std.sys.Fs.exists(own) ?? false) && (std.sys.Fs.exists(path) ?? false) { path.clone() } else { own }
+}

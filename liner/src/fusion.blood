@@ -343,6 +343,7 @@ pub fn folder_changes(diff: str) -> str {
 
 /// Remembers what a write or an edit of an agent did.
 pub fn Swarm.note_change(mut s: Swarm, i: u64, tool: Tool, result: ToolResult) {
+    if !result.error { if tool is (Tool.Write { path, .. } | Tool.Edit { path, .. }) { if can_break(path) { s.agents[i].unchecked = true } } }
     if !s.fusion.on || i == LEAD || result.error { return }
     let path = match tool {
         Tool.Write { path, .. } => "$path (written whole)",
@@ -396,7 +397,7 @@ pub fn Swarm.take_changes(mut s: Swarm, i: u64) -> str {
 /// An agent has said its last words. Its check says whether it is done.
 pub fn Swarm.check_work(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
     s.agents[i].tries = 0
-    let words = s.agents[i].reply.text.clone()
+    let words = s.agents[i].take_words()
     let brief = s.fusion.briefs.lookup(i) ?? Brief {}
     if brief.check.is_empty() {
         s.settle(i, State.Done, words)
@@ -418,7 +419,7 @@ pub fn Swarm.check_work(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
     } else { s.put_question(i, CHECKING, tool) }
 }
 
-priv fn Swarm.run_check(mut s: Swarm, i: u64, tool: Tool) { if tool is Tool.Bash { command } { s.jobs.push(Job.new(i, CHECKING, s.folder, command)) } }
+priv fn Swarm.run_check(mut s: Swarm, i: u64, tool: Tool) { if tool is Tool.Bash { command } { s.jobs.push(s.job_of(i, CHECKING, s.folder, command)) } }
 
 /// An agent's check was not allowed to run.
 pub fn Swarm.skip_check(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {

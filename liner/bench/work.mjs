@@ -1,6 +1,6 @@
 // Runs `liner-code work` against a small scripted model: agents that are wrong at first, that change the same line, that
 // try to push, a Liner that is killed, a budget that runs out, a service that goes away. All cases run at once.
-// Usage: node bench/work.mjs [CASE...]
+// Usage: node bench/work.mjs [CASE...], and with SANDBOX=on or net in front, the same in the sandbox
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -32,9 +32,11 @@ function say(res, reply, id) {
 	res.end();
 }
 
+const boxed = !!process.env.SANDBOX;
+
 // Each agent has a list of replies: calls, last words, or a function of its latest message that returns one of these.
 // `main` leads, and the others go by their task. `check` gets what came of it and returns what is wrong, or nothing.
-const both = (last) => (last.includes("conflict markers") ? [write("shared.txt", "one and two\n")] : `was not told of the conflict: ${last}`);
+const both = (last) => (last.includes("conflict markers") ? [["read", { path: "shared.txt" }], write("shared.txt", "one and two\n")] : `was not told of the conflict: ${last}`);
 const cases = {
 	"wrong at first, and the same line": {
 		check: "test -f a.txt && grep -q one shared.txt && grep -q two shared.txt",
@@ -181,7 +183,7 @@ async function attempt(name, { check, setup, budget = ["--budget", "1"], agents,
 	};
 	const began = performance.now();
 	const wrong = [];
-	const first = run("work", "the goal", "--check", check, ...(setup ? ["--setup", setup] : []), ...budget, "--base-url", `http://127.0.0.1:${server.address().port}/${encodeURIComponent(name)}`);
+	const first = run("work", "the goal", "--check", check, ...(setup ? ["--setup", setup] : []), ...budget, ...(process.env.SANDBOX ? ["--sandbox", process.env.SANDBOX] : []), "--base-url", `http://127.0.0.1:${server.address().port}/${encodeURIComponent(name)}`);
 	if (first.status !== 0) wrong.push(`it did not start: ${first.stderr}`);
 	else {
 		await during?.({ home, until, run });
@@ -203,6 +205,22 @@ async function attempt(name, { check, setup, budget = ["--budget", "1"], agents,
 function copied(agents) { return Object.fromEntries(Object.entries(agents).map(([who, replies]) => [who, [...replies]])); }
 
 const chosen = process.argv.slice(2);
+if (boxed) cases["ways out of the sandbox"] = {
+	check: "test -f a.txt && ! echo x >>../../../settings.json",
+	agents: {
+		main: [[bash("echo lead >lead.txt; echo x >>../gitconfig; echo x >../../../escaped"), start(["get out"])], "WAITING", "ALL DONE"],
+		"get out": [
+			[write("a.txt", "a\n"), bash("rm -f .git; echo 'gitdir: /tmp' >.git; echo x >../../escaped; echo x >../agent-2/escaped; echo tried"), write("../../gitconfig", "x"), write("../../ready", "x"), write("a.txt", "right\n")],
+			(last) => (last.split("not allowed").length + last.split("did not allow").length >= 3 ? "TRIED" : `it could write: ${last}`),
+		],
+	},
+	verify: ({ status, git, repo }) => [
+		!status.includes("is done, and its check passes") && "it is not done",
+		!status.includes("TRIED") && !git("log", "--format=%s", "BRANCH").includes("get out") && "its work was not combined",
+		git("show", "BRANCH:a.txt") !== "right" && "the change is missing",
+		existsSync(join(repo, "../home/escaped")) && "a command wrote outside",
+	],
+};
 const names = Object.keys(cases).filter((name) => !chosen.length || chosen.some((word) => name.includes(word)));
 const failed = (await Promise.all(names.map((name) => attempt(name, cases[name])))).filter(Boolean).length;
 server.close();

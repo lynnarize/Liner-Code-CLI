@@ -107,10 +107,10 @@ test "a Chat Completions reply survives what services do differently" {
 test "an OpenAI reply that is cut off or refused is not taken for an answer" {
     assert heard(Format.Responses, [r#"{"type":"response.output_text.delta","delta":"hi"}"#], 64).ending() is Ending.Retry { .. }
     assert heard(Format.Chat, [r#"{"choices":[{"delta":{"content":"hi"}}]}"#, "[DONE]"], 64).ending() is Ending.Retry { .. }
-    assert heard(Format.Chat, [r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":"length"}]}"#], 64).ending() is Ending.Failed { .. }
-    assert heard(Format.Responses, [r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#], 64).ending() is Ending.Failed { .. }
+    assert heard(Format.Chat, [r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":"length"}]}"#], 64).ending() is Ending.Cut
+    assert heard(Format.Responses, [r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#], 64).ending() is Ending.Cut
     assert heard(Format.Responses, [r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"no"}}}"#], 64).ending() is Ending.Retry { why: "server_error: no" }
-    assert heard(Format.Responses, [r#"{"type":"error","code":"context_length_exceeded","message":"long"}"#], 64).ending() is Ending.Failed { .. }
+    assert heard(Format.Responses, [r#"{"type":"error","code":"context_length_exceeded","message":"long"}"#], 64).ending() is Ending.TooLong { .. }
     assert heard(Format.Chat, [r#"{"error":{"message":"busy","code":503}}"#], 64).ending() is Ending.Retry { why: "busy" }
     let broken = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"bash","arguments":"{\"comm"}}]},"finish_reason":"tool_calls"}]}"#
     assert heard(Format.Chat, [broken], 64).ending() is Ending.Retry { .. }

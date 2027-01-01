@@ -48,6 +48,10 @@ pub enum Ending {
     /// Asking again may work.
     Retry { why: str },
     Failed { why: str },
+    /// The conversation does not fit into the model. A shorter one may.
+    TooLong { why: str },
+    /// The reply reached the output limit, so its end is missing.
+    Cut,
 }
 
 @derive(Copy, Eq)
@@ -68,6 +72,10 @@ pub struct Reply {
     priv thinking: str = "",
     /// Finished content blocks as JSON, separated by commas.
     priv blocks: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// How much of `blocks` a conversation can go on from: up to the last one that is not thinking.
+    priv sound: u64 = 0,
+    /// Whether a call came that is not valid JSON. At the output limit, that is only where the reply was cut.
+    priv broken: bool = false,
     /// In Chat Completions, where the service puts each of `calls`, and what else it said about it.
     priv places: Vec<u64> = [],
     priv extras: Vec<str> = [],
@@ -212,6 +220,24 @@ pub fn Reply.message(r: Reply) -> Option<str> {
     .Some("{\"role\":\"assistant\",\"content\":[${r.blocks.to_str() ?? ""}]}")
 }
 
+/// Takes away what the output limit cut: a call that is not whole, and thinking that nothing follows, which services refuse.
+pub fn Reply.keep_whole(mut r: Reply) {
+    if r.format == Format.Chat {
+        let calls = std.mem.replace<Vec<ToolCall>>(mut r.calls, [])
+        let extras = std.mem.replace<Vec<str>>(mut r.extras, [])
+        for i in 0..calls.len() {
+            if !is_json_object(calls[i].input) { continue }
+            r.calls.push(calls[i].clone())
+            r.extras.push(extras[i].clone())
+        }
+        if r.calls.is_empty() && r.text.trim().is_empty() { r.thinking = "" }
+        return
+    }
+    let whole = std.bytes.Bytes.new()
+    whole.push_bytes(r.blocks.view_of()[0..r.sound])
+    r.blocks = move whole
+}
+
 /// Everything the model said in this reply.
 pub fn Reply.all_text(r: Reply) -> str {
     let texts: Vec<str> = []
@@ -349,7 +375,7 @@ priv fn Reply.on_event(mut r: Reply, data: str, mut added: str) fails { std.json
         "error" => {
             let error = root.field("error")?
             let why = "${error.str_or("type", "error")?}: ${error.str_or("message", "")?}"
-            r.fault = .Some(if is_final(error.str_or("type", "")?) { Ending.Failed { why } } else { Ending.Retry { why } })
+            r.fault = .Some(if is_too_long(why) { Ending.TooLong { why } } else if is_final(error.str_or("type", "")?) { Ending.Failed { why } } else { Ending.Retry { why } })
         },
         _ => (),
     }
@@ -371,7 +397,7 @@ priv fn Reply.on_item_event(mut r: Reply, data: str, mut added: str) fails { std
             let item = root.field("item")?
             if part_of_item(item)? is .Some(Part.Call { call }) {
                 if !is_json_object(call.input) {
-                    r.fault = .Some(Ending.Retry { why: BROKEN_CALL })
+                    r.broken = true
                     return
                 }
                 r.calls.push(call.clone())
@@ -380,6 +406,7 @@ priv fn Reply.on_item_event(mut r: Reply, data: str, mut added: str) fails { std
             r.blocks.push_str("{\"type\":\"item\",\"item\":")
             r.blocks.push_bytes(item.raw()?)
             r.blocks.push_str("}")
+            if item.str_or("type", "")? != "reasoning" { r.sound = r.blocks.len() }
         },
         "response.completed" => {
             if root.field("response")?.opt_field("usage")? is .Some(usage) { r.count_openai(usage)? }
@@ -482,7 +509,7 @@ priv fn stop_of(reason: str, calls: bool) -> str {
 
 priv fn Reply.fail_with(mut r: Reply, error: std.json.Cursor) {
     let why = error_text(error)
-    r.fault = .Some(if is_final(error_code(error)) { Ending.Failed { why } } else { Ending.Retry { why } })
+    r.fault = .Some(if is_too_long(why) { Ending.TooLong { why } } else if is_final(error_code(error)) { Ending.Failed { why } } else { Ending.Retry { why } })
 }
 
 /// OpenAI counts what came from the cache as part of the input.
@@ -538,6 +565,7 @@ priv fn Reply.end_block(mut r: Reply) {
             r.blocks.push_str("{\"type\":\"text\",\"text\":")
             std.json.push_str(mut r.blocks, r.text)
             r.blocks.push_str("}")
+            r.sound = r.blocks.len()
         },
         Block.Thinking => {
             r.comma()
@@ -551,7 +579,9 @@ priv fn Reply.end_block(mut r: Reply) {
             let last = r.calls.len() - 1
             if r.calls[last].input.is_empty() { r.calls[last].input = "{}" }
             if !is_json_object(r.calls[last].input) {
-                r.fault = .Some(Ending.Retry { why: BROKEN_CALL })
+                r.broken = true
+                let _ = try r.calls.pop()
+                r.block = Block.None
                 return
             }
             r.comma()
@@ -560,6 +590,7 @@ priv fn Reply.end_block(mut r: Reply) {
             r.blocks.push_str(",\"name\":")
             std.json.push_str(mut r.blocks, r.calls[last].name)
             r.blocks.push_str(",\"input\":${r.calls[last].input}}")
+            r.sound = r.blocks.len()
         },
         Block.Verbatim | Block.None => (),
     }
@@ -578,12 +609,13 @@ pub fn Reply.stop_reason(r: Reply) -> str { r.stop.clone() }
 /// What to do now that the stream is over.
 pub fn Reply.ending(r: Reply) -> Ending {
     if r.fault is .Some(fault) { return fault.clone() }
-    if r.format == Format.Chat && r.ended && r.calls.any({ call => !is_json_object(call.input) }) { return Ending.Retry { why: BROKEN_CALL } }
+    if r.ended && r.stop == "max_tokens" { return Ending.Cut }
+    if r.broken || (r.format == Format.Chat && r.ended && r.calls.any({ call => !is_json_object(call.input) })) { return Ending.Retry { why: BROKEN_CALL } }
     if !r.ended { return Ending.Retry { why: "the model's reply was cut off" } }
     match r.stop {
         "tool_use" => if r.calls.is_empty() { Ending.Failed { why: "the model asked for tools but named none" } } else { Ending.Tools },
         "end_turn" | "stop_sequence" => Ending.Done,
-        "max_tokens" => Ending.Failed { why: "the reply reached the output limit" },
+        "model_context_window_exceeded" => Ending.TooLong { why: "the conversation reached the limit of the model" },
         "refusal" => Ending.Failed { why: "the model declined this request" },
         other => Ending.Failed { why: "the model stopped with \"$other\"" },
     }
@@ -604,5 +636,19 @@ pub fn http_ending(status: u16, advice: str, body: str) -> Ending {
     } catch { std.json.Bad { .. } => body.clone() }
     let why = "HTTP $status: $message"
     let retry = code != "insufficient_quota" && advice != "false" && (advice == "true" || status == 408 || status == 409 || status == 429 || status >= 500)
+    if (status == 400 || status == 413 || status == 422) && (status == 413 || is_too_long("$code $message")) { return Ending.TooLong { why } }
     if retry { Ending.Retry { why } } else { Ending.Failed { why } }
+}
+
+/// How services say that a conversation is too long for the model, in small letters. There is no common code for it.
+priv const TOO_LONG: [str; 16] = [
+    "context_length_exceeded", "model_context_window_exceeded", "prompt is too long", "input is too long", "request_too_large", "exceed context limit", "context window",
+    "context length", "maximum context", "maximum prompt length", "maximum allowed input length", "maximum number of tokens allowed", "exceeded model token limit",
+    "reduce the length of the messages", "too many input tokens", "larger than the maximum context",
+]
+
+pub fn is_too_long(why: str) -> bool {
+    let text = std.text.ascii_lower_str(why)
+    for words in TOO_LONG { if text.contains(words) { return true } }
+    false
 }

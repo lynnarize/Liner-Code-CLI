@@ -8,6 +8,8 @@ pub struct Job {
     pub agent: u64,
     pub call: u64,
     pub command: str,
+    /// What the shell gets, if that is not the command itself.
+    pub runs: str = "",
     /// Where it runs.
     pub folder: str,
     pub limit_ns: u64 = COMMAND_LIMIT_NS,
@@ -16,6 +18,11 @@ pub struct Job {
     /// What came after them. Only its last `LAST_KEPT` bytes count, where a build or a test says what went wrong.
     priv tail: std.bytes.Bytes = std.bytes.Bytes.new(),
     priv printed: u64 = 0,
+    /// The folder for the whole output of commands that print more than an agent is given, or empty to keep none.
+    pub outputs: str = "",
+    /// The file there with all that it printed, once that is too much, and how many bytes it has.
+    priv file: str = "",
+    priv filed: u64 = 0,
     priv started_ns: u64 = 0,
     /// When it last printed something, or started.
     priv heard_ns: u64 = 0,
@@ -31,6 +38,10 @@ priv const LAST_KEPT: u64 = 38_400
 priv const LOOK_BYTES: u64 = 1_048_576
 /// A command that prints more than this has gone wrong.
 priv const MOST_PRINTED: u64 = 1_073_741_824
+/// How much of one output goes into a file. `read` takes no larger ones.
+priv const MOST_FILED: u64 = 20_000_000
+/// How long such files stay.
+priv const FILED_NS: i64 = 3 * 24 * 3600 * 1_000_000_000
 /// How long a command must be quiet before the loop asks whether its shell has ended. One that leaves nothing running
 /// closes its output, which needs no asking.
 priv const ENDING_NS: u64 = 20_000_000
@@ -65,6 +76,9 @@ pub linear struct CommandPool {
     priv left: Vec<std.sys.IoChild>,
     /// When to look at them again.
     pub left_due_ns: u64,
+    /// The folder for long outputs, or empty to keep none, and how many bytes went there.
+    pub outputs: str,
+    pub filed: u64,
 }
 
 pub fn CommandPool.new(limit: u64) -> CommandPool {
@@ -74,7 +88,7 @@ pub fn CommandPool.new(limit: u64) -> CommandPool {
         children.push_linear(.None)
         jobs.push(.None)
     }
-    CommandPool { busy: 0, limit, children: move children, jobs: move jobs, early: [], left: Vec.new_linear<std.sys.IoChild>(), left_due_ns: 0 }
+    CommandPool { busy: 0, limit, children: move children, jobs: move jobs, early: [], left: Vec.new_linear<std.sys.IoChild>(), left_due_ns: 0, outputs: "", filed: 0 }
 }
 
 priv fn put_child(mut slot: Option<std.sys.IoChild>, move child: std.sys.IoChild) needs { std.sys.Process } {
@@ -90,10 +104,11 @@ pub fn CommandPool.start_waiting(mut p: CommandPool, mut waiting: Vec<Job>)
         if p.jobs[slot] is .Some(_) { continue }
         if waiting.is_empty() { return }
         let job = waiting.remove(0) catch { NotFound { .. } => return }
+        job.outputs = p.outputs.clone()
         let options = std.sys.SpawnOptions.piped()
         options.stdin = std.sys.StdinMode.Null
         options.stderr = std.sys.Stream.MergeStdout
-        let command = shell_for(job.command)
+        let command = shell_for(if job.runs.is_empty() { job.command.clone() } else { job.runs.clone() })
         command.cwd = job.folder.clone()
         match (try std.sys.spawn_io(command, options)) {
             .Ok(child) => {
@@ -119,7 +134,7 @@ pub fn CommandPool.next_look(p: CommandPool, now: u64) -> u64 {
 pub fn CommandPool.has_left(p: CommandPool) -> bool { p.left.len() > 0 }
 
 /// Reads and forgets what the commands left running print, since a full pipe would stop them.
-pub fn CommandPool.tend(mut p: CommandPool, now: u64) needs { std.sys.Process } {
+pub fn CommandPool.tend(mut p: CommandPool, now: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     if p.left.len() == 0 || now < p.left_due_ns { return }
     p.left_due_ns = now + LEFT_NS
     let all = std.mem.replace<Vec<std.sys.IoChild>>(mut p.left, Vec.new_linear<std.sys.IoChild>())
@@ -137,7 +152,7 @@ pub fn CommandPool.tend(mut p: CommandPool, now: u64) needs { std.sys.Process } 
 pub fn pause_after(quiet_ns: u64) -> u64 { std.num.min(std.num.max(quiet_ns / 20, SHORTEST_NS), LONGEST_NS) }
 
 /// Reads what running commands have printed and returns those that ended, without waiting.
-pub fn CommandPool.collect(mut p: CommandPool) -> Vec<Finished> needs { std.sys.Process, std.sys.Clock } {
+pub fn CommandPool.collect(mut p: CommandPool) -> Vec<Finished> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let done = std.mem.take(mut p.early)
     for slot in 0..p.limit {
         let held = std.mem.replace<Option<std.sys.IoChild>>(mut p.children[slot], .None)
@@ -160,6 +175,8 @@ pub fn CommandPool.collect(mut p: CommandPool) -> Vec<Finished> needs { std.sys.
             continue
         }
         p.busy -= 1
+        if job.is_long() { job.file_all([]) }
+        p.filed += job.filed
         let text = job.text()
         let error = true
         if leaves {
@@ -202,7 +219,7 @@ priv enum Heard {
     Ended,
 }
 
-priv fn drain(mut child: std.sys.IoChild, mut job: Job) -> Heard {
+priv fn drain(mut child: std.sys.IoChild, mut job: Job) -> Heard needs { std.sys.Fs, std.sys.Clock } {
     let chunk = std.bytes.Bytes.new()
     let until = job.printed + LOOK_BYTES
     while job.printed < until {
@@ -212,9 +229,55 @@ priv fn drain(mut child: std.sys.IoChild, mut job: Job) -> Heard {
             _ => return Heard.Ended,
         }
         if got == 0 { return Heard.Ended }
-        job.keep(chunk.view_of()[0..got])
+        job.hear(chunk.view_of()[0..got])
     }
     Heard.More
+}
+
+/// Takes what it printed next.
+pub fn Job.hear(mut job: Job, bytes: [u8]) needs { std.sys.Fs, std.sys.Clock } {
+    // Before the middle is forgotten.
+    if !job.file.is_empty() || job.tail.len() + bytes.len() > 4 * LAST_KEPT { job.file_all(bytes) }
+    job.keep(bytes)
+}
+
+/// Whether it printed more than an agent is given.
+priv fn Job.is_long(job: Job) -> bool { job.printed > FIRST_KEPT + LAST_KEPT }
+
+/// Puts `more` into the file for all of its output, after everything that came before. An agent gets on without that file.
+priv fn Job.file_all(mut job: Job, more: [u8]) needs { std.sys.Fs, std.sys.Clock } {
+    if job.outputs.is_empty() || job.filed >= MOST_FILED { return }
+    try {
+        if job.file.is_empty() {
+            std.sys.Fs.make_dir_all(job.outputs)?
+            forget_old(parent_of(job.outputs) ?? "")
+            let path = joined(job.outputs, "${std.sys.Clock.now()}-${job.agent}-${job.call}.txt")
+            // Only this user can read it: a command can print keys.
+            std.sys.Fs.write(path, [])?
+            job.file = path
+            job.append(job.head.clone().view_of())?
+            job.append(job.tail.clone().view_of())?
+        }
+        job.append(more)?
+    } catch { std.sys.IoError { .. } => job.outputs = "" }
+}
+
+priv fn Job.append(mut job: Job, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let some = bytes[0..std.num.min(bytes.len(), MOST_FILED - job.filed)]
+    if some.is_empty() { return }
+    let fd = std.sys.Fs.open(job.file, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, some)?
+    job.filed += some.len()
+}
+
+/// Removes the outputs of conversations that nobody went on with for days. `all` is Liner's own folder for them.
+priv fn forget_old(all: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    for entry in std.sys.Fs.list(all) ?? [] {
+        let stat = std.sys.Fs.stat(joined(all, entry.name)) catch { _ => continue }
+        if now - stat.modified.ns > FILED_NS { let _ = try std.sys.Fs.remove_tree(joined(all, entry.name)) }
+    }
 }
 
 pub fn Job.keep(mut job: Job, bytes: [u8]) {
@@ -237,7 +300,10 @@ pub fn Job.text(job: Job) -> str {
     let tail = last_of(job.tail, LAST_KEPT)
     let missing = job.printed - job.head.len() - tail.len()
     let out = job.head.clone()
-    if missing > 0 { out.push_str("\n[cut: $missing bytes from the middle]\n") }
+    if missing > 0 {
+        let whole = if job.file.is_empty() || job.outputs.is_empty() { "" } else if job.printed > job.filed { ". The first ${job.filed} bytes are in ${job.file}" } else { ". All of it is in ${job.file}, for read and grep" }
+        out.push_str("\n[cut: $missing bytes from the middle$whole]\n")
+    }
     out.push_bytes(tail.view_of())
     std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out))
 }
