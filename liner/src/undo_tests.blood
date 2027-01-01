@@ -23,7 +23,11 @@ test "undo goes back one message at a time, and redo goes forward again, also in
         let folder = "$top/work"
         defer { let _ = try std.sys.Fs.remove_tree(top) }
         assert (try std.sys.Fs.make_dir_all(folder)) is .Ok(_)
+        // Windows writes the folder in its own way once it exists, and has no permission to run a file.
+        folder = std.sys.Fs.resolve(folder)?
         assert (try save("$folder/a.txt", "first", 493)) is .Ok(_)
+        let mode = std.sys.Fs.stat("$folder/a.txt")?.mode.to_u32() & 511
+        assert on_windows() || mode == 493
         let u = undo_in("$top/undo/s")
         u.hear("one")
         agent_writes(mut u, folder, "a.txt", "second")
@@ -41,8 +45,8 @@ test "undo goes back one message at a time, and redo goes forward again, also in
         let first = u.move_files(true, false)?
         assert first.about == "one" && now_in(folder, "a.txt") == "first" && now_in(folder, "new/deep/b.txt") == "(none)"
         assert !(std.sys.Fs.exists("$folder/new") ?? true) && (std.sys.Fs.exists(folder) ?? false)
-        assert (std.sys.Fs.stat("$folder/a.txt")?.mode.to_u32() & 511) == 493
-        assert first.text(folder).contains("  new/deep/b.txt (deleted)") && first.text(folder).contains("npm install") && !first.text(folder).contains("git status")
+        assert (std.sys.Fs.stat("$folder/a.txt")?.mode.to_u32() & 511) == mode
+        assert first.text(folder).contains("  ${joined(joined("new", "deep"), "b.txt")} (deleted)") && first.text(folder).contains("npm install") && !first.text(folder).contains("git status")
         assert why_not(mut u, true).contains("nothing to take back")
 
         u = undo_in("$top/undo/s")
