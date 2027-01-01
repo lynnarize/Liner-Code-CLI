@@ -51,7 +51,9 @@ const service = createServer(async (req, res) => {
 	const parts = [];
 	for await (const part of req) parts.push(part);
 	const raw = Buffer.concat(parts);
-	const { messages, model } = JSON.parse(raw);
+	const { messages: all, model } = JSON.parse(raw);
+	// The project's folder comes first, in a message that is not part of the conversation.
+	const messages = String(all[0].content).startsWith("Working folder: ") ? all.slice(1) : all;
 	const blocks = messages.flatMap(({ content }) => (Array.isArray(content) ? content : [{ type: "text", text: content }])).flatMap((block) => (Array.isArray(block.content) ? block.content : [block]));
 	const images = blocks.filter((block) => block.type === "image");
 	const right = images.every(({ source }) => {

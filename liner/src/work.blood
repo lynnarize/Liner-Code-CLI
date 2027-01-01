@@ -106,6 +106,7 @@ pub fn price_of(settings: Settings, model: str) -> Option<Price> {
     match model {
         "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast" => .Some(Price { input: 0.375, cached: 0.0075, output: 1.5 }),
         "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast" => .Some(Price { input: 1.2, cached: 0.024, output: 4.8 }),
+        "accounts/fireworks/models/deepseek-v4p1-flash-1214" => .Some(Price { input: 0.15, cached: 0.003, output: 0.6 }),
         "accounts/fireworks/models/deepseek-v4p1-flash-1017" => .Some(Price { input: 0.3, cached: 0.006, output: 1.2 }),
         "accounts/fireworks/models/glm-5p4" => .Some(Price { input: 1.4, cached: 0.26, output: 4.4 }),
         "claude-opus-5-6" => .Some(Price { input: 5.0, cached: 0.2, output: 20.0 }),

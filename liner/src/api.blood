@@ -108,6 +108,7 @@ pub fn request_body(provider: Provider, setup: Setup, history: std.bytes.Bytes, 
 }
 
 priv fn claude_body(provider: Provider, setup: Setup, history: std.bytes.Bytes) -> str {
+    let (system, project) = if provider.tools_come_second { parted(setup.system) } else { (setup.system.clone(), "") }
     let out = std.bytes.Bytes.with_capacity(history.len() + setup.system.len() + setup.tools.len() + 256)
     out.push_str("{\"model\":")
     std.json.push_str(mut out, setup.model)
@@ -120,10 +121,14 @@ priv fn claude_body(provider: Provider, setup: Setup, history: std.bytes.Bytes) 
         out.push_str("}")
     }
     out.push_str(",\"system\":")
-    std.json.push_str(mut out, setup.system)
+    std.json.push_str(mut out, system)
     out.push_str(",\"tools\":")
     out.push_str(setup.tools)
     out.push_str(",\"messages\":[")
+    if !project.is_empty() {
+        out.push_str(user_message(project))
+        if !history.is_empty() { out.push_str(",") }
+    }
     out.push_bytes(history.view_of())
     out.push_str("]}")
     out.to_str() ?? ""

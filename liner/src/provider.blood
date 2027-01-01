@@ -30,6 +30,9 @@ pub struct Provider {
     /// Whether requests ask for caching. Fireworks caches without being asked, but each conversation has to say who it
     /// is, so that it reaches the machine that knows it.
     pub asks_for_caching: bool,
+    /// Whether its models read the tools after the system prompt. What differs between projects then has to come after both, or
+    /// every project pays for the tools again.
+    pub tools_come_second: bool = false,
     /// How many tokens its models hold.
     pub window: u64,
     /// In Chat Completions, the most that a reply may have, or 0 to leave it to the service.
@@ -63,13 +66,15 @@ priv fn built_in() -> Vec<Provider> {
             models: [
                 ("accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast", "newest, a preview"),
                 ("accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast", "released, about 3 times the price"),
-                ("accounts/fireworks/models/deepseek-v4p1-flash-1017", "standard speed"),
+                ("accounts/fireworks/models/deepseek-v4p1-flash-1214", "newest at standard speed, far cheaper"),
+                ("accounts/fireworks/models/deepseek-v4p1-flash-1017", "released, standard speed"),
                 ("accounts/fireworks/models/glm-5p4", "larger and slower, to lead Fusion"),
             ],
             efforts: ["none", "low", "high", "max"],
             effort: "low",
             bearer: true,
             asks_for_caching: false,
+            tools_come_second: true,
             window: 1_050_000,
         },
         // OpenAI's Chat Completions refuses tools together with an effort.

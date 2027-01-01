@@ -68,6 +68,18 @@ pub fn system_prompt(lead: bool, folder: str, skills: Vec<Skill>) -> str needs {
     out
 }
 
+/// Liner's own system prompt in two parts: what is the same in every project, and the folder and instructions of this one. One that
+/// an app gave stays whole.
+pub fn parted(system: str) -> (str, str) {
+    if !system.starts_with(OWN_PROMPT) { return (system.clone(), "") }
+    let at = system.len()
+    for start in ["\n\nWorking folder: ", "\n\nInstructions from "] { at = std.num.min(at, system.find(start) ?? at) }
+    (system[0..at].clone(), system[at..system.len()].trim().clone())
+}
+
+/// How every system prompt of Liner's own begins.
+priv const OWN_PROMPT: str = "You are Liner Code Cli"
+
 /// What the model learns about a command that the person ran.
 pub fn own_command_message(command: str, output: str) -> str { "$OWN_COMMAND\n\n$command\n\nIt printed:\n\n$output" }
 
