@@ -115,11 +115,11 @@ const cases = {
 		setup: "npm ci",
 		files: { ".gitignore": "packages/\nnode_modules/\nbuild/\n", "package.json": "{}\n" },
 		// It counts how often it runs.
-		npm: 'mkdir -p node_modules/tool && echo x >node_modules/tool/index.js && date +%s%N >node_modules/stamp; echo "$PWD" 2>/dev/null >>"$NPM_LOG" || :',
+		npm: 'mkdir -p node_modules/tool && echo x >node_modules/tool/index.js && echo "$(date +%s) $$" >node_modules/stamp; echo "$PWD" 2>/dev/null >>"$NPM_LOG" || :',
 		agents: {
 			main: [[start(["one", "test -f one.txt"])], [["wait_agents", {}]], [start(["two", "test -f two.txt"])], [["wait_agents", {}]], [start(["three", "test -f three.txt"])], [["wait_agents", {}]], [start(["four", "test -f four.txt"])], [["wait_agents", {}]], [start(["five", "false"])], [["wait_agents", {}]], "ALL FIVE"],
 			one: [[write("one.txt", "x\n"), bash("mkdir -p build && echo old >build/old.js; cat node_modules/stamp >stamp1")], "ONE"],
-			two: [[bash("cat node_modules/stamp >stamp2; ls; ls node_modules build")], (last) => (last.includes("tool") && last.includes("one.txt") && last.includes("cannot access") && !last.includes("old.js") ? [write("two.txt", "x\n"), write("package.json", '{ "name": "new" }\n')] : `found ${last}`), "TWO"],
+			two: [[bash("cat node_modules/stamp >stamp2; ls; ls node_modules build")], (last) => (last.includes("tool") && last.includes("one.txt") && last.includes("No such file or directory") && !last.includes("old.js") ? [write("two.txt", "x\n"), write("package.json", '{ "name": "new" }\n')] : `found ${last}`), "TWO"],
 			three: [[write("three.txt", "x\n"), bash("sleep 0.1; echo changed >node_modules/tool/index.js")], "THREE"],
 			four: [[bash("cat node_modules/tool/index.js")], (last) => (last.trim() === "x" ? [write("four.txt", "x\n")] : `found ${last}`), "FOUR"],
 			five: [[write("five.txt", "x\n")], "CHECK IS WRONG: it is always false"],
@@ -137,7 +137,7 @@ const cases = {
 		check: "false",
 		setup: "npm ci",
 		files: { ".gitignore": "packages/\nnode_modules/\n", "package.json": "{}\n" },
-		npm: 'mkdir -p node_modules && echo x >node_modules/a.js && date +%s%N >node_modules/stamp; echo "$PWD" 2>/dev/null >>"$NPM_LOG" || :',
+		npm: 'mkdir -p node_modules && echo x >node_modules/a.js && echo "$(date +%s) $$" >node_modules/stamp; echo "$PWD" 2>/dev/null >>"$NPM_LOG" || :',
 		agents: { main: [[start(["one", "test -f one.txt"], ["also one", "test -f also.txt"])], [["wait_agents", {}]], [start(["two", "test -f never.txt"])], [["wait_agents", {}]], "never"], one: [[write("one.txt", "x\n")], "ONE"], "also one": [[write("also.txt", "x\n")], "ONE"], two: [[write("two.txt", "x\n"), bash("echo x >ready; sleep 72")], "never"] },
 		during: async ({ home, until, run }) => {
 			await until(() => readdirSync(join(home, "work")).some((id) => readdirSync(join(home, "work", id, "copies")).some((copy) => existsSync(join(home, "work", id, "copies", copy, "ready")))));
