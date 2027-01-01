@@ -58,6 +58,14 @@ try {
 	await see("the chosen model", "New agents now use deepseek-v4p1-flash-1017-ultrafast");
 	await say("/agent-model accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast");
 	await see("a typed model", "New agents now use deepseek-v4p1-flash-1214-ultrafast");
+	await say("/fusion");
+	await see("the picker of Fusion", "Choose the model that does the work");
+	press("Escape");
+	await see("Esc closes it", (text) => !text.includes("Choose the model that does the work"));
+	await say("/fusion fireworks:accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast");
+	await see("Fusion", (text) => text.includes("and deepseek-v4p1-flash-1017-ultrafast (low) does") && / \+ deepseek-v4p1-flash-1017-ultrafast \(low\)/.test(text));
+	await say("/fusion off");
+	await see("no Fusion", (text) => text.includes("Fusion is off. Agents use deepseek-v4p1-flash-1214-ultrafast again.") && !text.includes(" + deepseek"));
 	tmux("set-buffer", "-b", name, "first line\nsecond line");
 	tmux("paste-buffer", "-p", "-d", "-b", name, "-t", name);
 	await see("pasted lines stay in the editor", (text) => /│ first line.*\n│ second line/.test(text));

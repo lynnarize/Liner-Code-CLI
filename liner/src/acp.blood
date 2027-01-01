@@ -408,6 +408,10 @@ priv fn Acp.begin(mut a: Acp, mut s: Swarm) needs { std.sys.Host, http.HostLooku
         },
         .Err(e) => e.why,
     }
+    if trouble.is_empty() && s.fusion.on {
+        trouble = s.reach_sidekick()
+        if !trouble.is_empty() { trouble = "Fusion can't use its second service: $trouble" }
+    }
     if !trouble.is_empty() {
         a.refuse(std.mem.replace<str>(mut a.prompt, ""), -32603, trouble)
         return
@@ -439,7 +443,7 @@ priv fn Acp.cancel(mut a: Acp, mut s: Swarm) needs { std.sys.Host, tls.Tls } {
     let _ = s.interrupt()
 }
 
-priv fn Acp.on_answer(mut a: Acp, mut s: Swarm, root: std.json.Cursor) needs { std.sys.Host, std.os.Libc } fails { std.json.Bad } {
+priv fn Acp.on_answer(mut a: Acp, mut s: Swarm, root: std.json.Cursor) needs { std.sys.Host, tls.Tls, std.os.Libc } fails { std.json.Bad } {
     let number = root.field("id")?.as_u64()?
     // An answer can come after its question is over.
     if !a.asking.any({ q => q.number == number }) { return }

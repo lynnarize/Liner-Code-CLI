@@ -1,0 +1,114 @@
+namespace liner
+
+priv fn usual() -> Provider { provider_named(Settings {}, "anthropic") ?? providers(Settings {})[0].clone() }
+
+/// What the person typed, as the service, model and effort that come of it.
+priv fn read_as(text: str, effort: str) -> str {
+    let found: Result<Option<Sidekick>, Stop> = try { .Ok(sidekick_from(Settings {}, usual(), text, effort)?) } catch { e => .Err(e) }
+    match found {
+        .Ok(maybe) => if maybe is .Some(k) { "${k.text()} ${k.effort}" } else { "off" },
+        .Err(e) => e.why,
+    }
+}
+
+test "Fusion takes a model of any service, also when the model's id has a colon" {
+    assert read_as("", "") == "off" && read_as("off", "") == "off"
+    assert read_as("fireworks:accounts/x/y", "") == "fireworks:accounts/x/y low"
+    assert read_as("fireworks:accounts/x/y", "high") == "fireworks:accounts/x/y high"
+    assert read_as("groq", "") == "groq:openai/gpt-oss-120b medium"
+    assert read_as("claude-haiku-5-5", "low") == "anthropic:claude-haiku-5-5 low"
+    assert read_as("qwen3-coder:30b", "") == "anthropic:qwen3-coder:30b medium"
+    assert read_as("ollama:qwen3-coder:30b", "") == "ollama:qwen3-coder:30b none"
+    assert read_as("fireworks:x", "xhigh") == "fireworks has no effort xhigh, only none, low, high, max"
+}
+
+test "the main agent is told how to lead, and told otherwise once Fusion is off" {
+    let plain = "First.\n\n$LEAD_NOTE\n\nWorking folder: /x"
+    let small = with_lead_note(plain, .Some(depth_for("claude-haiku-5-5")))
+    assert !small.contains(LEAD_NOTE) && small.contains("exact instructions") && small.ends_with("\n\nWorking folder: /x")
+    let other = with_lead_note(small, .Some(depth_for("accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast")))
+    assert !other.contains("exact instructions") && other.contains("two or three sentences")
+    assert with_lead_note(other, .None) == plain
+    assert with_lead_note(plain, .None) == plain
+    assert with_lead_note("Of an older version.", .None) == "Of an older version."
+    assert with_lead_note("Of an older version.", .Some(Depth.Goal)).contains("You lead a fast, cheap model")
+}
+
+test "the main agent sees each changed file, without what only Git needs" {
+    let diff = """
+diff --git a/src/a.js b/src/a.js
+index 1..2 100644
+--- a/src/a.js
++++ b/src/a.js
+@@ -3,2 +3,2 @@ function x() {
+ keep
+-old
++new
+diff --git a/gone.txt b/gone.txt
+deleted file mode 100644
+index 1..0
+--- a/gone.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-secret plan
+diff --git a/made.txt b/made.txt
+new file mode 100644
+index 0..1
+--- /dev/null
++++ b/made.txt
+@@ -0,0 +1 @@
++hello
+diff --git a/pic.png b/pic.png
+index 1..2 100644
+Binary files a/pic.png and b/pic.png differ
+"""
+    let text = folder_changes(diff)
+    assert text.contains("src/a.js\n@@\n keep\n-old\n+new")
+    assert text.contains("gone.txt (deleted)") && !text.contains("secret plan")
+    assert text.contains("made.txt (new)\n@@\n+hello")
+    assert text.contains("pic.png (not text)")
+    assert folder_changes("").contains("No file in the folder changed")
+}
+
+test "many changes are cut short, but every file is named" {
+    let changes: Vec<str> = []
+    for i in 0..40 { changes.push("file$i.txt\n${shown_change("+a line of text that is here\n".repeat(200))}") }
+    let text = shown_changes("Changed", changes)
+    assert text.len() < 14_000 && text.contains("more lines; read the file") && text.contains("And 37 more: ") && text.ends_with("file39.txt")
+}
+
+test "the use of each model is counted and priced apart" {
+    let all: Vec<ModelUse> = []
+    add_use(mut all, "claude-opus-5-6", Usage { input: 1_000_000, cached: 0, output: 0 })
+    add_use(mut all, "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast", Usage { input: 0, cached: 1_000_000, output: 0 })
+    add_use(mut all, "claude-opus-5-6", Usage { input: 0, cached: 0, output: 100_000 })
+    assert all.len() == 2 && all[0].requests == 2
+    assert small_dollars(cost_of_all(Settings {}, all) ?? 0.0) == "$$7.01"
+    assert use_text(Settings {}, all).contains("deepseek-v4p1-flash-1214-ultrafast: 1 request, 0 in, 1.0M cached, 0 out, about $$0.0075")
+    add_use(mut all, "unknown", Usage {})
+    assert cost_of_all(Settings {}, all).is_none()
+    assert small_dollars(0.00004) == "$$0.0000" && small_dollars(0.0321) == "$$0.0321" && small_dollars(0.99999) == "$$1.00"
+}
+
+test "a reminder to hand over comes after the first look and then seldom" {
+    let f = Fusion { on: true }
+    let heard: Vec<str> = []
+    for _ in 0..6 {
+        f.count_round(false)
+        heard.push(if f.take_reminder().is_empty() { "-" } else { "x" })
+    }
+    assert std.text.join(heard, "") == "x-x--x"
+    f.count_round(true)
+    assert f.take_reminder().is_empty()
+    let off = Fusion {}
+    off.count_round(false)
+    assert off.take_reminder().is_empty()
+}
+
+test "start_agents waits in Fusion unless it is told not to, and only there takes a check" {
+    assert tools_json(fusion_tools()).contains("\"background\"") && !tools_json(lead_tools()).contains("\"background\"")
+    let tool = tool_of(ToolCall { id: "1", name: "start_agents", input: "{\"agents\":[{\"name\":\"a\",\"task\":\"b\",\"check\":\"true\"}],\"background\":true}" })
+    let found = false
+    if tool is Tool.StartAgents { tasks, background } { found = background && tasks[0].check == "true" }
+    assert found
+}

@@ -13,6 +13,8 @@ priv struct Args {
     @cli.Command(last_wins: true, value_name: "NAME", help: "anthropic, fireworks, openai, gemini, xai, deepseek, groq, openrouter, ollama or one from settings.json (default: the saved one, or the one with a key)") provider: Option<str>,
     @cli.Command(last_wins: true, value_name: "ID", help: "model of the main agent (default: the saved one, or the provider's first)") model: Option<str>,
     @cli.Command(last_wins: true, value_name: "ID", help: "model of the agents it starts (default: the same)") agent_model: Option<str>,
+    @cli.Command(last_wins: true, value_name: "SERVICE:MODEL", help: "Fusion: the main agent leads and this fast model does the work, also from another service, such as fireworks:accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast. off turns a saved one off") fusion: Option<str>,
+    @cli.Command(last_wins: true, value_name: "LEVEL", help: "how hard the working model of Fusion thinks (default: its service's usual effort)") fusion_effort: Option<str>,
     @cli.Command(last_wins: true, value_name: "LEVEL", help: "low, medium, high, xhigh or max, or none to leave it out") effort: Option<str>,
     @cli.Command(last_wins: true, value_name: "N", help: "agents that may run at once (default: 100)") max_agents: Option<u64>,
     @cli.Command(last_wins: true, value_name: "N", help: "shell commands that may run at once (default: 4)") max_commands: Option<u64>,
@@ -74,6 +76,8 @@ priv fn run(args: Args) -> u8
     let folder = std.sys.Fs.resolve(".")?
     let asked = WorkArgs { check: args.check.clone() ?? "", setup: args.setup.clone() ?? "", budget: args.budget.clone() ?? "", max_tokens: args.max_tokens ?? 0, hours: args.hours.clone() ?? "", ca_file: args.ca_file.clone() ?? "" }
     if works && is_about_work(args.message) { return tend_work(args.message, asked, folder)? }
+    if args.fusion.is_some() && args.agent_model.is_some() { fail Stop { why: "--fusion names the model of the agents already, so leave out --agent-model" } }
+    if args.fusion_effort.is_some() && args.fusion.is_none() && settings.fusion.is_empty() { fail Stop { why: "--fusion-effort goes with --fusion" } }
     let for_app = args.message.len() == 1 && args.message[0] == "acp" && args.prompt.is_none()
     if args.chat && !for_app { fail Stop { why: "--chat goes with acp: liner-code acp --chat" } }
     if for_app { return serve(args, settings, limits, folder, move roots)? }
@@ -95,6 +99,8 @@ priv fn run(args: Args) -> u8
     }
     if args.agent_model is .Some(model) { choice.agent_model = model.clone() }
     if args.effort is .Some(effort) { choice.effort = effort.clone() }
+    choice.sidekick = sidekick_of(args, settings, provider)?
+    if choice.sidekick is .Some(k) { choice.agent_model = k.model.clone() }
     if works { return start_work(args.message[1], asked, settings, provider, choice, limits, folder)? }
     let extras = load_extras(folder)
     let start = if saved is .Some(old) { saved_start(folder, old, args.agent_model) } else { new_start(folder, choice, extras)? }
@@ -104,6 +110,8 @@ priv fn run(args: Args) -> u8
     if !chat && !endpoint.trouble.is_empty() {
         fail Stop { why: if endpoint.key.is_empty() && !provider.key_name.is_empty() { "${endpoint.trouble}: set ${provider.key_name}, or open the chat and type /login" } else { endpoint.trouble.clone() } }
     }
+    let agents_at: Option<Endpoint> = if choice.sidekick is .Some(k) { .Some(connect(k.provider)?) } else { .None }
+    if agents_at is .Some(other) { if !chat && !other.trouble.is_empty() { fail Stop { why: "Fusion can't use ${other.provider.name}: ${other.trouble}" } } }
     let prompt = if chat { "" } else { prompt_of(args)? }
     let rule = if args.allow_commands { Rule.Allow } else if !chat { Rule.Refuse } else if settings.ask { Rule.Ask } else { Rule.Allow }
     let swarm = Swarm.open(move start, endpoint, limits, rule, folder, move roots)?
@@ -113,6 +121,7 @@ priv fn run(args: Args) -> u8
         if args.model is .Some(model) { if model != swarm.lead_model() { swarm.set_lead_model(model) } }
         if args.effort is .Some(effort) { if effort != swarm.effort() { swarm.set_effort(effort) } }
     }
+    if choice.sidekick.is_some() { swarm.fuse(choice.sidekick, agents_at) }
     let servers: Result<Vec<KnownServer>, Stop> = try load_servers(folder)
     match servers {
         .Ok(known) => swarm.use_servers(known),
@@ -121,7 +130,7 @@ priv fn run(args: Args) -> u8
     if !chat {
         swarm.guard.attended = false
         swarm.say(prompt)
-        return run_once(mut swarm)?
+        return run_once(mut swarm, settings)?
     }
     let app = App.new(settings, extras)
     if saved is .Some(old) { app.replay(old) }
@@ -131,7 +140,15 @@ priv fn run(args: Args) -> u8
     status
 }
 
-/// Works for another app. What the command line chooses counts as saved.
+/// The working model of Fusion, if it is on. A model for the agents on the command line turns a saved Fusion off.
+priv fn sidekick_of(args: Args, settings: Settings, provider: Provider) -> Option<Sidekick> fails { Stop } {
+    if args.agent_model.is_some() { return .None }
+    let wanted = args.fusion.clone() ?? settings.fusion
+    sidekick_from(settings, provider, wanted, args.fusion_effort.clone() ?? (if args.fusion.is_some() { "" } else { settings.fusion_effort.clone() }))?
+}
+
+/// Works for another app. What the command line chooses counts as saved, but a saved Fusion does not count here: the app
+/// has its own way to pair two models.
 priv fn serve(args: Args, settings: Settings, limits: Limits, folder: str, move roots: tls.TrustStore) -> u8
     needs { std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls, std.os.Libc, Pipes } fails { Stop, SessionError, std.sys.IoError }
 {
@@ -156,6 +173,11 @@ priv fn serve(args: Args, settings: Settings, limits: Limits, folder: str, move 
     defer swarm.close()
     swarm.talks_only = args.chat
     swarm.guard.sites = settings.sites.clone()
+    if args.fusion is .Some(wanted) {
+        if args.chat { fail Stop { why: "--chat starts no agents, so it can't use --fusion" } }
+        let sidekick = sidekick_from(settings, provider, wanted, args.fusion_effort.clone() ?? "")?
+        if sidekick is .Some(k) { swarm.fuse(sidekick, .Some(unconnected(k.provider))) }
+    }
     run_acp(mut swarm, used)?
 }
 

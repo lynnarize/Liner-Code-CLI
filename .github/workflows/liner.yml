@@ -66,6 +66,8 @@ jobs:
         run: node bench/web.mjs
       - name: Working on its own
         run: node bench/work.mjs
+      - name: Fusion
+        run: node bench/fusion.mjs
       - name: The chat
         run: node bench/chat.mjs 20
       - name: Another app
@@ -119,6 +121,10 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 4
         run: node bench/acp.mjs 20
+      - name: Fusion
+        if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        run: node bench/fusion.mjs
       - name: Trying to break it
         if: ${{ !cancelled() }}
         timeout-minutes: 8

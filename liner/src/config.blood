@@ -11,6 +11,9 @@ pub struct Settings {
     pub model: str = "",
     pub agent_model: str = "",
     pub effort: str = "",
+    /// The second model of Fusion, such as `fireworks:ID`, or empty for no Fusion. Its effort is empty for the usual one.
+    pub fusion: str = "",
+    pub fusion_effort: str = "",
     /// Whether agents ask before they run commands.
     pub ask: bool = true,
     pub max_agents: u64 = 100,
@@ -105,6 +108,8 @@ pub fn settings_from(text: str) -> Settings fails { std.json.Bad, Stop } {
         model: root.str_or("model", "")?,
         agent_model: root.str_or("agent_model", "")?,
         effort: root.str_or("effort", "")?,
+        fusion: root.str_or("fusion", "")?,
+        fusion_effort: root.str_or("fusion_effort", "")?,
         ask: if root.opt_field("ask")? is .Some(ask) { ask.as_bool()? } else { true },
         max_agents: root.u64_or("max_agents", usual.max_agents)?,
         max_commands: root.u64_or("max_commands", usual.max_commands)?,
@@ -135,8 +140,16 @@ pub fn save_choice(choice: Choice) needs { std.sys.Env, std.sys.Fs, std.os.Libc 
     let changed = try {
         let out = with_text(text, "provider", choice.provider.name)?
         out = with_text(out, "model", choice.model)?
-        out = with_text(out, "agent_model", choice.agent_model)?
-        with_text(out, "effort", choice.effort)?
+        out = with_text(out, "effort", choice.effort)?
+        if choice.sidekick is .Some(k) {
+            // `agent_model` stays, for when Fusion is off again.
+            out = with_text(out, "fusion", k.text())?
+            with_text(out, "fusion_effort", if k.effort == k.provider.effort { "" } else { k.effort })?
+        } else {
+            out = with_text(out, "agent_model", choice.agent_model)?
+            out = with_text(out, "fusion", "")?
+            with_text(out, "fusion_effort", "")?
+        }
     } catch { std.json.Bad { .. } => fail Stop { why: "$path is not valid, so the choice was not saved" } }
     save_private(path, changed)?
 }
