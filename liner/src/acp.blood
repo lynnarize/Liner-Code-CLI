@@ -64,6 +64,12 @@ priv struct Acp {
     before: Usage = Usage {},
     /// The length of the conversation that the app knows.
     tokens: u64 = 0,
+    /// What the conversation has cost since it was opened, as far as the app knows.
+    cost: f64 = 0.0,
+    /// Whether the app gave a message for this turn that the main agent has not read yet.
+    steered: bool = false,
+    /// How many of those a stop kept from the main agent.
+    unread: u64 = 0,
     rows: Vec<Row> = [],
     asking: Vec<Asking> = [],
     agents: Vec<AgentRow> = [],
@@ -175,6 +181,7 @@ priv fn Acp.on_line(mut a: Acp, mut s: Swarm, line: str) needs { std.sys.Host, t
             "session/resume" | "session/load" => a.open(mut s, params, true)?,
             "session/set_config_option" => a.set_option(mut s, params)?,
             "_liner-code/stop_agent" => a.stop_one(mut s, params)?,
+            "_liner-code/steer" => a.steer(mut s, params)?,
             _ => {
                 // A notification gets no answer.
                 if id.is_empty() { return }
@@ -189,7 +196,7 @@ priv fn Acp.on_line(mut a: Acp, mut s: Swarm, line: str) needs { std.sys.Host, t
     }
 }
 
-priv const HELLO: str = r#"{"protocolVersion":1,"agentInfo":{"name":"liner-code","title":"Liner Code Cli","version":"VERSION"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}},"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":false,"sse":false},"_meta":{"liner-code":{"pipe":1}}},"authMethods":[]}"#
+priv const HELLO: str = r#"{"protocolVersion":1,"agentInfo":{"name":"liner-code","title":"Liner Code Cli","version":"VERSION"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}},"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":false,"sse":false},"_meta":{"liner-code":{"pipe":1,"steer":1}}},"authMethods":[]}"#
 
 /// By this the app knows that it started a process that only talks.
 priv const CHAT_MARK: str = r#""pipe":1,"chat":1"#
@@ -250,6 +257,8 @@ priv fn Acp.open(mut a: Acp, mut s: Swarm, params: std.json.Cursor, saved: bool)
     s.connect_tools(specs)
     a.session = s.session.id.clone()
     a.tokens = 0
+    a.cost = 0.0
+    a.steered = false
     a.rows.clear()
     a.asking.clear()
     a.agents.clear()
@@ -375,6 +384,30 @@ priv fn Acp.stop_one(mut a: Acp, mut s: Swarm, params: std.json.Cursor) -> str n
 priv fn Acp.on_prompt(mut a: Acp, id: str, params: std.json.Cursor) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Refusal, std.json.Bad } {
     a.check_session(params)?
     if !a.prompt.is_empty() { fail Refusal { code: -32600, why: "the last prompt is not finished" } }
+    let (text, pictures) = words_in(params)?
+    a.prompt = id.clone()
+    a.text = .Some(text)
+    a.pictures = pictures
+    a.cancelled = false
+    a.unread = 0
+}
+
+/// Gives the main agent a message while it works, which goes along with its next request, and says whether it was taken.
+/// One that comes as the turn ends isn't, so the app can send it as the next prompt.
+priv fn Acp.steer(mut a: Acp, mut s: Swarm, params: std.json.Cursor) -> str needs { std.sys.Host, std.os.Libc } fails { Refusal, std.json.Bad } {
+    a.check_session(params)?
+    let (text, pictures) = words_in(params)?
+    let takes = !a.prompt.is_empty() && a.text.is_none() && !a.shortening && s.is_busy() && fits(s.endpoint.provider, pictures)
+    if takes {
+        a.warn_blind(s, pictures)
+        a.steered = true
+        s.say_with(expand(a.extras, text, s.folder), pictures)
+    }
+    "{\"steered\":$takes}"
+}
+
+/// The words and the images of a message.
+priv fn words_in(params: std.json.Cursor) -> (str, Vec<Picture>) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Refusal, std.json.Bad } {
     let parts: Vec<str> = []
     let pictures: Vec<Picture> = []
     let blocks = params.field("prompt")?
@@ -393,10 +426,7 @@ priv fn Acp.on_prompt(mut a: Acp, id: str, params: std.json.Cursor) needs { std.
             other => fail cant("Liner Code Cli can't take $other in a message"),
         }
     }
-    a.prompt = id.clone()
-    a.text = .Some(std.text.join(parts, "\n"))
-    a.pictures = pictures
-    a.cancelled = false
+    (std.text.join(parts, "\n"), pictures)
 }
 
 /// An image that the app sent along.
@@ -432,14 +462,20 @@ priv fn Acp.begin(mut a: Acp, mut s: Swarm) needs { std.sys.Host, http.HostLooku
         return
     }
     s.offer_tools()
+    // An app counts from the first cost that it hears in a conversation that goes on, so it hears one before this turn costs anything.
+    a.tell_use(s)
     if text.trim() == "/compact" && !s.talks_only {
         a.shortening = s.shorten()
         if !a.shortening { a.say("There is nothing to shorten yet.") }
         return
     }
-    // The conversation keeps them, for a model that the person may choose later.
-    if !pictures.is_empty() && s.sight(LEAD) == Sight.Blind { a.say("(${short_name(s.lead_model())} can't see images, so it only gets your words. Choose another model to have it look at them.)\n\n") }
+    a.warn_blind(s, pictures)
     s.say_with(expand(a.extras, text, s.folder), pictures)
+}
+
+/// The conversation keeps images that its model can't see, for one that the person may choose later.
+priv fn Acp.warn_blind(mut a: Acp, s: Swarm, pictures: Vec<Picture>) needs { std.sys.Stdio } {
+    if !pictures.is_empty() && s.sight(LEAD) == Sight.Blind { a.say("(${short_name(s.lead_model())} can't see images, so it only gets your words. Choose another model to have it look at them.)\n\n") }
 }
 
 /// The message that `/name words` stands for, or `text` itself.
@@ -457,7 +493,7 @@ priv fn Acp.cancel(mut a: Acp, mut s: Swarm) needs { std.sys.Host, tls.Tls } {
     if a.prompt.is_empty() { return }
     a.cancelled = true
     a.text = .None
-    let _ = s.interrupt()
+    a.unread = s.interrupt().len()
 }
 
 priv fn Acp.on_answer(mut a: Acp, mut s: Swarm, root: std.json.Cursor) needs { std.sys.Host, tls.Tls, std.os.Libc } fails { std.json.Bad } {
@@ -484,17 +520,34 @@ priv fn Acp.on_answer(mut a: Acp, mut s: Swarm, root: std.json.Cursor) needs { s
 /// Tells the app everything that happened since the last time.
 priv fn Acp.report(mut a: Acp, mut s: Swarm) needs { std.sys.Host } {
     for note in s.take_notes() { a.show(s, note) }
+    // What it says from here on answers the message that it has just been given.
+    if a.steered && s.pending.is_empty() {
+        a.steered = false
+        a.message = ""
+    }
     if a.session.is_empty() { return }
     a.show_agents(mut s)
     a.ask(s)
-    let tokens = s.agents[0].tokens
-    if tokens != a.tokens {
-        a.tokens = tokens
-        // Nobody knows how long a shortened conversation is before the next reply. Four bytes to a token is close.
-        let used = if tokens > 0 { tokens } else { s.agents[0].history.len() / 4 }
-        a.update("usage_update", "\"used\":$used,\"size\":${s.endpoint.provider.window}")
-    }
+    // The replies of started agents cost too, so an app that stops at an amount hears of each.
+    if s.agents[0].tokens != a.tokens || (a.cost_now(s) ?? a.cost) != a.cost { a.tell_use(s) }
     if !a.prompt.is_empty() && a.text.is_none() && !s.is_busy() && !a.has_open_rows() { a.finish(s) }
+}
+
+/// What the conversation has cost since it was opened. The price of a model that Liner doesn't know is not in it, and where it
+/// knows none there is no cost.
+priv fn Acp.cost_now(a: Acp, s: Swarm) -> Option<f64> { cost_known(a.settings, s.by_model, s.lead_model()) }
+
+/// Says how long the conversation is and what it has cost.
+priv fn Acp.tell_use(mut a: Acp, s: Swarm) needs { std.sys.Stdio } {
+    a.tokens = s.agents[0].tokens
+    // Nobody knows how long a shortened conversation is before the next reply. Four bytes to a token is close.
+    let used = if a.tokens > 0 { a.tokens } else { s.agents[0].history.len() / 4 }
+    let cost = ""
+    if a.cost_now(s) is .Some(sum) {
+        a.cost = sum
+        cost = ",\"cost\":{\"amount\":$sum,\"currency\":\"USD\"}"
+    }
+    a.update("usage_update", "\"used\":$used,\"size\":${s.endpoint.provider.window}$cost")
 }
 
 priv fn Acp.next_id(mut a: Acp, kind: str) -> str {
@@ -743,5 +796,7 @@ priv fn Acp.finish(mut a: Acp, s: Swarm) needs { std.sys.Stdio } {
     let input = s.usage.input - a.before.input
     let cached = s.usage.cached - a.before.cached
     let output = s.usage.output - a.before.output
-    a.reply(id, "{\"stopReason\":\"$reason\",\"usage\":{\"inputTokens\":$input,\"cachedReadTokens\":$cached,\"outputTokens\":$output,\"totalTokens\":${input + cached + output}}}")
+    // So that the app can give them again.
+    let left = if a.unread > 0 { ",\"_meta\":{\"liner-code\":{\"unread\":${a.unread}}}" } else { "" }
+    a.reply(id, "{\"stopReason\":\"$reason\",\"usage\":{\"inputTokens\":$input,\"cachedReadTokens\":$cached,\"outputTokens\":$output,\"totalTokens\":${input + cached + output}}$left}")
 }
