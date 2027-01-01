@@ -39,6 +39,7 @@ In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up 
 | `@` | name a file or folder |
 | `!command` | run a command yourself and tell the agent what it printed; `!!command` keeps it to yourself |
 | `/model`, `/agent-model`, `/effort` | choose the main agent's model, the one of the agents it starts, and how hard they think |
+| `/fusion`, `/fusion off` | let a fast model do the work while the main one leads it ([Fusion](#fusion)) |
 | `/provider`, `/login`, `/logout` | choose a service, and save or forget its key |
 | `/show 3`, `/stop 3` | read what agent 3 said, or stop it |
 | `/ask off`, `/ask on` | stop or start the questions before commands |
@@ -57,6 +58,35 @@ liner-code agents stop 3    # stop agent 3, and let the others go on
 ```
 
 They use a socket in `~/.liner-code-cli/run` that only you can open. It is there only while the main agent works. Windows doesn't have this yet.
+
+## Fusion
+
+In Fusion a strong model leads and a fast, cheap one does the work. Type `/fusion` in the chat and choose the fast model, or name both when you start:
+
+```sh
+liner-code --provider anthropic --model claude-opus-5-6 \
+  --fusion fireworks:accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast
+```
+
+The two can come from different services, each with its own key. The status line shows both, and `/session` what each has used. It is meant for everyday work with one or a few agents, not only for many.
+
+- **The main agent takes one look, then hands the work over.** It starts one agent, or several for parts that don't depend on each other, and decides what is left open. What takes a few lines it does itself.
+- **Each agent gets your own words** and the main agent's task, so the main agent doesn't have to repeat you.
+- **A task can have a check,** a command such as `npm test`. Liner runs it when the agent says that it is done. If it fails, the agent gets the output and repairs its work, up to 3 times, before the main agent hears of it. An agent that finds the check itself wrong says so. Checks are commands, so they ask like any other.
+- **The main agent gets one answer:** what the agents said, whether the checks passed, and what changed in the folder, so it can review without reading the files again. In a Git repository that is a comparison by Git, which writes nothing to your repository. Elsewhere, or if the repository uses filters such as Git LFS, it is what the agents wrote and edited.
+
+`--fusion` also works with `--prompt`, `liner-code work` and `liner-code acp`. In `acp` only the option counts, not what you saved in the chat, because there the app chooses the model. `--fusion-effort` says how hard the fast model thinks, and `/fusion off` or `--fusion off` ends it.
+
+**When it pays off:** on four coding tasks against the real Fireworks API, with GLM 5.4 at high effort leading DeepSeek V4.1 Flash Ultra-fast at low effort. Every run that finished passed all of its hidden tests. It is one run each, so read them as a rough guide:
+
+| Task | Fusion | GLM alone | DeepSeek alone |
+|---|---|---|---|
+| Fix a small bug | 14 s, $0.01 | 13 s, $0.01 | 5 s, $0.01 |
+| Change the same thing in 14 files | 32 s, $0.05 | 487 s, $1.75 | 9 s, $0.02 |
+| Find the cause of a hidden bug | 24 s, $0.03 | 434 s, $0.41 | 22 s, $0.03 |
+| Write 7 modules from their descriptions | 49 s, $0.15 | not done after 9 minutes | 63 s, $0.13 |
+
+So Fusion is a way to keep a strong model in charge without its price and its waiting time. If the fast model is good enough for a small task, it is quickest alone.
 
 ## Windows
 
@@ -140,6 +170,8 @@ What you choose in the chat is saved in `~/.liner-code-cli/settings.json`, which
 {
   "provider": "mine",
   "ask": true,
+  "fusion": "fireworks:accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+  "fusion_effort": "low",
   "max_agents": 100,
   "max_commands": 4,
   "max_turns": 200,
@@ -226,6 +258,7 @@ This is not a sandbox. What you allow runs with your permissions, and a program 
 |---|---|
 | `src/main.blood` | Options and start-up |
 | `src/swarm.blood` | The event loop, retries, and the tools that start, wait for and stop agents |
+| `src/fusion.blood` | Fusion: the two models, the checks of tasks, and what changed in the folder |
 | `src/app.blood` | The chat: keys, commands, drawing and its loop |
 | `src/transcript.blood`, `src/markdown.blood` | The chat's text, how it looks and where its lines break |
 | `src/welcome.blood` | What an empty chat shows |
@@ -275,6 +308,8 @@ With 100 agents it wrote 6.3 MB to disk in 25 seconds, of which 5.3 MB is the se
 A model that writes 400 tokens per turn, 2 ms apart, takes 19% of one core with 100 agents. Version 0.5.0 took 27%.
 
 `node bench/break.mjs` tries to break it in 20 ways at once: commands and files that never end, a server left in the background, a full disk, a folder that vanishes, a model that stalls, refuses, sends nonsense or goes away, and Liner being killed. The other work must go on, memory must stay low, and a stopped Liner must leave no command running. Only `kill -9` can leave some.
+
+`node bench/fusion.mjs` runs Fusion with two fake services in two formats: checks that fail, that are wrong or not allowed, changes made by commands, a service that asks for a pause, and conversations that leave Fusion.
 
 `node bench/work.mjs` runs `liner-code work` against agents that are wrong at first, change the same line or try to push, and through a crash, a spent budget and a service that goes away. 60 agents that each write one file take 13 seconds with 4 commands at once, most of it in Git.
 
