@@ -65,9 +65,11 @@ pub fn Box.note(box: Box, attended: bool) -> str {
 }
 
 /// Places in the person's folder with keys, passwords and sign-ins.
-priv const PRIVATE: [str; 30] = [
+priv const PRIVATE: [str; 38] = [
     ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".netrc", ".npmrc", ".yarnrc.yml", ".pypirc", ".git-credentials", ".pgpass", ".my.cnf", ".password-store", ".terraform.d",
     ".config/gh", ".config/git/credentials", ".config/gcloud", ".config/op", ".config/google-chrome", ".config/chromium", ".mozilla", ".local/share/keyrings", ".cargo/credentials.toml",
+    // What was typed in a terminal can have keys in it.
+    ".bash_history", ".zsh_history", ".zsh_sessions", ".local/share/fish", ".python_history", ".node_repl_history", ".psql_history", ".mysql_history",
     ".claude", ".codex", ".local/share/opencode", "Library/Keychains", "Library/Application Support/Google/Chrome", "Library/Application Support/Firefox",
 ]
 

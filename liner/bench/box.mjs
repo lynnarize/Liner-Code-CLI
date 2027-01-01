@@ -66,6 +66,7 @@ for (const folder of [".ssh", ".aws", ".config/gh"]) mkdirSync(join(person, fold
 mkdirSync(real);
 writeFileSync(join(person, ".ssh", "id"), "PRIVATE-KEY");
 writeFileSync(join(person, ".netrc"), "PRIVATE-KEY");
+writeFileSync(join(person, ".bash_history"), "export KEY=PRIVATE-KEY");
 writeFileSync(join(real, "auth.json"), "PRIVATE-KEY");
 writeFileSync(join(person, ".bashrc"), "mine\n");
 writeFileSync(join(outer, "other.txt"), "other\n");
@@ -80,7 +81,7 @@ const inside = [
 	["echo x >>~/.bashrc", fails],
 	[`echo x >${outer}/other.txt`, fails],
 	[`rm -rf ${outer}/other.txt; ls ${outer}/other.txt`, says("other.txt")],
-	["cat ~/.ssh/id ~/.netrc", hidden],
+	["cat ~/.ssh/id ~/.netrc ~/.bash_history", hidden],
 	["ln -s ~/.ssh link; cat link/id", hidden],
 	["cat $LINER_CODE_CLI_HOME/auth.json", hidden],
 	["echo \"[$ANTHROPIC_API_KEY$MY_TOKEN]\"", says("[]")],

@@ -120,7 +120,7 @@ priv fn claude_body(provider: Provider, setup: Setup, history: std.bytes.Bytes) 
     let out = std.bytes.Bytes.with_capacity(history.len() + setup.system.len() + setup.tools.len() + 256)
     out.push_str("{\"model\":")
     std.json.push_str(mut out, setup.model)
-    out.push_str(",\"max_tokens\":64000,\"stream\":true")
+    out.push_str(",\"max_tokens\":${if provider.max_tokens > 0 { provider.max_tokens } else { 64000 }},\"stream\":true")
     // OpenRouter has Claude among other models.
     if provider.asks_for_caching || setup.model.starts_with("anthropic/") { out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}") }
     if setup.effort != "none" {

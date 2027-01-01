@@ -453,7 +453,7 @@ priv fn Connections.on_message(mut c: Connections, at: u64, line: str, mut done:
     done.push(finished(call, if refused { failed(error) } else { remote_result(root.field("result")?) ?? failed("the tool's answer was not valid") }))
 }
 
-priv fn remote_result(result: std.json.Cursor) -> ToolResult fails { std.json.Bad } {
+pub fn remote_result(result: std.json.Cursor) -> ToolResult fails { std.json.Bad } {
     let parts: Vec<str> = []
     if result.opt_field("content")? is .Some(found) {
         let content = found
@@ -466,7 +466,11 @@ priv fn remote_result(result: std.json.Cursor) -> ToolResult fails { std.json.Ba
             }
         }
     }
-    ToolResult { text: cut(std.text.join(parts, "\n")), error: result.bool_or("isError", false)? }
+    let error = result.bool_or("isError", false)?
+    let text = std.text.join(parts, "\n")
+    // OpenAI's formats have no mark for a result that is an error, so the text has to say it.
+    if error && !std.text.ascii_lower_str(text).starts_with("error") { text = "Error: $text" }
+    ToolResult { text: cut(text), error }
 }
 
 priv fn Connections.add_tools(mut c: Connections, at: u64, result: std.json.Cursor) needs { std.sys.Process } fails { std.json.Bad } {

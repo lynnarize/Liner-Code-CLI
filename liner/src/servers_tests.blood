@@ -33,3 +33,10 @@ test "a switch or a new server leaves the rest of the file alone" {
     provide { std.sys.Host } { assert servers_from(text, false)?.len() == 2 }
     assert text.contains("\"effort\": \"low\"")
 }
+
+test "a tool's error says that it is one, since some services have no mark for it" {
+    let wrong = remote_result(std.json.Cursor.new("{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"no such page\"}]}"))?
+    assert wrong.error && wrong.text == "Error: no such page"
+    assert remote_result(std.json.Cursor.new("{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"error 404\"}]}"))?.text == "error 404"
+    assert remote_result(std.json.Cursor.new("{\"content\":[{\"type\":\"text\",\"text\":\"fine\"}]}"))?.text == "fine"
+}

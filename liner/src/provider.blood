@@ -35,7 +35,8 @@ pub struct Provider {
     pub tools_come_second: bool = false,
     /// How many tokens its models hold.
     pub window: u64,
-    /// In Chat Completions, the most that a reply may have, or 0 to leave it to the service.
+    /// The most that a reply may have. With 0 it is 64,000 in Claude's format, which needs a number, and the service's own limit in
+    /// Chat Completions.
     pub max_tokens: u64 = 0,
     /// Whether it refuses a tool call without Gemini's signature.
     pub signs_calls: bool = false,

@@ -57,12 +57,12 @@ test "a file that changed since an agent read it is not written over, once" {
         assert !write_file(mut disk, mut mine, top, "a", "one\ntwo\n").error
         assert !write_file(mut disk, mut mine, top, "a", "one\n2\n").error
         assert !read_file(mut disk, mut other, top, "a", 1, std.u64.MAX).error
-        assert !edit_file(mut disk, mut other, top, "a", swap("one", "1")).error
+        assert edit_file(mut disk, mut other, top, "a", swap("one", "1")).text == "Made 1 edits in a"
         assert write_file(mut disk, mut mine, top, "a", "mine").text.contains("has changed since you last read it")
         assert (std.sys.Fs.read_text("$top/a") ?? "") == "1\n2\n"
         assert !write_file(mut disk, mut mine, top, "a", "mine").error
         // An edit of one place doesn't make the other changes known.
-        assert !edit_file(mut disk, mut other, top, "a", swap("mine", "ours")).error
+        assert edit_file(mut disk, mut other, top, "a", swap("mine", "ours")).text.contains("has also changed elsewhere")
         assert write_file(mut disk, mut other, top, "a", "x").error
         // What nobody has read, or what is gone, can be written.
         assert !write_file(mut disk, mut Seen {}, top, "a", "new").error

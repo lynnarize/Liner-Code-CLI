@@ -245,7 +245,7 @@ The `format` of a service of your own says how to speak to it:
 | `chat` | `<url>/chat/completions` | Bearer |
 | `responses` | `<url>/responses` | Bearer |
 
-Most services and local servers that call themselves OpenAI-compatible speak `chat`. For those, `max_tokens` sets the longest reply, if the service's own limit is too short. Plain HTTP works only for this computer.
+Most services and local servers that call themselves OpenAI-compatible speak `chat`. `max_tokens` sets the longest reply, if the service's own limit is too short, or if one with Claude's format refuses the usual 64,000. Plain HTTP works only for this computer.
 
 Conversations are shortened at `compact_at` tokens, or at three quarters of the service's `context` if that is less.
 
@@ -351,7 +351,7 @@ In it, a command
 
 - can write only in the working folder and in `/tmp`. On Linux that is a folder of the conversation's own;
 - can't change `.git`, because Git runs programs that files in there name. So committing takes your yes;
-- finds no keys in the usual places, such as `~/.ssh`, `~/.aws`, browsers' profiles and Liner's own folder, and no variables whose names end like those of keys;
+- finds no keys in the usual places, such as `~/.ssh`, `~/.aws`, browsers' profiles and Liner's own folder, no history of what you typed in a terminal, and no variables whose names end like those of keys;
 - has no network. On a Mac it still reaches servers on the same computer;
 - on Linux, ends with everything that it started, so no server stays in the background.
 
@@ -376,7 +376,7 @@ What it does not cover: servers with tools, web pages that you allow, commands t
 - **Edits forgive what can't be seen,** such as a space at the end of a line or a curly quote, if only one place fits. A file that changed after an agent read it is not overwritten: the agent has to read it again.
 - **The same call again and again is stopped.** After 3 with the same answer the agent gets a hint, and after 10 it ends.
 - **Agents try their changes.** One that changed code and ran nothing since is asked once to check its work before it ends. That costs one more request.
-- **A second look, if you want it.** `--review self` has an agent go through the task again before it ends. With `--review agent`, another agent with a conversation of its own tries the change and reports, and the first one repairs it once. The reviewer can run commands but not change files with Liner's tools, and uses the main agent's model. `"review": "agent"` in `settings.json` turns it on for good. Both are off unless you ask for them: in one run of ten tasks with DeepSeek, neither found more than the agents did alone, and the reviewer cost about 70% more. `liner-code work` and the agents of Fusion have checks of their own instead.
+- **A second look, if you want it.** `--review self` has an agent go through the task again before it ends. With `--review agent`, another agent with a conversation of its own tries the change and reports, and the first one repairs it once. The reviewer can run commands but not change files with Liner's tools, and uses the main agent's model. `"review": "agent"` in `settings.json` turns it on for good. Both are off unless you ask for them, and nobody knows yet whether they help: they see only what agents change with Liner's own tools, and in our one test DeepSeek changed most files with commands, so they seldom ran. `liner-code work` and the agents of Fusion have checks of their own instead.
 - **Sessions are saved as they happen,** one JSON object per line, in `~/.liner-code-cli/sessions/`. Continuing a session continues the main agent only.
 
 | File | Contents |
@@ -442,7 +442,7 @@ A model that writes 400 tokens per turn, 2 ms apart, takes 19% of one core with 
 
 `node bench/plan.mjs` uses undo, plan mode and the to-do list in tmux, and checks the files after each step and what the model hears.
 
-`node bench/break.mjs` tries to break it in 40 ways at once: commands and files that never end, a server left in the background, a full disk, a folder that vanishes, a model that stalls, refuses, sends nonsense, repeats itself or goes away, conversations and replies that are too long, and Liner being killed. The other work must go on, memory must stay low, and a stopped Liner must leave no command running. Only `kill -9` can leave some.
+`node bench/break.mjs` tries to break it in 41 ways at once: commands and files that never end, a server left in the background, a full disk, a folder that vanishes, a model that stalls, refuses, sends nonsense, repeats itself or goes away, conversations and replies that are too long, and Liner being killed. The other work must go on, memory must stay low, and a stopped Liner must leave no command running. Only `kill -9` can leave some.
 
 `node bench/images.mjs` pastes, drops and names images in the chat, goes through copies of a conversation, and sends images as another app would. A chat that was sent 9 images of 2.6 MB each peaked at 18 MB.
 
