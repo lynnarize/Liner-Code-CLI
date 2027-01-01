@@ -482,6 +482,18 @@ pub fn cost_of_all(settings: Settings, all: Vec<ModelUse>) -> Option<f64> {
     .Some(sum)
 }
 
+/// Dollars for what the models with a known price have used, or none where `model`, which is asked next, has no price either.
+pub fn cost_known(settings: Settings, all: Vec<ModelUse>, model: str) -> Option<f64> {
+    let sum = 0.0
+    let known = price_of(settings, model).is_some()
+    for one in all {
+        let .Some(price) = price_of(settings, one.model) else { continue }
+        known = true
+        sum += cost_of(one.usage, price)
+    }
+    if known { .Some(sum) } else { .None }
+}
+
 /// A line for each model, for the person.
 pub fn use_text(settings: Settings, all: Vec<ModelUse>) -> str {
     let lines: Vec<str> = []

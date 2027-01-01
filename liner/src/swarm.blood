@@ -433,7 +433,8 @@ pub fn Swarm.say_with(mut s: Swarm, text: str, pictures: Vec<Picture>) needs { s
     if todo_done(s.todo) == s.todo.len() { s.todo = [] }
     s.todo_is_new = false
     s.undo.hear(text)
-    s.send_heard()
+    // A turn that failed can leave messages that were given while it worked. They came first.
+    s.send_pending()
     s.hear_with(LEAD, text, pictures)
     s.ready.push_back(LEAD)
 }

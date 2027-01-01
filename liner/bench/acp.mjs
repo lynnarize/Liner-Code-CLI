@@ -54,7 +54,7 @@ function open(...more) {
 	const args = ["acp", ...more, "--provider", "fireworks", "--base-url", `http://127.0.0.1:${port}/inference`, "--max-agents", agents + 2, "--max-commands", 8].map(String);
 	const child = spawn(join(root, "liner-code"), args, { cwd: work, env: { ...process.env, FIREWORKS_API_KEY: "test-key", LINER_CODE_CLI_HOME: join(work, "home") }, stdio: ["pipe", "pipe", "inherit"] });
 	children.push(child);
-	const app = { child, bytes: 0, text: "", rows: new Map(), agents: new Map(), asked: [], open: new Map(), clash: false, piped: 0 };
+	const app = { child, bytes: 0, text: "", rows: new Map(), agents: new Map(), messages: new Map(), uses: [], asked: [], open: new Map(), clash: false, piped: 0 };
 	const waiting = new Map();
 	let last = 0;
 	const send = (message) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
@@ -85,7 +85,10 @@ function open(...more) {
 			}, 1);
 		}
 		const { update } = params;
-		if (update.sessionUpdate === "agent_message_chunk") app.text += update.content.text;
+		if (update.sessionUpdate === "agent_message_chunk") {
+			app.text += update.content.text;
+			app.messages.set(update.messageId, (app.messages.get(update.messageId) ?? "") + update.content.text);
+		}
 		if (update.sessionUpdate.startsWith("tool_call")) {
 			const before = app.rows.get(update.toolCallId);
 			const step = /^1\. (.*)$/m.exec(update.status === "in_progress" ? text(update) : "")?.[1];
@@ -97,7 +100,7 @@ function open(...more) {
 				app.agents.set(update.toolCallId, { ...agent, list: known.list, times: [...known.times, performance.now()], nows: [...(known.nows ?? []), agent.now] });
 			}
 		}
-		if (update.sessionUpdate === "usage_update") app.context = update;
+		if (update.sessionUpdate === "usage_update") app.uses.push((app.context = update));
 	});
 	return app;
 }
@@ -148,6 +151,12 @@ try {
 	expect(listed.every(({ times }) => times.slice(1, -2).every((at, i) => at - times[i] >= 950)), "a row changes at most once a second while its agent works");
 	expect(app.asked.length >= agents * 5 && !app.clash, `every command and change is asked about, one at a time (${app.asked.length})`);
 	expect(app.context.used > 0 && app.context.size > 0, "the length of the conversation is known");
+	const costs = app.uses.map(({ cost }) => cost.amount);
+	// What the fake model's tokens cost at the price of the usual Fireworks model.
+	const price = (inputTokens * 0.375 + cachedReadTokens * 0.0075 + outputTokens * 1.5) / 1e6;
+	const own = costs.slice(costs.lastIndexOf(0));
+	expect(app.context.cost.currency === "USD" && Math.abs(costs.at(-1) - price) < 1e-9, `the app hears what it all cost ($${costs.at(-1)})`);
+	expect(own.every((cost, i) => !i || cost >= own[i - 1]) && own.some((cost) => cost > 0 && cost < price / 2), `and hears it while the agents work (${own.length} times)`);
 
 	// The words that the app teaches, with a second terminal beside it, which Windows does not have yet.
 	const home = join(work, "home");
@@ -200,18 +209,28 @@ try {
 	const sleeper = await sleeping();
 	const stop = (sessionId, agent) => app.ask("_liner-code/stop_agent", { sessionId, agent });
 	expect((await stop(fourth.sessionId, 999)).stopped === false && (await stop(fourth.sessionId, 0)).stopped === false && (await stop("other", sleeper.id)).error, "only an agent of this conversation can be stopped");
+	// A message for the main agent while it waits for its agents.
+	const steer = (sessionId, text) => app.ask("_liner-code/steer", prompt(sessionId, text));
+	app.text = "";
+	expect((await steer(fourth.sessionId, "continue")).steered === true && (await steer("other", "continue")).error, "a message for a turn at work is taken");
 	expect((await stop(fourth.sessionId, sleeper.id)).stopped === true && (await stop(fourth.sessionId, sleeper.id)).stopped === false, "the app stops one agent, once");
 	const { stopReason: after } = await cutting;
 	const ended = app.agents.get(`agent-${sleeper.id}`);
 	const left = [...app.agents.values()].filter((agent) => agent !== ended);
 	expect(after === "end_turn" && ended.state === "stopped" && ended.list.get(1).map(({ status }) => status).join() === "running,failed" && left.every(({ state }) => state === "done"), `its row ends as stopped, and the others go on (${left.length})`);
 
+	const answers = [...app.messages.values()].filter((said) => said.includes("RESUMED at"));
+	expect(!app.text.includes("DELEGATED") && answers.length === 1 && answers[0].startsWith("RESUMED at"), `the main agent reads it with its next request, and answers in a message of its own (${answers})`);
+	expect((await steer(fourth.sessionId, "continue")).steered === false, "one that comes after the turn is left to the app");
+
 	const more = await app.ask("session/new", { cwd: work, mcpServers });
 	const cut = app.ask("session/prompt", prompt(more.sessionId, `lead ${agents + 1}`));
 	await new Promise((done) => setTimeout(done, 3000));
 	const stopping = performance.now();
+	const late = steer(more.sessionId, "never read");
 	app.tell("session/cancel", { sessionId: more.sessionId });
-	const { stopReason } = await cut;
+	const { stopReason, _meta } = await cut;
+	expect((await late).steered && _meta?.["liner-code"].unread === 1 && !done._meta, "a stop says how many messages the main agent did not read");
 	expect(stopReason === "cancelled" && performance.now() - stopping < 1000, `a stop ends the turn in ${Math.round(performance.now() - stopping)} ms`);
 	expect([...app.rows.values()].every((row) => row.status === "completed" || row.status === "failed"), "no row stays open");
 
@@ -222,6 +241,7 @@ try {
 	await again.ask("session/resume", { sessionId: more.sessionId, cwd: work, mcpServers });
 	await again.ask("session/prompt", prompt(more.sessionId, "continue"));
 	expect(again.text.includes("RESUMED at"), "the conversation goes on in a new process");
+	expect(again.uses[0].cost.amount === 0 && again.uses.at(-1).cost.amount > 0, "and its cost is counted from there");
 	again.child.stdin.end();
 
 	// A bot, which has nothing but the tools of the app's own server.
