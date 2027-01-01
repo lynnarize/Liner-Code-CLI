@@ -208,6 +208,8 @@ Without a choice, Liner Code Cli uses the first provider in this list that has a
 
 **What has been tried:** all three formats ran against the real Fireworks API, which speaks each of them. The other eight providers follow their own documentation but have not been tried with a real key yet.
 
+**What the cache saves:** a service charges far less for the part of a request that it has read before. On Fireworks, the Ultra-fast models often send a conversation to another machine, which has to read it anew, whatever Liner Code Cli asks for. DeepSeek at standard speed, `accounts/fireworks/models/deepseek-v4p1-flash-1214`, stays on one. On the same two small tasks on 2027-01-01, 43% of the input came from the cache with Ultra-fast and 80% at standard speed, for about $0.06 and $0.01, and a task took 30 and 39 seconds. That was one run each.
+
 **Ollama** runs models on your own computer, so start it with `--provider ollama` or `/provider`. Agents need a long context, and Ollama's default can be too short: set `OLLAMA_CONTEXT_LENGTH=64000` where Ollama runs. A model of your own uses far more memory than Liner Code Cli does.
 
 What you choose in the chat is saved in `~/.liner-code-cli/settings.json`, which you can also edit. Keys from `/login` are in `auth.json` next to it, which only you can read. `LINER_CODE_CLI_HOME` names another folder.

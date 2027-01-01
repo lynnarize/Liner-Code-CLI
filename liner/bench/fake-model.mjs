@@ -100,7 +100,11 @@ function inClaudesOrder(body) {
 }
 
 function check(req, body) {
-	const { messages, system, tools, model, max_tokens, stream, cache_control, output_config } = body;
+	const { system, tools, model, max_tokens, stream, cache_control, output_config } = body;
+	// On Fireworks the folder and its instructions come after the tools, in a message of their own.
+	const apart = FIREWORKS && /^(Working folder: |Instructions from )/.test(body.messages[0].content);
+	if (FIREWORKS && /\n\n(Working folder: |Instructions from )/.test(system)) throw new Error("the folder comes before the tools, so no other project shares the cache");
+	const messages = apart ? body.messages.slice(1) : body.messages;
 	const { authorization, "x-api-key": key, "x-session-affinity": header } = req.headers;
 	const affinity = OPENAI ? body.prompt_cache_key : header;
 	const right = OPENAI

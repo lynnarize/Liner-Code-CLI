@@ -83,6 +83,22 @@ test "requests carry what their provider needs" {
     assert request_url(fireworks) == "https://api.fireworks.ai/inference/v1/messages"
 }
 
+test "on Fireworks, what differs between projects comes after the tools, so that all share the cache" {
+    let claude = provider_named(Settings {}, "anthropic") ?? default_of_all()
+    let fireworks = provider_named(Settings {}, "fireworks") ?? default_of_all()
+    let own = "You are Liner Code Cli, a coding agent.\n\nWorking folder: /a\n\nInstructions from /a/AGENTS.md:\n\nUse tabs."
+    assert body_under(fireworks, own).contains(r#""system":"You are Liner Code Cli, a coding agent.","tools":[],"messages":[{"role":"user","content":"Working folder: /a\n\nInstructions from /a/AGENTS.md:\n\nUse tabs."},{"role":"user","content":"go"}]"#)
+    // Work that nobody watches names no folder.
+    assert body_under(fireworks, "You are Liner Code Cli.\n\nInstructions from /a/AGENTS.md:\n\nUse tabs.").contains(r#""system":"You are Liner Code Cli.","tools""#)
+    // An app's prompt stays as it is, and so does everything for Claude, which reads the tools first.
+    assert body_under(fireworks, "Bot\n\nWorking folder: /a").contains(r#""system":"Bot\n\nWorking folder: /a""#)
+    assert body_under(claude, own).contains(r#"Use tabs.","tools":[],"messages":[{"role":"user","content":"go"}]"#)
+}
+
+priv fn body_under(provider: Provider, system: str) -> str {
+    request_body(provider, Setup { provider: "", model: "m", effort: "low", system: system.clone(), tools: "[]" }, std.bytes.Bytes.from_vec(std.bytes.of_str(user_message("go"))), "c")
+}
+
 priv fn default_of_all() -> Provider { providers(Settings {})[0].clone() }
 
 test "only errors that can pass are retried" {
