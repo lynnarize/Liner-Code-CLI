@@ -514,7 +514,7 @@ pub fn Swarm.close(move s: Swarm) needs { std.sys.Host, tls.Tls } {
 pub fn Swarm.public_id(s: Swarm, i: u64) -> u64 { if i == LEAD { 0 } else { s.first_id + i - 1 } }
 
 /// The model of an agent, without a copy of its prompt and tools.
-priv fn Swarm.model_of(s: Swarm, i: u64) -> str { if i == LEAD || s.agents[i].reviews.is_some() { s.lead.model.clone() } else { s.worker.model.clone() } }
+pub fn Swarm.model_of(s: Swarm, i: u64) -> str { if i == LEAD || s.agents[i].reviews.is_some() { s.lead.model.clone() } else { s.worker.model.clone() } }
 
 /// What an agent's model is asked with. A reviewer has the main agent's model, since finding mistakes takes the better one.
 priv fn Swarm.setup_of(s: Swarm, i: u64) -> Setup {

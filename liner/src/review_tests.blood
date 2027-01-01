@@ -15,9 +15,15 @@ test "a second look repeats the latest messages, and the last one always" {
 }
 
 test "an agent is told once of each file that it changed" {
-    let text = look_again(["do it"], ["a.js\n+1", "b.js\n+2", "a.js\n+3"], false)
-    assert text.contains("You changed: a.js, b.js.") && text.starts_with(FROM_LINER) && !text.contains("run nothing since")
-    assert look_again(["do it"], ["a.js\n+1"], true).contains("run nothing since")
+    let text = look_again(["do it"], ["a.js\n+1", "b.js\n+2", "a.js\n+3"], false, false)
+    assert text.contains("You changed: a.js, b.js. Read") && text.starts_with(FROM_LINER) && !text.contains("run nothing since")
+    assert look_again(["do it"], ["a.js\n+1"], true, false).contains("run nothing since")
+    assert look_again(["do it"], ["a.js\n+1"], false, true).contains("You changed: a.js, and your commands may have changed more. Read")
+}
+
+test "DeepSeek's fast models look at their changes again without being asked to" {
+    for model in ["deepseek-flash", "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast", "deepseek/DeepSeek-V4.1-Flash"] { assert usual_review(model) == Review.Own }
+    for model in ["deepseek-v4-pro", "claude-opus-5-6", "gemini-3.1-flash", ""] { assert usual_review(model) == Review.Off }
 }
 
 test "a reviewer sees the change, and of a very long one the names of the rest" {
@@ -26,7 +32,7 @@ test "a reviewer sees the change, and of a very long one the names of the rest" 
 }
 
 test "only known names choose a review" {
-    assert review_named("")? == Review.Off && review_named("self")? == Review.Own && review_named("agent")? == Review.Other
+    assert review_named("")? == Review.Usual && review_named("off")? == Review.Off && review_named("self")? == Review.Own && review_named("agent")? == Review.Other
     let wrong: Result<Review, Stop> = try review_named("twice")
     assert wrong is .Err(_)
 }

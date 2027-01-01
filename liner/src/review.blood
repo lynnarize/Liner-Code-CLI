@@ -3,6 +3,8 @@ namespace liner
 
 @derive(Copy, Eq)
 pub enum Review {
+    /// Nobody chose, so it depends on the agent's model. See `usual_review`.
+    Usual,
     Off,
     /// The agent goes through the task once more. That costs one more request or a few.
     Own,
@@ -12,12 +14,23 @@ pub enum Review {
 
 pub fn review_named(name: str) -> Review fails { Stop } {
     match name {
-        "" | "off" => Review.Off,
+        "" => Review.Usual,
+        "off" => Review.Off,
         "self" => Review.Own,
         "agent" => Review.Other,
         _ => fail Stop { why: "the review can be self (an agent looks at its change again), agent (another agent tries it) or off, not $name" },
     }
 }
+
+/// DeepSeek's fast models report small mistakes as done: 15 of 100 agents with a hard job did, and 2 of 100 after a second look. More
+/// thinking changed nothing. What it brings with other models is not measured, and it costs about as many requests again.
+pub fn usual_review(model: str) -> Review {
+    let name = std.text.ascii_lower_str(model)
+    if name.contains("deepseek") && name.contains("flash") { Review.Own } else { Review.Off }
+}
+
+/// Who looks at the changes of an agent again.
+pub fn Swarm.review_of(s: Swarm, i: u64) -> Review { if s.review == Review.Usual { usual_review(s.model_of(i)) } else { s.review } }
 
 /// The folder before an agent's first command that may have changed a file. Most models also change files with commands, which
 /// Liner's own tools don't see, so Git compares the folder when the agent ends.
@@ -79,9 +92,11 @@ priv fn files_of(changes: Vec<str>) -> str {
     std.text.join(names, ", ")
 }
 
-/// Asks an agent to look at its own change again. `untried` says that nothing ran since.
-pub fn look_again(said: Vec<str>, changes: Vec<str>, untried: bool) -> str {
-    "[Liner: before you end, look at your change as someone who has to find what is wrong with it. This is what was asked:\n\n<task>\n${asked_text(said)}\n</task>\n\nYou changed: ${files_of(changes)}. Read those parts again as they are now, and the project's rules that they touch. Go through the task sentence by sentence and find the code that does each thing it asks for. Then think of what breaks it: zero, nothing or something missing, the same thing twice, a failure halfway that leaves something half done, another order, and the other code that uses what you changed. Try what you are not sure of with a short script.${if untried { " You have run nothing since your last change, so also run the project's tests or its check." } else { "" }} Repair what is wrong or missing, and take out what nobody asked for. If you then changed something, give your whole final answer again. If all was right, reply with only: $ALL_WELL.]"
+/// Asks an agent to look at its own change again. `untried` says that nothing ran since, and `more` that its commands may have changed
+/// what is not in `changes`. It is asked to run things, since agents that only thought about their change overlooked what a script shows,
+/// and to settle what it finds, since some saw the case that was wrong and left it as unlikely.
+pub fn look_again(said: Vec<str>, changes: Vec<str>, untried: bool, more: bool) -> str {
+    "[Liner: before you end, look at your change as someone who has to find what is wrong with it. This is what was asked:\n\n<task>\n${asked_text(said)}\n</task>\n\nYou changed: ${files_of(changes)}${if more { ", and your commands may have changed more" } else { "" }}. Read those parts again as they are now, and the project's rules that they touch. Go through the task sentence by sentence and find the code that does each thing it asks for. Then think of what breaks it: zero, nothing or something missing, the same thing twice, a failure halfway that leaves something half done, another order, and the other code that uses what you changed. Don't work that out in your head: run a short script that tries each thing that is asked for, also exactly at its limit, one below and one above, and say what should come by the task's words before you see what comes. Run it on the project's real parts, never on a stand-in of your own. What comes out against the task's words is a mistake, also in a case that seems unlikely.${if untried { " You have run nothing since your last change, so also run the project's tests or its check." } else { "" }} Repair what is wrong or missing, and take out what nobody asked for. If you then changed something, give your whole final answer again. If all was right, reply with only: $ALL_WELL.]"
 }
 
 /// Asks another agent to try a change.
@@ -104,12 +119,16 @@ pub fn review_message(report: str) -> str {
 
 /// Whether the changes of an agent get a second look. Work that nobody watches and the agents of Fusion have checks of their own.
 priv fn Swarm.is_reviewed(s: Swarm, i: u64) -> bool {
-    if s.review == Review.Off || s.trial.on || (s.fusion.on && i != LEAD) || s.guard.plan || s.guard.read_only { return false }
+    if s.review_of(i) == Review.Off || s.trial.on || (s.fusion.on && i != LEAD) || s.guard.plan || s.guard.read_only { return false }
     !s.agents[i].reviewed && s.agents[i].reviews.is_none()
 }
 
 /// Whether an agent is about to end with a change that had no second look.
 pub fn Swarm.should_review(s: Swarm, i: u64) -> bool { s.is_reviewed(i) && !s.agents[i].changes.is_empty() }
+
+/// Whether an agent looks again itself and is known to have changed something. It knows what, so Git need not compare the folder, which
+/// takes two more steps for every agent.
+priv fn Swarm.knows_its_change(s: Swarm, i: u64) -> bool { s.review_of(i) == Review.Own && !s.agents[i].changes.is_empty() }
 
 /// Runs a command of an agent, once Git has seen the folder as it was before, if its changes get a second look.
 pub fn Swarm.run_command(mut s: Swarm, i: u64, call: u64, folder: str, command: str) needs { std.sys.Env, std.sys.Fs } {
@@ -119,7 +138,7 @@ pub fn Swarm.run_command(mut s: Swarm, i: u64, call: u64, folder: str, command: 
         return
     }
     if s.agents[i].before.commands.len() < KEPT_COMMANDS { s.agents[i].before.commands.push("\n$command") }
-    if s.agents[i].before.looked {
+    if s.agents[i].before.looked || s.knows_its_change(i) {
         s.jobs.push(move job)
         return
     }
@@ -187,10 +206,12 @@ pub fn Swarm.review_change(mut s: Swarm, i: u64) needs { std.sys.Host } {
     // The second look has the reminder to run something in it.
     s.agents[i].reminded = true
     let changes = std.mem.replace<Vec<str>>(mut s.agents[i].changes, [])
+    // Once Git has compared the folder, `changes` has all.
+    let more = !s.agents[i].before.commands.is_empty()
     // The agents of Fusion have a model that the main one is meant to check, not the other way round.
-    if s.review == Review.Own || s.fusion.on {
+    if s.review_of(i) == Review.Own || s.fusion.on {
         if i == LEAD { s.tell(Note.Did { text: "looking at the change again before it ends" }) }
-        s.record(i, user_message(look_again(s.agents[i].said, changes, s.agents[i].unchecked)))
+        s.record(i, user_message(look_again(s.agents[i].said, changes, s.agents[i].unchecked, more)))
         s.ready.push_back(i)
         return
     }

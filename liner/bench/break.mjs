@@ -148,6 +148,8 @@ const cases = {
 		check: ({ asked, requests }) => requests === 3 && ["<task>\nbegin\n</task>", "You changed: a.js.", "have run nothing since"].every((words) => asked[2].at(-1).content.includes(words)),
 	},
 	"a second look that repairs": { args: ["--review", "self"], turns: [[write("a.js", "1")], "I am done END", [write("a.js", "2")], "Better now END"], within: 5, check: ({ requests, out }) => requests === 4 && out.trim().endsWith("Better now END") },
+	"a second look that nobody asked DeepSeek for": { args: ["--model", "deepseek-flash"], turns: [[write("a.js", "1")], "I am done END", "Nothing to change."], within: 5, check: ({ asked, requests }) => requests === 3 && asked[2].at(-1).content.includes("You changed: a.js.") },
+	"a second look that was turned off": { args: ["--model", "deepseek-flash", "--review", "off"], turns: [[write("a.js", "1")], [bash("node a.js")], "END"], within: 5, check: ({ requests }) => requests === 3 },
 	"a reviewer that finds a mistake": {
 		args: ["--review", "agent"],
 		turns: [[write("a.js", "1")], "I am done END", [write("a.js", "3")], "a.js has 1 and should have 2", [write("a.js", "2")], "Repaired END"],
@@ -179,9 +181,17 @@ const cases = {
 	"a review of an edit and a command": {
 		args: ["--review", "self"],
 		setup: repository,
-		turns: [[write("a.js", "1"), bash("echo 2 >b.js")], [write("c.js", "3")], "I am done END", "Nothing to change."],
+		turns: [[bash("echo 2 >b.js")], [write("c.js", "3")], "I am done END", "Nothing to change."],
 		within: 10,
-		check: ({ asked, requests }) => requests === 4 && ["a.js", "b.js", "c.js"].every((file) => asked[3].at(-1).content.includes(file)),
+		check: ({ asked, requests }) => requests === 4 && asked[3].at(-1).content.includes("You changed: b.js, c.js (new). Read"),
+	},
+	// Git takes two more steps for each of a hundred agents, and one that changed something already knows what.
+	"a second look without Git": {
+		args: ["--review", "self"],
+		setup: repository,
+		turns: [[write("a.js", "1"), bash("echo 2 >b.js")], "I am done END", "Nothing to change."],
+		within: 10,
+		check: ({ asked, requests }) => requests === 3 && asked[2].at(-1).content.includes("You changed: a.js, and your commands may have changed more. Read"),
 	},
 	"a command that changed nothing": { args: ["--review", "agent"], setup: repository, turns: [[bash("node b.js")], "END"], within: 10, check: ({ requests }) => requests === 2 },
 	"a review beside another agent": {
