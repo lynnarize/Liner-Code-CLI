@@ -223,6 +223,19 @@ const cases = {
 		within: 10,
 		check: ({ asked, results }) => results.at(-1).includes("answered") && asked.filter((messages) => messages[0].content === "part 0").length === 2,
 	},
+	"a service that is slow for many": {
+		turns: Array(150).fill((res, { asked, requests }) => {
+			const task = asked.at(-1)[0].content;
+			const replies = asked.at(-1).length;
+			if (task === "begin") return replies === 1 ? [["start_agents", { agents: Array.from({ length: 40 }, (_, i) => ({ name: `part ${i}`, task: `part ${i}` })) }], ["wait_agents", {}]] : "END";
+			// Every second agent waits while the others go on, as where new connections have to queue.
+			if (Number(task.slice(5)) % 2) return replies === 1 ? [bash("echo fine")] : "fine";
+			setTimeout(() => say(res, "fine", requests), 4500);
+			return null;
+		}),
+		within: 15,
+		check: ({ requests }) => requests <= 65,
+	},
 	"a polite stop during a review": { args: ["--review", "agent"], kill: "SIGTERM", turns: [[write("a.js", "1")], "I am done", [bash("sleep 65")], "END"], within: 10, resumes: true },
 	"a question with a review on": { args: ["--review", "agent"], turns: [[bash("echo fine")], "END"], within: 5, check: ({ requests }) => requests === 2 },
 	"a change of words only": { turns: [[write("a.md", "1")], "END"], within: 5, check: ({ requests }) => requests === 2 },

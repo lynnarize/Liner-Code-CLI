@@ -13,6 +13,10 @@ priv const OVERTAKERS: u64 = 12
 priv const LATEST: u64 = 32
 /// How soon to look again at a request that waits for long and was not overtaken by enough others.
 priv const LOOK_AGAIN_NS: u64 = 250_000_000
+/// How many answers make up for one request that is asked again, and how many count at most, so never more than three in a row.
+/// Where many are late, the service or this computer is slow, and asking twice would only give it more to do.
+priv const MAKE_UP: u64 = 50
+priv const MOST_CREDIT: u64 = 150
 
 /// How long a request waited until its answer began.
 @derive(Copy)
@@ -27,11 +31,14 @@ pub struct Arrivals {
     priv latest: Vec<Waited> = [],
     /// The oldest of them, once there are `LATEST`.
     priv oldest: u64 = 0,
+    /// One for each answer, and `MAKE_UP` of them go with each request that is asked again.
+    priv credit: u64 = MOST_CREDIT,
 }
 
 /// An answer began to a request of `size` bytes that was sent at `asked_ns`.
 pub fn Arrivals.answered(mut p: Arrivals, asked_ns: u64, size: u64, now: u64) {
     let waited = Waited { asked_ns, waited_ms: (now - asked_ns) / 1_000_000, size: std.num.max(size, 1) }
+    p.credit = std.num.min(p.credit + 1, MOST_CREDIT)
     if p.latest.len() < LATEST {
         p.latest.push(waited)
         return
@@ -53,6 +60,13 @@ pub fn Arrivals.late_at(p: Arrivals, asked_ns: u64, size: u64) -> Option<u64> {
     if overtakers < OVERTAKERS { .None } else { .Some(asked_ns + std.num.max(LEAST_LATE_NS, 2_000_000 * longest)) }
 }
 
+/// Whether one more may be asked again, which counts as done.
+pub fn Arrivals.spend(mut p: Arrivals) -> bool {
+    if p.credit < MAKE_UP { return false }
+    p.credit -= MAKE_UP
+    true
+}
+
 /// Whether an agent's answers are compared with others. The main agent and reviewers can have another model.
 priv fn Swarm.keeps_pace(s: Swarm, i: u64) -> bool { i != LEAD && s.agents[i].reviews.is_none() }
 
@@ -70,7 +84,8 @@ pub fn Swarm.time_answer(mut s: Swarm, i: u64, now: u64) {
     if s.agents[i].status == 200 && s.keeps_pace(i) { s.arrivals.answered(s.agents[i].read_ns, s.request_size(i), now) }
 }
 
-/// Asks again for answers that are far later than the others, once in each turn.
+/// Asks again for answers that are far later than the others, once in each turn. Only after all that has come was read: while Liner
+/// itself was busy, an answer may have waited for it.
 pub fn Swarm.ask_late_again(mut s: Swarm, now: u64) needs { std.sys.Host, tls.Tls } {
     if now < s.late_ns { return }
     s.late_ns = std.u64.MAX
@@ -78,7 +93,7 @@ pub fn Swarm.ask_late_again(mut s: Swarm, now: u64) needs { std.sys.Host, tls.Tl
         if s.agents[i].ticket.is_none() || s.agents[i].status != 0 || s.agents[i].tries > 0 || !s.keeps_pace(i) { continue }
         let asked = s.agents[i].read_ns
         let late = s.arrivals.late_at(asked, s.request_size(i))
-        if (late ?? std.u64.MAX) <= now {
+        if (late ?? std.u64.MAX) <= now && s.arrivals.spend() {
             s.drop_request(i, .Abort)
             s.agents[i].tries += 1
             s.ready.push_back(i)

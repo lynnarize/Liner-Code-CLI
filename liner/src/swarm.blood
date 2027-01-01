@@ -599,7 +599,6 @@ pub fn Swarm.step(mut s: Swarm, max_wait_ns: u64) needs { std.sys.Host, tls.Tls,
     s.wake(now)
     s.read_gathered(now)
     if s.door.look(now) is .Some(request) { s.answer_door(request) }
-    s.ask_late_again(now)
     while s.ready.pop_front() is .Some(i) {
         let hold = if i != LEAD && s.has_two_services() { s.fusion.hold_ns } else { s.hold_ns }
         if now < hold { s.naps.push(Nap { id: i, until_ns: hold }) } else if i != LEAD || s.has_tools(now) { s.ask(i) }
@@ -611,6 +610,7 @@ pub fn Swarm.step(mut s: Swarm, max_wait_ns: u64) needs { std.sys.Host, tls.Tls,
     let _ = s.core.poll_once(.Some(wait))?
     let events = s.core.take_events()
     Vec.drain_with<http.ReactorEvent>(move events) { move event => s.on_event(move event) }
+    s.ask_late_again(std.sys.Clock.now())
     for done in s.pool.collect() {
         if done.agent == PERSON {
             s.finish_own(done)

@@ -38,3 +38,15 @@ test "a long conversation gets more time" {
     assert a.late_at(500 * MS, 100_000) is .Some(at) && at == 20_500 * MS
     assert a.late_at(500 * MS, 1000) is .Some(at) && at == 3500 * MS
 }
+
+test "where many are late, only a few are asked again" {
+    let a = Arrivals {}
+    assert [a.spend(), a.spend(), a.spend(), a.spend()] == [true, true, true, false]
+    heard_of(mut a, 49, 1000, 300)
+    assert !a.spend()
+    heard_of(mut a, 1, 2000, 300)
+    assert a.spend() && !a.spend()
+    // However long all goes well, there are never more than three in a row.
+    heard_of(mut a, 1000, 3000, 300)
+    assert [a.spend(), a.spend(), a.spend(), a.spend()] == [true, true, true, false]
+}
