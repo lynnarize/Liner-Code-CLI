@@ -343,7 +343,12 @@ pub fn folder_changes(diff: str) -> str {
 
 /// Remembers what a write or an edit of an agent did.
 pub fn Swarm.note_change(mut s: Swarm, i: u64, tool: Tool, result: ToolResult) {
-    if !result.error { if tool is (Tool.Write { path, .. } | Tool.Edit { path, .. }) { if can_break(path) { s.agents[i].unchecked = true } } }
+    if !result.error { if tool is (Tool.Write { path, .. } | Tool.Edit { path, .. }) {
+        if can_break(path) {
+            s.agents[i].unchecked = true
+            if s.review != Review.Off && !s.agents[i].reviewed && !s.trial.on { s.agents[i].changes.push("$path\n${shown_change(diff_of(tool))}") }
+        }
+    } }
     if !s.fusion.on || i == LEAD || result.error { return }
     let path = match tool {
         Tool.Write { path, .. } => "$path (written whole)",

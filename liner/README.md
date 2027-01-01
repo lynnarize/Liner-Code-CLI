@@ -374,6 +374,7 @@ What it does not cover: servers with tools, web pages that you allow, commands t
 - **Edits forgive what can't be seen,** such as a space at the end of a line or a curly quote, if only one place fits. A file that changed after an agent read it is not overwritten: the agent has to read it again.
 - **The same call again and again is stopped.** After 3 with the same answer the agent gets a hint, and after 10 it ends.
 - **Agents try their changes.** One that changed code and ran nothing since is asked once to check its work before it ends. That costs one more request.
+- **A second look, if you want it.** `--review self` has an agent go through the task again before it ends. With `--review agent`, another agent with a conversation of its own tries the change and reports, and the first one repairs it once. The reviewer can run commands but not change files with Liner's tools, and uses the main agent's model. `"review": "agent"` in `settings.json` turns it on for good. Both cost more requests, and both are off unless you ask for them. `liner-code work` and the agents of Fusion have checks of their own instead.
 - **Sessions are saved as they happen,** one JSON object per line, in `~/.liner-code-cli/sessions/`. Continuing a session continues the main agent only.
 
 | File | Contents |
@@ -439,7 +440,7 @@ A model that writes 400 tokens per turn, 2 ms apart, takes 19% of one core with 
 
 `node bench/plan.mjs` uses undo, plan mode and the to-do list in tmux, and checks the files after each step and what the model hears.
 
-`node bench/break.mjs` tries to break it in 32 ways at once: commands and files that never end, a server left in the background, a full disk, a folder that vanishes, a model that stalls, refuses, sends nonsense, repeats itself or goes away, conversations and replies that are too long, and Liner being killed. The other work must go on, memory must stay low, and a stopped Liner must leave no command running. Only `kill -9` can leave some.
+`node bench/break.mjs` tries to break it in 40 ways at once: commands and files that never end, a server left in the background, a full disk, a folder that vanishes, a model that stalls, refuses, sends nonsense, repeats itself or goes away, conversations and replies that are too long, and Liner being killed. The other work must go on, memory must stay low, and a stopped Liner must leave no command running. Only `kill -9` can leave some.
 
 `node bench/images.mjs` pastes, drops and names images in the chat, goes through copies of a conversation, and sends images as another app would. A chat that was sent 9 images of 2.6 MB each peaked at 18 MB.
 
@@ -450,6 +451,8 @@ A model that writes 400 tokens per turn, 2 ms apart, takes 19% of one core with 
 `node bench/box.mjs` tries to get out of the sandbox, and `SANDBOX=on node bench/work.mjs` runs the work of `work.mjs` in it. Both need bubblewrap on Linux.
 
 `node bench/score.mjs` says how often real work comes out right: 50 tasks in a small shop project, each with hidden checks that the agent never sees. Without options it costs nothing and only checks that the score itself counts right. `node bench/score.mjs --real 1 2 3 -- --provider fireworks` gives the tasks 1 to 3 to a real model, and that costs money. Two runs of the same program differ, so compare averages: `RUNS=3` repeats each task.
+
+Those 50 tasks are small, and every CLI that we tried did all of them. `node bench/score.mjs --hard` has 10 larger ones with about 90 hidden checks for what is easily forgotten: nothing to pay, the same webhook twice, a failure halfway. It says how much of what was asked was done, what broke, whether the agent left a test that catches the change, and how many lines it added. `--hard --real -- OPTIONS` costs money too.
 
 `node bench/web.mjs` runs it behind a proxy against a fake web: pages that are huge, endless, broken or lead inside the network, searches, a proxy with a password, and MCP servers that are good, silent, broken or not allowed.
 

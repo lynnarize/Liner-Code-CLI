@@ -73,6 +73,14 @@ pub struct Agent {
     /// Whether it has changed code and run nothing since, and whether it was told so.
     pub unchecked: bool = false,
     pub reminded: bool = false,
+    /// What it wrote and edited since its last message, each with the file on the first line. Kept only for a review.
+    pub changes: Vec<str> = [],
+    /// Whether its change had a second look, and what it had said before that.
+    pub reviewed: bool = false,
+    pub draft: str = "",
+    /// The agent that tries its change now, and the one whose change it tries itself.
+    pub reviewer: Option<u64> = .None,
+    pub reviews: Option<u64> = .None,
     /// Its latest rounds of calls with what came of them, as fingerprints, and how often the last one is among them.
     priv rounds: Vec<str> = [],
     pub repeats: u64 = 0,
@@ -142,6 +150,9 @@ pub fn Agent.revive(mut a: Agent) {
     a.repeats = 0
     a.unchecked = false
     a.reminded = false
+    a.changes = []
+    a.reviewed = false
+    a.draft = ""
     a.cause = ""
 }
 
