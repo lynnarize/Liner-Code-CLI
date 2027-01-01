@@ -73,8 +73,10 @@ pub struct Agent {
     /// Whether it has changed code and run nothing since, and whether it was told so.
     pub unchecked: bool = false,
     pub reminded: bool = false,
-    /// What it wrote and edited since its last message, each with the file on the first line. Kept only for a review.
+    /// What it changed since its last message, each with the file on the first line. Kept only for a review.
     pub changes: Vec<str> = [],
+    /// What its commands changed, for the same review. See `Earlier`.
+    pub before: Earlier = Earlier {},
     /// Whether its change had a second look, and what it had said before that.
     pub reviewed: bool = false,
     pub draft: str = "",
@@ -151,6 +153,7 @@ pub fn Agent.revive(mut a: Agent) {
     a.unchecked = false
     a.reminded = false
     a.changes = []
+    a.before = Earlier {}
     a.reviewed = false
     a.draft = ""
     a.cause = ""

@@ -60,3 +60,8 @@ touch .git/worktrees/other/commondir
         assert out is .Some(o) && o.stdout.ends_with("made\n")
     }
 }
+
+test "only a setup that installs packages and does nothing else leaves a copy to use again" {
+    for setup in ["npm ci", "cd web && npm ci --no-audit", "yarn", "python3 -m venv .venv; pip install -r requirements/dev.txt", "pip install -e . -r requirements.txt", "uv sync --frozen"] { assert only_installs(setup) }
+    for setup in ["", "make", "npm ci && npm run build", "npm run ci", "yarn build", "pip install .", "pip install ./lib", "pip install -r packages.txt", "npm ci | tail", "npm ci & npm run dev", "cd web", "npm cinema"] { assert !only_installs(setup) }
+}

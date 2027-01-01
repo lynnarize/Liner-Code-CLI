@@ -40,7 +40,7 @@ pub enum Tool {
     /// Without `background`, Fusion's main agent waits for them.
     StartAgents { tasks: Vec<Task>, background: bool },
     /// No ids means every agent whose result was not given yet.
-    WaitAgents { ids: Vec<u64> },
+    WaitAgents { ids: Vec<u64>, first: bool },
     StopAgents { ids: Vec<u64> },
     /// One agent that the main agent waits for, in the words that the Liner Code app teaches.
     Subagent { task: Task, reads_only: bool },
@@ -112,7 +112,7 @@ pub fn lead_tools() -> Vec<ToolSpec> {
     out.push(ToolSpec {
         name: "wait_agents",
         description: "Wait until agents finish and return their final replies. Without ids, waits for every agent whose reply you have not seen. Agents still running when you end your turn are stopped.",
-        schema: r#"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"integer"}}}}"#,
+        schema: r#"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"integer"}},"first":{"type":"boolean","description":"Return as soon as one of them has ended, when you can go on with that one alone. The others keep working."}}}"#,
     })
     out.push(ToolSpec {
         name: "stop_agents",
@@ -190,7 +190,7 @@ pub fn tool_of(call: ToolCall) -> Tool {
                 }
                 Tool.StartAgents { tasks, background: if input.opt_field("background")? is .Some(background) { background.as_bool()? } else { false } }
             },
-            "wait_agents" => Tool.WaitAgents { ids: ids_in(input)? },
+            "wait_agents" => Tool.WaitAgents { ids: ids_in(input)?, first: if input.opt_field("first")? is .Some(first) { first.as_bool()? } else { false } },
             "stop_agents" => Tool.StopAgents { ids: ids_in(input)? },
             "todo" => Tool.Todo { items: todo_in(input)? },
             "subagent" => {

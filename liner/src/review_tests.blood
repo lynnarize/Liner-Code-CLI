@@ -30,3 +30,8 @@ test "only known names choose a review" {
     let wrong: Result<Review, Stop> = try review_named("twice")
     assert wrong is .Err(_)
 }
+
+test "a file beside another agent's counts only when an agent's own commands or edits name it" {
+    assert is_named("src/a.js", "sed -i s/1/2/ src/a.js", []) && is_named("src/a.js", "", ["/work/src/a.js\n+1"])
+    assert !is_named("src/b.js", "sed -i s/1/2/ src/a.js", ["src/a.js\n+1"])
+}

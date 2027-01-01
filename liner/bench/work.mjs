@@ -110,6 +110,41 @@ const cases = {
 		agents: { main: [[start(["use it", "test -f packages/tool && test -f used.txt"])], [["wait_agents", {}]], "SET UP"], "use it": [[write("used.txt", "x\n")], "USED"] },
 		verify: ({ status, git }) => [!status.includes("SET UP") && "it is not done", git("ls-tree", "--name-only", "BRANCH").includes("packages") && "the link was committed"],
 	},
+	"the copy of a finished agent": {
+		check: "test -f four.txt",
+		setup: "npm ci",
+		files: { ".gitignore": "packages/\nnode_modules/\nbuild/\n", "package.json": "{}\n" },
+		// It counts how often it runs.
+		npm: 'mkdir -p node_modules/tool && echo x >node_modules/tool/index.js && echo "$(date +%s) $$" >node_modules/stamp; echo "$PWD" 2>/dev/null >>"$NPM_LOG" || :',
+		agents: {
+			main: [[start(["one", "test -f one.txt"])], [["wait_agents", {}]], [start(["two", "test -f two.txt"])], [["wait_agents", {}]], [start(["three", "test -f three.txt"])], [["wait_agents", {}]], [start(["four", "test -f four.txt"])], [["wait_agents", {}]], [start(["five", "false"])], [["wait_agents", {}]], "ALL FIVE"],
+			one: [[write("one.txt", "x\n"), bash("mkdir -p build && echo old >build/old.js; cat node_modules/stamp >stamp1")], "ONE"],
+			two: [[bash("cat node_modules/stamp >stamp2; ls; ls node_modules build")], (last) => (last.includes("tool") && last.includes("one.txt") && last.includes("No such file or directory") && !last.includes("old.js") ? [write("two.txt", "x\n"), write("package.json", '{ "name": "new" }\n')] : `found ${last}`), "TWO"],
+			three: [[write("three.txt", "x\n"), bash("sleep 0.1; echo changed >node_modules/tool/index.js")], "THREE"],
+			four: [[bash("cat node_modules/tool/index.js")], (last) => (last.trim() === "x" ? [write("four.txt", "x\n")] : `found ${last}`), "FOUR"],
+			five: [[write("five.txt", "x\n")], "CHECK IS WRONG: it is always false"],
+		},
+		verify: ({ status, git, npmRuns }) => [
+			!status.includes("ALL FIVE") && "it is not done",
+			// For the main agent, for the first, for the third since the list of packages changed, and for the fourth since a package did.
+			!boxed && npmRuns() !== 4 && `the setup ran ${npmRuns()} times`,
+			git("show", "BRANCH:stamp1") !== git("show", "BRANCH:stamp2") && "the second agent got packages of its own",
+			git("show", "refs/liner/ID/agent-5:five.txt") !== "x" && "unfinished work in a copy that was used again was not kept under its agent's name",
+			git("for-each-ref", "--format=%(refname)", "refs/liner").split("\n").length !== 1 && "finished work was kept as unfinished",
+		],
+	},
+	"a stop in a copy that is used again": {
+		check: "false",
+		setup: "npm ci",
+		files: { ".gitignore": "packages/\nnode_modules/\n", "package.json": "{}\n" },
+		npm: 'mkdir -p node_modules && echo x >node_modules/a.js && echo "$(date +%s) $$" >node_modules/stamp; echo "$PWD" 2>/dev/null >>"$NPM_LOG" || :',
+		agents: { main: [[start(["one", "test -f one.txt"], ["also one", "test -f also.txt"])], [["wait_agents", {}]], [start(["two", "test -f never.txt"])], [["wait_agents", {}]], "never"], one: [[write("one.txt", "x\n")], "ONE"], "also one": [[write("also.txt", "x\n")], "ONE"], two: [[write("two.txt", "x\n"), bash("echo x >ready; sleep 72")], "never"] },
+		during: async ({ home, until, run }) => {
+			await until(() => readdirSync(join(home, "work")).some((id) => readdirSync(join(home, "work", id, "copies")).some((copy) => existsSync(join(home, "work", id, "copies", copy, "ready")))));
+			run("work", "stop");
+		},
+		verify: ({ status, git, npmRuns }) => [!status.includes("was stopped") && `it was not stopped: ${status}`, !boxed && npmRuns() !== 3 && `the setup ran ${npmRuns()} times`, git("show", "refs/liner/ID/agent-3:two.txt") !== "x" && "the unfinished work is not under its agent's name", git("for-each-ref", "--format=%(refname)", "refs/liner").split("\n").length !== 1 && "finished work was kept as unfinished"],
+	},
 	"no progress": {
 		check: "echo nope; false",
 		agents: { main: ["I am done", "I am done", "I am done"] },
@@ -160,7 +195,7 @@ await new Promise((done) => server.listen(0, "127.0.0.1", done));
 /** The processes that work somewhere in `place`. */
 const left = (place) => (process.platform === "linux" ? readdirSync("/proc").filter((pid) => { try { return readlinkSync(`/proc/${pid}/cwd`).startsWith(place); } catch { return false; } }) : []);
 
-async function attempt(name, { check, setup, budget = ["--budget", "1"], agents, during, verify }) {
+async function attempt(name, { check, setup, files = {}, npm, budget = ["--budget", "1"], agents, during, verify }) {
 	const place = join(scratch, name.replaceAll(/\W/g, "-"));
 	const [home, repo, remote] = ["home", "repo", "remote.git"].map((part) => join(place, part));
 	mkdirSync(home, { recursive: true });
@@ -171,6 +206,15 @@ async function attempt(name, { check, setup, budget = ["--budget", "1"], agents,
 	writeFileSync(join(repo, ".gitignore"), "packages/\n");
 	mkdirSync(join(repo, "packages"));
 	writeFileSync(join(repo, "packages/tool"), "x");
+	for (const [file, text] of Object.entries(files)) writeFileSync(join(repo, file), text);
+	const env = { ...process.env, ANTHROPIC_API_KEY: "test-key", LINER_CODE_CLI_HOME: home, NPM_LOG: join(place, "npm.log") };
+	if (npm) {
+		// In the project, which the sandbox shows, and where Git ignores it.
+		mkdirSync(join(repo, "packages/bin"));
+		writeFileSync(join(repo, "packages/bin/npm"), `#!/bin/sh\n${npm}\n`, { mode: 0o755 });
+		env.PATH = `${join(repo, "packages/bin")}:${env.PATH}`;
+	}
+	const npmRuns = () => readFileSync(env.NPM_LOG, "utf8").trim().split("\n").length;
 	plain("add", "-A");
 	plain("commit", "-q", "-m", "first");
 	plain("clone", "-q", "--bare", ".", remote);
@@ -179,7 +223,7 @@ async function attempt(name, { check, setup, budget = ["--budget", "1"], agents,
 	writeFileSync(join(home, "settings.json"), JSON.stringify({ prices: { "claude-opus-5-6": [5, 0.5, 25] } }));
 	const state = { agents: copied(agents), requests: 0 };
 	states.set(name, state);
-	const run = (...args) => spawnSync(join(root, "liner-code"), args, { cwd: repo, encoding: "utf8", env: { ...process.env, ANTHROPIC_API_KEY: "test-key", LINER_CODE_CLI_HOME: home } });
+	const run = (...args) => spawnSync(join(root, "liner-code"), args, { cwd: repo, encoding: "utf8", env });
 	const until = async (ready) => { for (let i = 0; i < 400; i++) { try { if (ready()) return; } catch {} await sleep(50); } };
 	const wait = async () => {
 		let status = "";
@@ -196,7 +240,7 @@ async function attempt(name, { check, setup, budget = ["--budget", "1"], agents,
 		const status = await wait();
 		const id = /Work (\w+)/.exec(status)?.[1];
 		const git = (...args) => { try { return plain(...args.map((arg) => arg.replace("BRANCH", `liner/${id}`).replace("ID", id))); } catch (error) { return `git failed: ${error.message}`; } };
-		wrong.push(...(await verify({ status, home, git, repo, remote, run, wait })).filter(Boolean));
+		wrong.push(...(await verify({ status, home, git, repo, remote, run, wait, npmRuns })).filter(Boolean));
 		if (existsSync(join(home, "work", id, "repo.git"))) wrong.push("the copy of the repository was left");
 		if (wrong.length) wrong.push(`\n${status}\n${readFileSync(join(home, "work", id, "log"), "utf8").replaceAll(/^.*: done\n/gm, "").slice(-3000)}`);
 	}

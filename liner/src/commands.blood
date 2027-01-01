@@ -13,6 +13,8 @@ pub struct Job {
     /// Where it runs.
     pub folder: str,
     pub limit_ns: u64 = COMMAND_LIMIT_NS,
+    /// Whether it is a short step of Liner itself, which doesn't wait behind the commands and tests of agents.
+    pub quick: bool = false,
     /// The first `FIRST_KEPT` bytes that it printed.
     priv head: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// What came after them. Only its last `LAST_KEPT` bytes count, where a build or a test says what went wrong.
@@ -65,10 +67,15 @@ pub struct Finished {
 priv const SHORTEST_NS: u64 = 500_000
 priv const LONGEST_NS: u64 = 50_000_000
 
+/// How many quick steps can always run, however many tests do.
+priv const QUICK_PLACES: u64 = 2
+
 /// Up to `limit` running commands, polled from the event loop.
 pub linear struct CommandPool {
     pub busy: u64,
     priv limit: u64,
+    /// How many of the places any command may have. The others are for quick steps.
+    priv usual: u64,
     priv children: Vec<Option<std.sys.IoChild>>,
     priv jobs: Vec<Option<Job>>,
     priv early: Vec<Finished>,
@@ -81,14 +88,15 @@ pub linear struct CommandPool {
     pub filed: u64,
 }
 
-pub fn CommandPool.new(limit: u64) -> CommandPool {
+pub fn CommandPool.new(usual: u64) -> CommandPool {
+    let limit = usual + QUICK_PLACES
     let children = Vec.new_linear<Option<std.sys.IoChild>>()
     let jobs: Vec<Option<Job>> = []
     for _ in 0..limit {
         children.push_linear(.None)
         jobs.push(.None)
     }
-    CommandPool { busy: 0, limit, children: move children, jobs: move jobs, early: [], left: Vec.new_linear<std.sys.IoChild>(), left_due_ns: 0, outputs: "", filed: 0 }
+    CommandPool { busy: 0, limit, usual, children: move children, jobs: move jobs, early: [], left: Vec.new_linear<std.sys.IoChild>(), left_due_ns: 0, outputs: "", filed: 0 }
 }
 
 priv fn put_child(mut slot: Option<std.sys.IoChild>, move child: std.sys.IoChild) needs { std.sys.Process } {
@@ -100,10 +108,18 @@ priv fn put_child(mut slot: Option<std.sys.IoChild>, move child: std.sys.IoChild
 pub fn CommandPool.start_waiting(mut p: CommandPool, mut waiting: Vec<Job>)
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
 {
-    for slot in 0..p.limit {
+    for from_end in 0..p.limit {
+        // The places for quick steps come first, so that those leave the others to commands.
+        let slot = p.limit - 1 - from_end
         if p.jobs[slot] is .Some(_) { continue }
         if waiting.is_empty() { return }
-        let job = waiting.remove(0) catch { NotFound { .. } => return }
+        let next: u64 = 0
+        while next < waiting.len() && !waiting[next].quick { next += 1 }
+        if next == waiting.len() {
+            if slot >= p.usual { continue }
+            next = 0
+        }
+        let job = waiting.remove(next) catch { NotFound { .. } => return }
         job.outputs = p.outputs.clone()
         let options = std.sys.SpawnOptions.piped()
         options.stdin = std.sys.StdinMode.Null

@@ -215,7 +215,7 @@ pub fn Swarm.brief(mut s: Swarm, i: u64, task: Task) -> str {
 // what it needs for that outside the repository, and changes nothing in there.
 
 /// Where Git keeps it.
-priv fn Swarm.look_folder(s: Swarm) -> str needs { std.sys.Env } { joined(home_folder(), "looks/${s.session.id}") }
+pub fn Swarm.look_folder(s: Swarm, whose: str) -> str needs { std.sys.Env } { joined(home_folder(), "looks/${s.session.id}$whose") }
 
 /// Prints the name of a tree with all that is in the current folder but what Git ignores. Filters are programs that
 /// nobody has allowed, and the one of Git LFS writes to the repository, so Liner leaves a folder that uses any alone. It
@@ -237,6 +237,17 @@ now=$$(quiet_git write-tree) || exit 1
 """
 }
 
+/// Prints the tree of the folder as it is now.
+pub fn before_script(place: str) -> str {
+    // One that was cut off left its files.
+    "${look_script(place)}\necho \"$$now\"\nfind \"$$at/..\" -mindepth 1 -maxdepth 1 -mtime +1 -exec rm -rf {} + 2>/dev/null || :"
+}
+
+/// Prints what changed since `before`, the tree from an earlier look with the same `place`.
+pub fn compare_script(place: str, before: str) -> str {
+    "${look_script(place)}\ngit diff --no-ext-diff --no-textconv --no-color --no-renames -U1 $before \"$$now\"; rm -rf \"$$at\""
+}
+
 /// Gets new agents to work, once Git has seen the folder as it is now.
 pub fn Swarm.start_after_look(mut s: Swarm, agents: Vec<u64>) needs { std.sys.Env, std.sys.Fs } {
     let others = false
@@ -248,13 +259,14 @@ pub fn Swarm.start_after_look(mut s: Swarm, agents: Vec<u64>) needs { std.sys.En
     s.fusion.before = ""
     s.fusion.changed = .None
     for i in agents { s.fusion.next.push(i) }
-    // One that was cut off left its files.
-    s.look(LOOKING, "${look_script(s.look_folder())}\necho \"$$now\"\nfind \"$$at/..\" -mindepth 1 -maxdepth 1 -mtime +1 -exec rm -rf {} + 2>/dev/null || :")
+    s.look(LEAD, LOOKING, before_script(s.look_folder("")))
 }
 
-priv fn Swarm.look(mut s: Swarm, call: u64, script: str) {
-    let job = Job.new(LEAD, call, s.folder, script)
+/// Runs one of Liner's own short Git commands for an agent.
+pub fn Swarm.look(mut s: Swarm, i: u64, call: u64, script: str) {
+    let job = Job.new(i, call, s.folder, script)
     job.limit_ns = LOOK_LIMIT_NS
+    job.quick = true
     s.jobs.push(move job)
 }
 
@@ -263,7 +275,7 @@ pub fn Swarm.knows_changes(mut s: Swarm) -> bool needs { std.sys.Env } {
     if !s.fusion.on || s.fusion.before.is_empty() || s.fusion.changed.is_some() { return true }
     if !s.fusion.comparing {
         s.fusion.comparing = true
-        s.look(COMPARING, "${look_script(s.look_folder())}\ngit diff --no-ext-diff --no-textconv --no-color --no-renames -U1 ${s.fusion.before} \"$$now\"; rm -rf \"$$at\"")
+        s.look(LEAD, COMPARING, compare_script(s.look_folder(""), s.fusion.before))
     }
     false
 }
@@ -299,10 +311,16 @@ pub fn Swarm.take_changed(mut s: Swarm) -> str {
     changed
 }
 
-/// One of Liner's own commands in Fusion has ended.
+/// One of Liner's own commands in Fusion, or for a review, has ended.
 pub fn Swarm.on_own(mut s: Swarm, done: Finished) needs { std.sys.Host, tls.Tls } {
     match done.call {
         CHECKING => s.on_check(done),
+        BEFORE_REVIEW => s.on_before(done.agent, done),
+        FOR_REVIEW => {
+            if s.agents[done.agent].is_settled() { return }
+            s.on_compared(done.agent, done)
+            s.end_agent(done.agent)
+        },
         LOOKING => {
             s.fusion.before = if done.result.error { "" } else { done.result.text.trim().clone() }
             for i in std.mem.replace<Vec<u64>>(mut s.fusion.next, []) { if !s.agents[i].is_settled() { s.ready.push_back(i) } }
@@ -318,6 +336,11 @@ pub fn Swarm.on_own(mut s: Swarm, done: Finished) needs { std.sys.Host, tls.Tls 
 /// What the main agent gets to see of a diff of Git.
 pub fn folder_changes(diff: str) -> str {
     if diff.trim().is_empty() { return "\n\n## No file in the folder changed" }
+    shown_changes("## What changed in the folder", changed_files(diff))
+}
+
+/// Each file of a diff of Git with its changes, the name on the first line.
+pub fn changed_files(diff: str) -> Vec<str> {
     let files: Vec<str> = []
     for part in "\n$diff".split("\ndiff --git ") {
         if part.trim().is_empty() { continue }
@@ -338,7 +361,7 @@ pub fn folder_changes(diff: str) -> str {
         }
         files.push("$name$how\n${if how.contains("deleted") { "" } else { shown_change(std.text.join(kept, "\n").trim_end()) }}")
     }
-    shown_changes("## What changed in the folder", files)
+    files
 }
 
 /// Remembers what a write or an edit of an agent did.

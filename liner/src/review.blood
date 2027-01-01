@@ -19,6 +19,29 @@ pub fn review_named(name: str) -> Review fails { Stop } {
     }
 }
 
+/// The folder before an agent's first command that may have changed a file. Most models also change files with commands, which
+/// Liner's own tools don't see, so Git compares the folder when the agent ends.
+pub struct Earlier {
+    /// Whether Git is looking at the folder now. The agent's commands wait for that.
+    pub looking: bool = false,
+    pub looked: bool = false,
+    /// What was in the folder, as a tree of Git, or empty when Git can't tell.
+    pub tree: str = "",
+    /// How many of the agent's `changes` were made before that.
+    pub known: u64 = 0,
+    /// Its commands since, to tell its files from those of agents beside it.
+    pub commands: str = "",
+    /// Whether nobody else worked then, and how many agents there were.
+    pub alone: bool = false,
+    pub agents: u64 = 0,
+}
+
+/// The numbers of Liner's own commands for that. See `OWN_CALLS`.
+pub const BEFORE_REVIEW: u64 = 1_000_000_008
+pub const FOR_REVIEW: u64 = 1_000_000_009
+/// How much of an agent's commands is kept to find the names of files in.
+priv const KEPT_COMMANDS: u64 = 200_000
+
 /// How much of what was asked a second look repeats, and how much of the change a reviewer is shown.
 priv const ASKED_AGAIN: u64 = 8_000
 priv const CHANGE_TOLD: u64 = 24_000
@@ -71,7 +94,7 @@ pub fn review_task(said: Vec<str>, changes: Vec<str>) -> str {
         }
         shown.push("\n\n${changes[at]}")
     }
-    "Review a change that another agent has just made in this folder. This is what it was asked to do:\n\n<task>\n${asked_text(said)}\n</task>\n\nThese are its writes and edits, in order (+ added, - removed):$shown\n\nFind out whether the change does all that the task asks, by trying it. Read the changed files as they are now, what uses them, and the project's rules that they touch. Then try every single thing that the task asks for with short scripts, and what may break it: zero, nothing or something missing, the same thing twice, a failure halfway that leaves something half done, another order, and what worked before. Run the project's tests too. You can't change files of the project, and your scripts must not either: run them without a file, or keep them in the temporary folder.\n\nReport only what you have seen go wrong, what the task asks for and is not there, and code that does nothing for the task. For each: the file, what you did, what came and what should come, and by which words of the task or rule of the project. Leave out matters of taste and ideas for more. If there is nothing to report, reply with only: $ALL_WELL."
+    "Review a change that another agent has just made in this folder. This is what it was asked to do:\n\n<task>\n${asked_text(said)}\n</task>\n\nThis is what it changed (+ added, - removed):$shown\n\nFind out whether the change does all that the task asks, by trying it. Read the changed files as they are now, what uses them, and the project's rules that they touch. Then try every single thing that the task asks for with short scripts, and what may break it: zero, nothing or something missing, the same thing twice, a failure halfway that leaves something half done, another order, and what worked before. Run the project's tests too. You can't change files of the project, and your scripts must not either: run them without a file, or keep them in the temporary folder.\n\nReport only what you have seen go wrong, what the task asks for and is not there, and code that does nothing for the task. For each: the file, what you did, what came and what should come, and by which words of the task or rule of the project. Leave out matters of taste and ideas for more. If there is nothing to report, reply with only: $ALL_WELL."
 }
 
 /// What the agent hears of the review.
@@ -79,12 +102,82 @@ pub fn review_message(report: str) -> str {
     "[Liner: another agent has tried your change, and reports what follows. It can be wrong, so check each point against the task and the code. Repair what is true, with the smallest change, and run what shows that it works now. Then give your whole final answer again. If no point is true, reply with only: $ALL_WELL.]\n\n$report"
 }
 
-/// Whether an agent is about to end with a change that had no second look. Work that nobody watches and the agents of Fusion have
-/// checks of their own.
-pub fn Swarm.should_review(s: Swarm, i: u64) -> bool {
+/// Whether the changes of an agent get a second look. Work that nobody watches and the agents of Fusion have checks of their own.
+priv fn Swarm.is_reviewed(s: Swarm, i: u64) -> bool {
     if s.review == Review.Off || s.trial.on || (s.fusion.on && i != LEAD) || s.guard.plan || s.guard.read_only { return false }
-    let a = s.agents[i]
-    !a.reviewed && a.reviews.is_none() && !a.changes.is_empty()
+    !s.agents[i].reviewed && s.agents[i].reviews.is_none()
+}
+
+/// Whether an agent is about to end with a change that had no second look.
+pub fn Swarm.should_review(s: Swarm, i: u64) -> bool { s.is_reviewed(i) && !s.agents[i].changes.is_empty() }
+
+/// Runs a command of an agent, once Git has seen the folder as it was before, if its changes get a second look.
+pub fn Swarm.run_command(mut s: Swarm, i: u64, call: u64, folder: str, command: str) needs { std.sys.Env, std.sys.Fs } {
+    let job = s.job_of(i, call, folder, command)
+    if !s.is_reviewed(i) || looks_only(Tool.Bash { command: command.clone() }) || (on_windows() && git_bash().is_none()) {
+        s.jobs.push(move job)
+        return
+    }
+    if s.agents[i].before.commands.len() < KEPT_COMMANDS { s.agents[i].before.commands.push("\n$command") }
+    if s.agents[i].before.looked {
+        s.jobs.push(move job)
+        return
+    }
+    s.held.push(move job)
+    if s.agents[i].before.looking { return }
+    s.agents[i].before.looking = true
+    let others = false
+    for other in 1..s.agents.len() { if other != i && !s.agents[other].is_settled() && s.agents[other].reviews.is_none() { others = true } }
+    s.agents[i].before.alone = i == LEAD && !others
+    s.agents[i].before.agents = s.agents.len()
+    s.look(i, BEFORE_REVIEW, before_script(s.look_folder("-${s.public_id(i)}")))
+}
+
+/// Git has seen the folder, or could not. The commands that waited for it can run.
+pub fn Swarm.on_before(mut s: Swarm, i: u64, done: Finished) {
+    if s.agents[i].is_settled() { return }
+    s.agents[i].before.looking = false
+    s.agents[i].before.looked = true
+    s.agents[i].before.tree = if done.result.error { "" } else { done.result.text.trim().clone() }
+    s.agents[i].before.known = s.agents[i].changes.len()
+    for job in std.mem.replace<Vec<Job>>(mut s.held, []) { if job.agent == i { s.jobs.push(job.clone()) } else { s.held.push(job.clone()) } }
+}
+
+/// Has Git compare the folder before an agent ends. Returns whether its end has to wait for that.
+pub fn Swarm.compares(mut s: Swarm, i: u64) -> bool needs { std.sys.Env } {
+    if !s.is_reviewed(i) || s.agents[i].before.tree.is_empty() { return false }
+    s.agents[i].activity = "looking at what it changed"
+    s.look(i, FOR_REVIEW, compare_script(s.look_folder("-${s.public_id(i)}"), s.agents[i].before.tree))
+    true
+}
+
+/// Git has compared the folder, so the changes are known, whatever made them.
+pub fn Swarm.on_compared(mut s: Swarm, i: u64, done: Finished) {
+    let before = std.mem.replace<Earlier>(mut s.agents[i].before, Earlier {})
+    // Without an answer, what the agent wrote and edited with Liner's tools has to do.
+    if done.result.error { return }
+    let alone = before.alone
+    for other in before.agents..s.agents.len() { if s.agents[other].reviews.is_none() { alone = false } }
+    let made = s.agents[i].changes.clone()
+    let kept = made.slice(0, before.known)
+    for change in changed_files(done.result.text) {
+        let name = changed_name(change)
+        if can_break(name) && (alone || is_named(name, before.commands, made.slice(before.known, made.len()))) { kept.push(change.clone()) }
+    }
+    s.agents[i].changes = kept
+}
+
+/// The file of a change, without the words that Liner puts behind a new or deleted one.
+priv fn changed_name(change: str) -> str {
+    let name = change[0..change.find("\n") ?? change.len()].clone()
+    for how in [" (not text)", " (new)", " (deleted)"] { if name.ends_with(how) { name = name[0..name.len() - how.len()].clone() } }
+    name
+}
+
+/// Whether an agent's own commands or changes name a file. With others at work in the folder, the rest may be theirs.
+pub fn is_named(name: str, commands: str, changes: Vec<str>) -> bool {
+    let file = std.path.file_name(name) ?? name
+    commands.contains(file) || changes.any({ change => (std.path.file_name(changed_name(change)) ?? "") == file })
 }
 
 /// Gives the change of an agent that wants to end its second look.
