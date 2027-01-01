@@ -28,7 +28,7 @@ Measured on Linux over HTTPS with a fake model, so that every run is the same. T
 - **Fusion:** a strong model leads and a fast, cheap one does the work, also from two services. Type `/fusion`. [How it works](liner/README.md#fusion).
 - **Permission:** it asks before it runs a command or changes a file outside your project. One answer can cover many agents, but never a forced push.
 - **Conversations:** saved as they happen. Go back to one with `/resume`. Long ones are shortened by themselves.
-- **Your setup:** `AGENTS.md`, skills, saved prompts, and your own AI service.
+- **Your setup:** `AGENTS.md`, which `/init` writes for you, skills, saved prompts, and your own AI service.
 - **AI services:** Anthropic, OpenAI, Gemini, Grok, DeepSeek, Fireworks, Groq, OpenRouter and Ollama, or any other that speaks OpenAI's or Claude's format.
 - **Disk use:** the chat shows live what it has read and written.
 - **A second terminal:** `liner-code agents` lists the agents at work, and `liner-code agents stop 3` stops one.
@@ -42,7 +42,7 @@ On a Mac with Apple Silicon (macOS 15 or newer) or on x86-64 Linux:
 curl -fsSL https://raw.githubusercontent.com/lynnarize/Liner-Code-CLI/main/install.sh | sh
 ```
 
-It checks the download and puts `liner-code` into `~/.local/bin`, without root. The same line updates it later. To remove it, delete that file, and `~/.liner-code-cli` with your settings, keys and conversations.
+It checks the download and puts `liner-code` into `~/.local/bin`, without root. `liner-code update` gets the newest version later, as does the same line. To remove it, delete that file, and `~/.liner-code-cli` with your settings, keys and conversations.
 
 On x86-64 Windows 10 or 11, in PowerShell:
 

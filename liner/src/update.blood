@@ -1,0 +1,98 @@
+/// `liner-code update`: puts the newest release in the place of this program.
+namespace liner
+
+priv const RELEASES: str = "https://github.com/lynnarize/Liner-Code-CLI/releases"
+priv const SOURCES: str = "https://raw.githubusercontent.com/lynnarize/Liner-Code-CLI"
+
+pub fn is_update_command(words: Vec<str>) -> bool { words.len() == 1 && words[0] == "update" }
+
+/// The version in the address of a release, such as `https://github.com/.../releases/tag/v0.7.0`.
+pub fn version_in(address: str) -> Option<str> {
+    let parts = address.trim().split("/tag/v")
+    if parts.len() != 2 || !is_version(parts[1]) { return .None }
+    .Some(parts[1].clone())
+}
+
+/// Whether this can be part of an address and of a file's name.
+pub fn is_version(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    for b in bytes.view_of() {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '.' || b == '-') { return false }
+    }
+    !text.is_empty()
+}
+
+/// Whether version `a` came after version `b`. What follows a `-` is left out.
+pub fn is_newer(a: str, b: str) -> bool {
+    let x = numbers_of(a)
+    let y = numbers_of(b)
+    for i in 0..std.num.max(x.len(), y.len()) {
+        let m = if i < x.len() { x[i] } else { 0 }
+        let n = if i < y.len() { y[i] } else { 0 }
+        if m != n { return m > n }
+    }
+    false
+}
+
+priv fn numbers_of(version: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for part in version.split("-")[0].split(".") { out.push(std.num.parse_u64(part) ?? 0) }
+    out
+}
+
+/// Gets the newest release with the installer that belongs to it. `LINER_CODE_VERSION` names another version, as for the
+/// installer, and the other two names are for tests.
+pub fn update() -> u8 needs { std.sys.Host } fails { Stop } {
+    let me = std.sys.Process.self_path() catch { _ => fail Stop { why: "could not find liner-code itself" } }
+    let name = if on_windows() { "liner-code.exe" } else { "liner-code" }
+    let folder = parent_of(me) ?? ""
+    if folder.is_empty() || (leaf_of(me) ?? "") != name { fail Stop { why: "can only update a program named $name, and this one is $me" } }
+
+    let wanted = std.sys.Env.var("LINER_CODE_VERSION") ?? ""
+    if wanted.starts_with("v") { wanted = wanted[1..wanted.len()].clone() }
+    let version = if wanted.is_empty() { newest_version()? } else { wanted.clone() }
+    if !is_version(version) { fail Stop { why: "$version is not a version" } }
+    if version == VERSION || (wanted.is_empty() && !is_newer(version, VERSION)) {
+        let _ = try std.sys.Stdio.write_out("Liner Code Cli $VERSION is the newest version.\n")
+        return 0
+    }
+    let _ = try std.sys.Stdio.write_out("Updating Liner Code Cli $VERSION to $version\n")
+    install(version, folder)?
+    let _ = try std.sys.Stdio.write_out("Updated $me. A Liner that is open stays as it is until you start it again.\n")
+    0
+}
+
+/// GitHub leads from one address to the newest release.
+priv fn newest_version() -> str needs { std.sys.Host } fails { Stop } {
+    let releases = std.sys.Env.var("LINER_CODE_RELEASES") ?? RELEASES
+    let command = std.sys.command("curl")
+    command.args = ["-fsSL", "--max-time", "30", "-o", if on_windows() { "NUL" } else { "/dev/null" }, "-w", "%{url_effective}", "$releases/latest"]
+    let out = std.sys.Process.run_status(command) catch { _ => fail Stop { why: "could not run curl, which an update needs" } }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) { fail Stop { why: "could not reach $releases: ${out.stderr.trim()}" } }
+    let .Some(version) = version_in(out.stdout) else { fail Stop { why: "there is no release at $releases" } }
+    version
+}
+
+/// Runs the installer of that version. It checks the download, and replaces the program in one step.
+priv fn install(version: str, folder: str) needs { std.sys.Host } fails { Stop } {
+    let own: Vec<(str, str)> = [("LINER_CODE_VERSION", version.clone()), ("LINER_CODE_INSTALL_DIR", folder.clone())]
+    if std.sys.Env.var("LINER_CODE_INSTALLER").is_none() {
+        own.push(("LINER_CODE_INSTALLER", "$SOURCES/v$version/install.${if on_windows() { "ps1" } else { "sh" }}"))
+    }
+    let env: Vec<str> = []
+    for (name, value) in own { env.push("$name=$value") }
+    for (name, value) in std.sys.Env.vars() {
+        // PowerShell 7 leaves its own modules in this one, and Windows PowerShell can't load them.
+        let drop = own.any({ pair => pair.0 == name }) || (on_windows() && std.text.ascii_upper_str(name) == "PSMODULEPATH")
+        if !drop { env.push("$name=$value") }
+    }
+    let command = std.sys.command(if on_windows() { "powershell.exe" } else { "/bin/sh" })
+    command.args = if on_windows() {
+        ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "$$ErrorActionPreference = 'Stop'; Invoke-RestMethod -UseBasicParsing $$env:LINER_CODE_INSTALLER | Invoke-Expression"]
+    } else {
+        ["-c", "script=$$(curl -fsSL \"$$LINER_CODE_INSTALLER\") && printf '%s\\n' \"$$script\" | sh"]
+    }
+    command.env = .Some(env)
+    let out = std.sys.Process.run_status(command) catch { _ => fail Stop { why: "could not run the installer" } }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) { fail Stop { why: "the update did not work, and this program is as it was.\n${clean(out.stderr.trim())}" } }
+}

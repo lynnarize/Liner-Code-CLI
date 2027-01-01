@@ -1,0 +1,16 @@
+namespace liner
+
+test "versions are compared by their numbers" {
+    assert is_newer("0.10.0", "0.9.9") && is_newer("1.0", "0.9.9") && is_newer("0.7.1", "0.7")
+    assert !is_newer("0.7.0", "0.7.0") && !is_newer("0.7", "0.7.0") && !is_newer("0.6.9", "0.7.0")
+}
+
+test "the newest version is at the end of its address" {
+    assert version_in("https://github.com/a/b/releases/tag/v0.7.0\n") == .Some("0.7.0")
+    assert version_in("https://github.com/a/b/releases") == .None
+    assert version_in("https://github.com/a/b/releases/tag/v0.7.0/../x") == .None && version_in("x/tag/v") == .None
+}
+
+test "only the word update alone is the command" {
+    assert is_update_command(["update"]) && !is_update_command(["update", "the", "readme"]) && !is_update_command([])
+}

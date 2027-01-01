@@ -754,7 +754,7 @@ priv fn App.use_extra(mut a: App, mut s: Swarm, name: str, words: str) needs { s
     }
     for t in a.extras.templates {
         if name != "/${t.name}" { continue }
-        let found: Option<str> = try std.sys.Fs.read_text(t.path)
+        let found = template_text(t, s.folder)
         if found is .Some(text) { a.send(mut s, fill(text, words)) } else { a.transcript.add(Kind.Trouble, "could not read ${t.path}") }
         return
     }
@@ -897,8 +897,9 @@ priv fn App.draw_chat(a: App, s: Swarm, th: tui.Theme, cols: u64, height: u64, m
     let quiet = th.quiet.foreground
     let told: Vec<(str, ui.tokens.PackedColor)> = [(s.folder.clone(), th.text.foreground)]
     told.push((if s.guard.rule == Rule.Ask { "Agents ask before they run a command." } else { "Agents run commands and change files anywhere without asking." }, quiet))
-    let extras = a.extras.skills.len() + a.extras.templates.len()
-    if extras > 0 { told.push(("Skills: ${a.extras.skills.len()}, saved prompts: ${a.extras.templates.len()}. Type / to see them.", quiet)) }
+    let prompts: u64 = 0
+    for t in a.extras.templates { if !t.path.is_empty() { prompts += 1 } }
+    if a.extras.skills.len() + prompts > 0 { told.push(("Skills: ${a.extras.skills.len()}, saved prompts: $prompts. Type / to see them.", quiet)) }
     told.push(("", quiet))
     if s.endpoint.key.is_empty() && !s.endpoint.trouble.is_empty() {
         told.push(("No API key for ${s.endpoint.provider.name} yet. Type /login to save one.", th.warn.foreground))
