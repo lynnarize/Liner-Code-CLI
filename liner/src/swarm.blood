@@ -504,6 +504,9 @@ pub fn Swarm.close(move s: Swarm) needs { std.sys.Host, tls.Tls } {
 /// The id people and the model see. Only the main agent's is 0.
 pub fn Swarm.public_id(s: Swarm, i: u64) -> u64 { if i == LEAD { 0 } else { s.first_id + i - 1 } }
 
+/// The model of an agent, without a copy of its prompt and tools.
+priv fn Swarm.model_of(s: Swarm, i: u64) -> str { if i == LEAD || s.agents[i].reviews.is_some() { s.lead.model.clone() } else { s.worker.model.clone() } }
+
 /// What an agent's model is asked with. A reviewer has the main agent's model, since finding mistakes takes the better one.
 priv fn Swarm.setup_of(s: Swarm, i: u64) -> Setup {
     if i == LEAD { return s.lead.clone() }
@@ -563,7 +566,7 @@ priv fn Swarm.hear_with(mut s: Swarm, i: u64, text: str, pictures: Vec<Picture>)
 
 /// Whether an agent's model takes images, as far as anyone can tell.
 pub fn Swarm.sight(s: Swarm, i: u64) -> Sight {
-    let model = s.setup_of(i).model
+    let model = s.model_of(i)
     if s.blind.contains(model) { Sight.Blind } else { sight_of(model) }
 }
 
@@ -574,7 +577,7 @@ priv fn Swarm.turns_blind(mut s: Swarm, i: u64, why: str) -> bool needs { std.sy
     if a.pictures == 0 || sight == Sight.Blind || !(a.status == 400 || a.status == 404 || a.status == 415 || a.status == 422) { return false }
     // A model that is known to see has another reason, unless the service names the images.
     if sight == Sight.Sees && !std.text.ascii_lower_str(why).contains("image") { return false }
-    let model = s.setup_of(i).model
+    let model = s.model_of(i)
     s.blind.push(model.clone())
     s.tell(Note.Trouble { text: "${short_name(model)} did not take the images, so it goes on without them: $why" })
     s.ready.push_back(i)
@@ -611,7 +614,8 @@ pub fn Swarm.step(mut s: Swarm, max_wait_ns: u64) needs { std.sys.Host, tls.Tls,
             s.on_script(done)
             continue
         }
-        s.agents[done.agent].unchecked = false
+        // A look at the files says nothing on whether a change works.
+        if !looks_only(Tool.Bash { command: done.command.clone() }) { s.agents[done.agent].unchecked = false }
         let told = done.result.clone()
         if told.error && s.box.boxing != Boxing.Off && !is_outside(done.command) { told.text.push(s.box.note(s.guard.attended && s.guard.rule != Rule.Refuse)) }
         s.give(done.agent, done.call, told, done.result.text)
@@ -894,7 +898,7 @@ priv fn Swarm.finish_reply(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, 
         s.agents_usage.cached += s.agents[i].reply.usage.cached
         s.agents_usage.output += s.agents[i].reply.usage.output
     }
-    add_use(mut s.by_model, s.setup_of(i).model, s.agents[i].reply.usage)
+    add_use(mut s.by_model, s.model_of(i), s.agents[i].reply.usage)
     if s.agents[i].compacting {
         match s.agents[i].ending() {
             Ending.Retry { why } => s.retry(i, why),
@@ -1291,9 +1295,10 @@ pub fn Swarm.release_allowed(mut s: Swarm) needs { std.sys.Host, std.os.Libc, tl
 priv fn Swarm.carry_out(mut s: Swarm, q: Question) needs { std.sys.Host, std.os.Libc, tls.Tls } {
     s.agents[q.agent].activity = headline(q.tool)
     if s.can_undo { s.undo.ran(q.tool) }
+    let folder = s.folder_of(q.agent)
     let result = match q.tool {
         Tool.Bash { command } => {
-            s.jobs.push(s.job_of(q.agent, q.call, s.folder, command))
+            s.jobs.push(s.job_of(q.agent, q.call, folder, command))
             return
         },
         Tool.Remote { tool, input } => {
@@ -1301,7 +1306,7 @@ priv fn Swarm.carry_out(mut s: Swarm, q: Question) needs { std.sys.Host, std.os.
             return
         },
         Tool.Search { pattern, path, glob, any_case, limit } => {
-            match (try Search.new(q.agent, q.call, s.folder, path, pattern, glob, any_case, limit)) {
+            match (try Search.new(q.agent, q.call, folder, path, pattern, glob, any_case, limit)) {
                 .Ok(search) => {
                     s.searches.push(move search)
                     return
@@ -1313,10 +1318,10 @@ priv fn Swarm.carry_out(mut s: Swarm, q: Question) needs { std.sys.Host, std.os.
             s.read_page_for(q.agent, q.call, url, from)
             return
         },
-        Tool.Read { path, offset, limit } => if is_picture_path(path) { s.look_at(q.agent, s.folder, path) } else { read_file(mut s.disk, mut s.agents[q.agent].seen, s.folder, path, offset, limit) },
+        Tool.Read { path, offset, limit } => if is_picture_path(path) { s.look_at(q.agent, folder, path) } else { read_file(mut s.disk, mut s.agents[q.agent].seen, folder, path, offset, limit) },
         // The rule may have changed while this waited.
         Tool.Write { .. } | Tool.Edit { .. } if s.guard.read_only || s.guard.plan => failed(if s.guard.read_only { READ_ONLY } else { PLANNING }),
-        Tool.Write { .. } | Tool.Edit { .. } => s.change_file(q.agent, s.folder, q.tool),
+        Tool.Write { .. } | Tool.Edit { .. } => s.change_file(q.agent, folder, q.tool),
         _ => return,
     }
     s.note_change(q.agent, q.tool, result)
@@ -1455,9 +1460,22 @@ pub fn Swarm.answer_waits(mut s: Swarm) needs { std.sys.Host, tls.Tls } {
     }
 }
 
+/// How much each of several texts may have of `room`. What short ones leave goes to the longer ones.
+pub fn fair_share(lengths: Vec<u64>, room: u64) -> u64 {
+    let sizes = lengths.clone()
+    sizes.sort()
+    let left = room
+    for at in 0..sizes.len() {
+        let share = left / (sizes.len() - at)
+        if sizes[at] > share { return share }
+        left -= sizes[at]
+    }
+    room
+}
+
 /// The last words of `ids`, sharing `MAX_OUTPUT` between them.
 pub fn Swarm.replies(mut s: Swarm, ids: Vec<u64>) -> str {
-    let share = MAX_OUTPUT / std.num.max(ids.len(), 1)
+    let share = fair_share(ids.map({ i => s.agents[i].outcome.len() }), MAX_OUTPUT)
     let text = ""
     for i in ids {
         let a = s.agents[i].clone()

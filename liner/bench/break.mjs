@@ -123,7 +123,8 @@ const cases = {
 		check: ({ results }) => { const [, last, next] = /lines 1 to (\d+) of 20000; use offset (\d+)/.exec(results[0]); return results[0].includes(`line ${last}\n[`) && Number(next) === Number(last) + 1 && results[1].startsWith(`line ${next}\n[`); },
 	},
 	"a change that nobody tried": { turns: [[write("a.js", "1")], "I am done", [bash("node --version")], "END"], within: 5, check: ({ asked, requests }) => requests === 4 && asked[2].at(-1).content.includes("have run nothing since") },
-	"a change that was tried": { turns: [[write("a.js", "1")], [bash("echo fine")], "END"], within: 5, check: ({ requests }) => requests === 3 },
+	"a change that was only looked at": { turns: [[write("a.js", "1")], [bash("cat a.js && ls")], "I am done", "END"], within: 5, check: ({ asked, requests }) => requests === 4 && asked[3].at(-1).content.includes("have run nothing since") },
+	"a change that was tried": { turns: [[write("a.js", "1")], [bash("node a.js")], "END"], within: 5, check: ({ requests }) => requests === 3 },
 	"a second look that finds nothing": {
 		args: ["--review", "self"],
 		turns: [[write("a.js", "1")], "I am done END", "Nothing to change."],

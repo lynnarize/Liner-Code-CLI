@@ -206,3 +206,17 @@ test "an agent that repeats a call with the same result is told so" {
     // A bot can wait for a message again and again.
     for _ in 0..30 { assert !round(mut a, "liner_wait", "{}", "nothing").contains("[Liner: ") }
 }
+
+test "what short reports leave of the room goes to the long ones" {
+    assert fair_share([10, 10, 10], 100) == 100
+    assert fair_share([10, 1000, 30], 100) == 60
+    assert fair_share([1000, 500], 100) == 50
+    assert fair_share([], 100) == 100
+}
+
+test "a service of the person's own can have a shorter longest reply in Claude's format" {
+    let setup = Setup { provider: "", model: "m", effort: "none", system: "", tools: "[]" }
+    let own = settings_from("{\"providers\": {\"a\": {\"url\": \"https://a.example\", \"models\": [\"m\"], \"max_tokens\": 8192}}}")?.own[0]
+    assert request_body(own, setup, std.bytes.Bytes.new(), "c").contains("\"max_tokens\":8192,")
+    assert request_body(default_of_all(), setup, std.bytes.Bytes.new(), "c").contains("\"max_tokens\":64000,")
+}

@@ -366,7 +366,8 @@ pub fn edit_file(mut disk: Disk, mut seen: Seen, folder: str, path: str, changes
         save(real, after)?
         disk.written += after.len()
         if is_current { seen.note(real, after) }
-        ToolResult { text: "Made ${changes.len()} edits in $path" }
+        let news = if is_current || known.is_empty() { "" } else { "\n[This file has also changed elsewhere since you last saw it, perhaps by another agent, a command or the user. Read it again if your work depends on the rest.]" }
+        ToolResult { text: "Made ${changes.len()} edits in $path$news" }
     } catch { e => failed("$e") }
 }
 
