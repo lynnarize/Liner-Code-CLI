@@ -1,0 +1,437 @@
+/// Taking back what agents did to files, one message of the person at a time.
+///
+/// Before `write` or `edit` changes a file for the first time after a message, a copy goes into a folder of the session,
+/// outside the project. Taking back puts the copies in place and keeps what was there, so the same step also goes forward
+/// again. What commands did is not in it: nobody knows which files they touched.
+namespace liner
+
+/// Files larger than this get no copy.
+priv const MAX_KEPT: u64 = 20_000_000
+/// How many messages back it can go.
+priv const MAX_TURNS: u64 = 50
+/// How many commands it remembers for one message, and how many files and commands it names.
+priv const MAX_RAN: u64 = 20
+priv const MAX_NAMED: u64 = 12
+/// Copies of conversations that were not used for this long go away.
+priv const KEPT_NS: i64 = 30 * 24 * 3600 * 1_000_000_000
+
+/// A file before or after a change.
+priv struct Found {
+    there: bool,
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    mode: u32 = 438,
+}
+
+priv struct FileChange {
+    path: str,
+    /// The number of the copy, or 0 when there was no file.
+    copy: u64,
+    /// The permissions of the file that was copied.
+    mode: u32,
+    /// What the file was when an agent last changed it, or empty when it was gone.
+    now: str,
+    /// The topmost folder that the change made.
+    made: str,
+    /// Whether there is no copy, though there was a file.
+    lost: bool,
+}
+
+/// What agents did after one message.
+priv struct Turn {
+    /// How the message begins.
+    about: str,
+    changes: Vec<FileChange> = [],
+    ran: Vec<str> = [],
+}
+
+pub struct Undo {
+    /// Where the copies are. Nothing is kept without one.
+    priv folder: str = "",
+    priv turns: Vec<Turn> = [],
+    /// How many of the last turns are taken back.
+    priv undone: u64 = 0,
+    /// The message whose first change is still to come.
+    priv message: Option<str> = .None,
+    /// What ran after it while `/redo` could still bring something back. A command alone does not end that.
+    priv early: Vec<str> = [],
+    priv next: u64 = 1,
+    /// Why no copy could be made, until someone has been told.
+    pub trouble: str = "",
+    /// How many bytes of copies were made.
+    pub copied: u64 = 0,
+}
+
+/// What a file was before the change that is about to happen.
+pub struct Before {
+    priv found: Option<Found> = .None,
+    priv made: str = "",
+}
+
+/// What was taken back or brought back.
+pub struct Moved {
+    /// Whether it went back, and not forward again.
+    pub back: bool,
+    pub about: str,
+    /// Each file, and whether it exists now.
+    pub files: Vec<(str, bool)>,
+    /// Files without a copy.
+    pub lost: Vec<str>,
+    pub ran: Vec<str>,
+}
+
+priv fn undo_folder(id: str) -> str needs { std.sys.Env } { joined(joined(home_folder(), "undo"), id) }
+
+/// What can be taken back in the session `id`, also from an earlier run.
+pub fn Undo.open(id: str) -> Undo needs { std.sys.Env, std.sys.Fs } { undo_in(undo_folder(id)) }
+
+pub fn undo_in(folder: str) -> Undo needs { std.sys.Fs } {
+    let u = Undo { folder: folder.clone() }
+    let saved: Option<str> = try std.sys.Fs.read_text(u.list())
+    // A crash can leave the last line half written. Nobody can take back that change, and the rest is whole.
+    for line in (saved ?? "").lines() { let _ = try u.read_line(line) }
+    u
+}
+
+/// Gives a conversation that begins as a copy of another what can be taken back there. Files don't go back with a
+/// conversation, so this is how they still can.
+pub fn copy_undo(from: str, to: str) needs { std.sys.Env, std.sys.Fs } {
+    for entry in std.sys.Fs.list(undo_folder(from)) ?? [] {
+        let _ = try std.sys.Fs.make_dir_all(undo_folder(to))
+        let _ = try std.sys.Fs.copy_file(joined(undo_folder(from), entry.name), joined(undo_folder(to), entry.name))
+    }
+}
+
+priv fn Undo.list(u: Undo) -> str { joined(u.folder, "list.jsonl") }
+
+priv fn Undo.copy_path(u: Undo, number: u64) -> str { joined(u.folder, "$number") }
+
+priv fn Undo.read_line(mut u: Undo, line: str) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    if root.opt_field("undone")? is .Some(undone) { u.undone = undone.as_u64()? }
+    if root.opt_field("message")? is .Some(about) { u.turns.push(Turn { about: about.as_str()? }) }
+    if u.turns.is_empty() { return }
+    let last = u.turns.len() - 1
+    if root.opt_field("ran")? is .Some(ran) { u.turns[last].ran.push(ran.as_str()?) }
+    let .Some(path) = root.opt_field("path")? else { return }
+    let change = FileChange { path: path.as_str()?, copy: root.u64_or("copy", 0)?, mode: root.u64_or("mode", 438)?.to_u32(), now: root.str_or("now", "")?, made: root.str_or("made", "")?, lost: root.u64_or("lost", 0)? == 1 }
+    u.next = std.num.max(u.next, change.copy + 1)
+    if u.known(change.path) is .Some(at) { u.turns[last].changes[at] = change } else { u.turns[last].changes.push(change) }
+}
+
+priv fn change_line(c: FileChange) -> str {
+    "{\"path\":${quoted(c.path)},\"copy\":${c.copy},\"mode\":${c.mode},\"now\":\"${c.now}\",\"made\":${quoted(c.made)},\"lost\":${if c.lost { "1" } else { "0" }}}"
+}
+
+priv fn Undo.add_line(u: Undo, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(u.list(), std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "$line\n")?
+}
+
+/// Writes the whole list again.
+priv fn Undo.save_list(u: Undo) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let out = "{\"undone\":${u.undone}}\n"
+    for turn in u.turns {
+        out.push("{\"message\":${quoted(turn.about)}}\n")
+        for command in turn.ran { out.push("{\"ran\":${quoted(command)}}\n") }
+        for change in turn.changes { out.push("${change_line(change)}\n") }
+    }
+    std.sys.Fs.make_dir_all(u.folder)?
+    save(u.list(), out, 384)?
+}
+
+// While agents work
+
+/// A message of the person, whose changes are taken back together.
+pub fn Undo.hear(mut u: Undo, text: str) {
+    u.message = .Some(one_line(short_form(text)))
+    u.early = []
+}
+
+/// Begins the turn of the latest message, if it has done nothing yet. What was taken back before can't come again.
+priv fn Undo.begin_turn(mut u: Undo) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    if u.message.is_none() && !u.turns.is_empty() { return }
+    let about = std.mem.replace<Option<str>>(mut u.message, .None) ?? ""
+    let is_first = u.turns.is_empty()
+    while u.undone > 0 {
+        u.undone -= 1
+        u.forget(u.turns.len() - 1)
+    }
+    if u.turns.len() >= MAX_TURNS { u.forget(0) }
+    u.turns.push(Turn { about, ran: std.mem.replace<Vec<str>>(mut u.early, []) })
+    if is_first { remove_old(parent_of(u.folder) ?? "") }
+    u.save_list()?
+}
+
+priv fn Undo.forget(mut u: Undo, at: u64) needs { std.sys.Fs } {
+    for change in u.turns[at].changes { if change.copy > 0 { let _ = try std.sys.Fs.remove(u.copy_path(change.copy)) } }
+    let _ = try u.turns.remove(at)
+}
+
+/// Removes the copies of conversations that nobody went on with. `all` is Liner's own folder for them.
+priv fn remove_old(all: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    for entry in std.sys.Fs.list(all) ?? [] {
+        let stat = std.sys.Fs.stat(joined(joined(all, entry.name), "list.jsonl")) catch { _ => continue }
+        if now - stat.modified.ns > KEPT_NS { let _ = try std.sys.Fs.remove_tree(joined(all, entry.name)) }
+    }
+}
+
+/// Where the latest turn has `path`.
+priv fn Undo.known(u: Undo, path: str) -> Option<u64> {
+    if u.turns.is_empty() { return .None }
+    let changes = u.turns[u.turns.len() - 1].changes
+    for i in 0..changes.len() { if changes[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn look_at(path: str) -> Found needs { std.sys.Fs } fails { std.sys.IoError, Stop } {
+    let stat = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Found { there: false },
+        e => fail e,
+    }
+    if !(stat.kind is .File) { fail Stop { why: "$path is no longer a regular file" } }
+    if stat.len > MAX_KEPT { fail Stop { why: "$path is too large" } }
+    Found { there: true, bytes: std.sys.Fs.read_regular_bounded(path, MAX_KEPT)?, mode: if stat.mode.to_u32() & 511 == 0 { 438 } else { stat.mode.to_u32() & 511 } }
+}
+
+/// Tells one content from another.
+priv fn print_of(found: Found) -> str {
+    if !found.there { return "" }
+    let print = std.hash.blake3(found.bytes.view_of())
+    std.enc.hex_str(print[0..16])
+}
+
+/// Looks at a file that is about to change.
+pub fn Undo.before(u: Undo, path: str) -> Before needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? path
+    if u.message.is_none() && u.known(real).is_some() { return Before {} }
+    let made = ""
+    let at = parent_of(real) ?? ""
+    while !at.is_empty() && !(std.sys.Fs.exists(at) ?? true) {
+        made = at.clone()
+        at = parent_of(at) ?? ""
+    }
+    Before { found: try look_at(real), made }
+}
+
+/// Notes that the file has changed.
+pub fn Undo.after(mut u: Undo, path: str, before: Before) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if u.folder.is_empty() { return }
+    try {
+        u.begin_turn()?
+        let real = std.sys.Fs.resolve(path)?
+        let found: Option<Found> = try look_at(real)
+        let now = if found is .Some(file) { print_of(file) } else { "" }
+        let last = u.turns.len() - 1
+        if u.known(real) is .Some(at) {
+            u.turns[last].changes[at].now = now
+            u.add_line(change_line(u.turns[last].changes[at]))?
+            return
+        }
+        let change = FileChange { path: real, copy: 0, mode: 438, now, made: before.made.clone(), lost: before.found.is_none() }
+        if before.found is .Some(found) {
+            if found.there {
+                // Unless the copy is made, there is none.
+                change.lost = true
+                change.mode = found.mode
+                if (try u.keep(found)) is .Ok(copy) {
+                    change.copy = copy
+                    change.lost = false
+                }
+            }
+        }
+        u.turns[last].changes.push(change.clone())
+        u.add_line(change_line(change))?
+        if change.lost { u.trouble = "/undo can't take back the change of $path, since no copy of it could be made" }
+    } catch { std.sys.IoError { kind, path: at } => u.trouble = "/undo can't take back the change of $path: $at: $kind" }
+}
+
+/// Makes a copy and returns its number.
+priv fn Undo.keep(mut u: Undo, found: Found) -> u64 needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let number = u.next
+    save_bytes(u.copy_path(number), found.bytes.view_of(), 384)?
+    u.next += 1
+    u.copied += found.bytes.len()
+    number
+}
+
+/// Notes a command, or a tool of another program, whose effects nobody can take back.
+pub fn Undo.ran(mut u: Undo, tool: Tool) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if u.folder.is_empty() || looks_only(tool) { return }
+    let text = match tool {
+        Tool.Bash { command } => shortened(one_line(command)),
+        Tool.Remote { tool: remote, .. } => remote.spec.name.clone(),
+        _ => return,
+    }
+    try {
+        if u.undone > 0 {
+            if u.early.len() < MAX_RAN && !u.early.contains(text) { u.early.push(text.clone()) }
+            return
+        }
+        u.begin_turn()?
+        let last = u.turns.len() - 1
+        if u.turns[last].ran.len() >= MAX_RAN || u.turns[last].ran.contains(text) { return }
+        u.turns[last].ran.push(text.clone())
+        u.add_line("{\"ran\":${quoted(text)}}")?
+    } catch { _ => return }
+}
+
+// For the person
+
+/// Takes back what agents did to files after the last message that is not taken back yet, or brings back what was. All
+/// files go, or none. Without `anyway`, a file that somebody else has changed since stops it.
+pub fn Undo.move_files(mut u: Undo, back: bool, anyway: bool) -> Moved needs { std.sys.Fs, std.os.Libc } fails { Stop } {
+    // A message without changes has nothing to bring back.
+    while !back && u.undone > 0 && u.turns[u.turns.len() - u.undone].changes.is_empty() { u.undone -= 1 }
+    if back && u.undone == u.turns.len() { fail Stop { why: "there is nothing to take back" } }
+    if !back && u.undone == 0 { fail Stop { why: "there is nothing to bring back" } }
+    let at = if back { u.turns.len() - u.undone - 1 } else { u.turns.len() - u.undone }
+    let found: Vec<Found> = []
+    let changed: Vec<str> = []
+    for c in u.turns[at].changes {
+        let now = if c.lost { Found { there: false } } else {
+            try { look_at(c.path)? } catch {
+                Stop { why } => fail Stop { why: "$why, so nothing was moved" },
+                std.sys.IoError { kind, .. } => fail Stop { why: "could not read ${c.path}: $kind" },
+            }
+        }
+        if !c.lost && print_of(now) != c.now { changed.push(c.path.clone()) }
+        found.push(move now)
+    }
+    if !changed.is_empty() && !anyway {
+        let command = if back { "/undo" } else { "/redo" }
+        fail Stop { why: "nothing was moved, because you or a command changed this after the agents did:\n${named(changed)}\n$command anyway moves it all the same, and ${if back { "/redo" } else { "/undo" }} brings the present version back" }
+    }
+    let was = u.turns[at].changes.clone()
+    let out = Moved { back, about: u.turns[at].about.clone(), files: [], lost: [], ran: u.turns[at].ran.clone() }
+    let trouble = ""
+    for i in 0..was.len() {
+        if was[i].lost {
+            out.lost.push(was[i].path.clone())
+            continue
+        }
+        match (try u.swap(was[i], found[i])) {
+            .Ok(change) => {
+                out.files.push((change.path.clone(), !change.now.is_empty()))
+                u.turns[at].changes[i] = change
+            },
+            .Err(e) => {
+                trouble = "could not change ${e.path}: ${e.kind}"
+                break
+            },
+        }
+    }
+    if !trouble.is_empty() {
+        // Half of it would be worse than nothing, so what was done so far goes back.
+        for i in 0..was.len() {
+            if was[i].lost || u.turns[at].changes[i].copy == was[i].copy && u.turns[at].changes[i].now == was[i].now { continue }
+            let _ = try put(was[i].path, found[i])
+            if u.turns[at].changes[i].copy > 0 { let _ = try std.sys.Fs.remove(u.copy_path(u.turns[at].changes[i].copy)) }
+            u.turns[at].changes[i] = was[i].clone()
+        }
+        fail Stop { why: "$trouble. Everything is as it was" }
+    }
+    // Only now, since a failure above still needed them.
+    for c in was { if c.copy > 0 { let _ = try std.sys.Fs.remove(u.copy_path(c.copy)) } }
+    for c in was { remove_empty(c.path, was) }
+    if back { u.undone += 1 } else { u.undone -= 1 }
+    if (try u.save_list()) is .Err(e) { u.trouble = "could not note this for later: $e" }
+    out
+}
+
+/// Puts the copy of a change in the file's place, and makes a copy of what was there. The old copy stays.
+priv fn Undo.swap(mut u: Undo, c: FileChange, found: Found) -> FileChange needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let old = if c.copy > 0 { Found { there: true, bytes: std.sys.Fs.read_regular_bounded(u.copy_path(c.copy), MAX_KEPT)?, mode: c.mode } } else { Found { there: false } }
+    let copy = if found.there { u.keep(found)? } else { 0 }
+    let out = FileChange { copy, mode: found.mode, now: print_of(old), ..c.clone() }
+    put(c.path, old) catch {
+        e => {
+            if copy > 0 { let _ = try std.sys.Fs.remove(u.copy_path(copy)) }
+            fail e
+        },
+    }
+    out
+}
+
+/// Makes the file at `path` what it was.
+priv fn put(path: str, was: Found) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if was.there {
+        std.sys.Fs.make_dir_all(parent_of(path) ?? "/")?
+        save_bytes(path, was.bytes.view_of(), was.mode)?
+    } else if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+}
+
+/// Removes the folders that agents made for `path`, as far as they are empty now.
+priv fn remove_empty(path: str, changes: Vec<FileChange>) needs { std.sys.Fs } {
+    let at = parent_of(path) ?? ""
+    while !at.is_empty() && changes.any({ c => !c.made.is_empty() && (at == c.made || std.path.is_under_in(std.path.host_flavor(), at, c.made)) }) {
+        let .Ok(entries) = try std.sys.Fs.list(at) else { return }
+        if !entries.is_empty() { return }
+        let _ = try std.sys.Fs.remove_tree(at)
+        at = parent_of(at) ?? ""
+    }
+}
+
+priv fn named(names: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for i in 0..std.num.min(names.len(), MAX_NAMED) { out.push("  ${names[i]}") }
+    if names.len() > MAX_NAMED { out.push("  and ${names.len() - MAX_NAMED} more") }
+    std.text.join(out, "\n")
+}
+
+/// `path` as the person knows it.
+priv fn shown_in(folder: str, path: str) -> str {
+    if path.len() > folder.len() + 1 && std.path.is_under_in(std.path.host_flavor(), path, folder) { path[folder.len() + 1..path.len()].clone() } else { path.clone() }
+}
+
+priv fn Moved.lines(m: Moved, folder: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (path, there) in m.files { out.push("${shown_in(folder, path)}${if there { "" } else { " (deleted)" }}") }
+    out
+}
+
+/// What the person reads about it.
+pub fn Moved.text(m: Moved, folder: str) -> str {
+    let after = if m.about.is_empty() { "" } else { " after \"${shortened(m.about)}\"" }
+    let out = if m.files.is_empty() { "No file to take back$after." } else {
+        "${if m.back { "Took back" } else { "Brought back" }} what agents wrote and edited$after:\n${named(m.lines(folder))}"
+    }
+    if !m.lost.is_empty() { out.push("\nNo copy was made of these, so they stay as they are:\n${named(m.lost)}") }
+    if m.back && !m.ran.is_empty() { out.push("\nNot taken back: whatever these commands did.\n${named(m.ran)}") }
+    out.push(if !m.back { "" } else if m.files.is_empty() { "\n/undo again goes on with the message before." } else { "\n/redo brings it back." })
+    out
+}
+
+/// What the model hears of it.
+pub fn Moved.news(m: Moved, folder: str) -> str {
+    let about = shortened(m.about)
+    if m.back {
+        "$FILES_MOVED /undo. It took back what was written and edited after my message \"$about\", and these files are as they were before it:\n\n${std.text.join(m.lines(folder), "\n")}\n\nRead them again before you rely on them, and don't make those changes again unless I ask for it."
+    } else {
+        "$FILES_MOVED /redo. These files have the changes again that were made after my message \"$about\":\n\n${std.text.join(m.lines(folder), "\n")}"
+    }
+}
+
+/// Takes back or brings back, tells the model, and returns what to tell the person. Only while no agent works.
+pub fn Swarm.move_files(mut s: Swarm, back: bool, anyway: bool) -> str needs { std.sys.Host, std.os.Libc } fails { Stop } {
+    let moved = s.undo.move_files(back, anyway)?
+    if !moved.files.is_empty() { s.record(LEAD, user_message(moved.news(s.folder))) }
+    moved.text(s.folder)
+}
+
+/// Writes or edits a file, and keeps what it was.
+pub fn Swarm.change_file(mut s: Swarm, folder: str, tool: Tool) -> ToolResult needs { std.sys.Host, std.os.Libc } {
+    let path = match tool {
+        Tool.Write { path, .. } | Tool.Edit { path, .. } => within(folder, path),
+        _ => return failed("this changes no file"),
+    }
+    let before = if s.can_undo { s.undo.before(path) } else { Before {} }
+    let result = match tool {
+        Tool.Write { path: to, content } => write_file(mut s.disk, folder, to, content),
+        Tool.Edit { path: to, changes } => edit_file(mut s.disk, folder, to, changes),
+        _ => failed("this changes no file"),
+    }
+    if s.can_undo && !result.error { s.undo.after(path, before) }
+    result
+}

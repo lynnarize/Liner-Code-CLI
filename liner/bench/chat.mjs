@@ -84,13 +84,14 @@ try {
 	await say(`lead ${agents}`);
 	await see("a question", "wants to run:", 20);
 	await see("its answers", (text) => text.includes("> Yes  just this once") && text.includes("Yes to everything"));
-	// Questions of a stopped agent go away, so wait for one that stays.
-	await see("a question that stays", 'agent-2 turn-1 é \\"q', 20);
+	// Questions of a stopped agent go away, so wait for one that stays. Any other agent can be the first to ask.
+	let asking = "";
+	await see("a question that stays", (text) => (asking = /agent-(\d+) turn-1 é \\"q/.exec(text)?.[1]), 20);
 	press("Enter");
 	await see("an Enter that comes too soon answers nothing", (text) => !text.includes("you said"));
 	await sleep(500);
 	press("Enter");
-	await see("a yes", 'you said "Yes" to agent 2: bash: sleep');
+	await see("a yes", `you said "Yes" to agent ${asking}: bash: sleep`);
 	await say("/ask off");
 	await see("no more questions", "without asking");
 	await see("agents at work", (text) => / working, \d+ done/.test(text) && text.includes("thinking"), 20);

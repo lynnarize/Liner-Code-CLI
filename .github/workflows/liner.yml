@@ -70,6 +70,8 @@ jobs:
         run: node bench/fusion.mjs
       - name: The chat
         run: node bench/chat.mjs 20
+      - name: Undo and plan mode
+        run: node bench/plan.mjs
       - name: Another app
         run: node bench/acp.mjs 20
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

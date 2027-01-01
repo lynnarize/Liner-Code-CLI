@@ -47,9 +47,13 @@ const text = (row) => (row.content ?? []).map((c) => c.content?.text ?? "").join
 const windows = process.platform === "win32";
 const childrenOf = (pid) => windows ? Number(powershell(`@(Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" | Where-Object Name -ne conhost.exe).Count`)) : execFileSync("ps", ["-A", "-o", "ppid="], { encoding: "utf8" }).split("\n").filter((line) => Number(line) === pid).length;
 
+/** Every Liner that was started. */
+const children = [];
+
 function open(...more) {
 	const args = ["acp", ...more, "--provider", "fireworks", "--base-url", `http://127.0.0.1:${port}/inference`, "--max-agents", agents + 2, "--max-commands", 8].map(String);
 	const child = spawn(join(root, "liner-code"), args, { cwd: work, env: { ...process.env, FIREWORKS_API_KEY: "test-key", LINER_CODE_CLI_HOME: join(work, "home") }, stdio: ["pipe", "pipe", "inherit"] });
+	children.push(child);
 	const app = { child, bytes: 0, text: "", rows: new Map(), agents: new Map(), asked: [], open: new Map(), clash: false, piped: 0 };
 	const waiting = new Map();
 	let last = 0;
@@ -248,7 +252,14 @@ try {
 	console.log(`FAIL ${error.stack}`);
 } finally {
 	model.kill();
-	rmSync(work, { recursive: true, force: true });
+	// Windows keeps a folder while a program runs in it, so the last ones have to end first.
+	for (const child of children) {
+		child.stdin.end();
+		const limit = setTimeout(() => child.kill(), 5000);
+		if (child.exitCode === null && child.signalCode === null) await new Promise((done) => child.once("exit", done));
+		clearTimeout(limit);
+	}
+	rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
 console.log(problems.length ? "FAIL" : "PASS");
 process.exit(problems.length ? 1 : 0);

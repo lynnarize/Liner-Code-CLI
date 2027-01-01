@@ -1,0 +1,80 @@
+/// Plan mode: agents only look, and the main agent proposes what to change. Nothing changes until the person agrees.
+namespace liner
+
+priv const NOTE: str = "\n\n<plan-mode>"
+priv const ON: str = "on: change nothing yet, neither with write and edit nor with commands, and let agents that you start only look too. Find out what you need with read, grep, find and commands that can only read, such as git log. The user is asked about every other command, so run one only if the plan depends on it. If something important is open, ask about it and end your turn. Otherwise end with the plan, under the heading \"# Plan\": what you would change in which file, and how you would check it. The user then decides whether you go ahead."
+priv const OFF: str = "off: you can change files and run commands again. If this takes three steps or more, keep a to-do list."
+
+/// What sends the main agent to work on its plan.
+pub const GO_AHEAD: str = "Go ahead with the plan."
+
+/// `text` as the main agent gets it: with a word on plan mode while that is on, and once after it ended. `said` is what
+/// the agent was told so far.
+pub fn with_plan_note(text: str, plans: bool, said: Vec<str>) -> str {
+    if plans { "$text$NOTE$ON</plan-mode>" } else if was_planning(said) { "$text$NOTE$OFF</plan-mode>" } else { text.clone() }
+}
+
+/// The message without that word, as the person typed it.
+pub fn without_plan_note(text: str) -> str {
+    for note in ["$NOTE$ON</plan-mode>", "$NOTE$OFF</plan-mode>"] { if (try std.text.strip_suffix(text, note)) is .Ok(plain) { return plain } }
+    text.clone()
+}
+
+/// Whether the main agent was last told that plan mode is on.
+pub fn was_planning(said: Vec<str>) -> bool {
+    for i in 0..said.len() {
+        let text = said[said.len() - 1 - i]
+        if text.ends_with("$NOTE$ON</plan-mode>") { return true }
+        if text.ends_with("$NOTE$OFF</plan-mode>") { return false }
+    }
+    false
+}
+
+/// Whether a reply has a plan to agree to, and not only a question.
+pub fn has_plan(reply: str) -> bool {
+    reply.split("\n").any { line => line.trim_start().starts_with("#") && std.text.ascii_lower_str(line).contains("plan") }
+}
+
+/// Programs that only read, whatever their arguments are. `sed` and others can also write.
+priv const READERS: [str; 27] = [
+    "ls", "cat", "head", "tail", "wc", "pwd", "echo", "which", "file", "stat", "du", "df", "grep", "egrep", "fgrep", "cut", "tr", "nl", "diff", "cmp", "basename", "dirname",
+    "realpath", "readlink", "true", "uname", "whoami",
+]
+priv const GIT_READERS: [str; 9] = ["status", "log", "diff", "show", "blame", "ls-files", "rev-parse", "describe", "shortlog"]
+
+/// Whether a tool can only look. Of a command this is said only if it is plain enough to tell.
+pub fn looks_only(tool: Tool) -> bool {
+    match tool {
+        Tool.Bash { command } => only_reads(command),
+        Tool.Remote { .. } | Tool.Write { .. } | Tool.Edit { .. } => false,
+        _ => true,
+    }
+}
+
+priv fn is_git_reader(name: str) -> bool {
+    for reader in GIT_READERS { if name == reader { return true } }
+    false
+}
+
+priv fn only_reads(command: str) -> bool {
+    if programs_of(command) is .None { return false }
+    for line in command.replace(" 2>&1", " ").replace(" 2>/dev/null", " ").replace("&&", "\n").replace("|", "\n").replace(";", "\n").split("\n") {
+        let words: Vec<str> = []
+        for word in line.trim().split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+        if words.is_empty() || words[0] == "cd" { continue }
+        if words[0] == "git" {
+            // `--output` writes a file, and Git takes it shortened too.
+            if words.len() < 2 || !is_git_reader(words[1]) || words.any({ word => word.starts_with("--ou") || word.starts_with("--ext") }) { return false }
+            continue
+        }
+        if words[0] == "find" && !words.any({ word => word.starts_with("-exec") || word.starts_with("-ok") || word == "-delete" || word.starts_with("-fprint") || word == "-fls" }) { continue }
+        // `-o` names a file to write, and `--compress-program` a program to run.
+        if words[0] == "sort" && !words.any({ word => word.starts_with("-") && word.contains("o") }) { continue }
+        if words.len() == 2 && words[1] == "--version" && !words[0].contains("/") { continue }
+        // A program of the project can have the same name, so only the plain one counts.
+        let known = false
+        for reader in READERS { if words[0] == reader { known = true } }
+        if !known { return false }
+    }
+    true
+}

@@ -43,10 +43,34 @@ In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up 
 | `/provider`, `/login`, `/logout` | choose a service, and save or forget its key |
 | `/show 3`, `/stop 3` | read what agent 3 said, or stop it |
 | `/ask off`, `/ask on` | stop or start the questions before commands |
+| `/plan`, `/plan off`, or Shift+Tab | turn [plan mode](#plan-mode) on or off; `/plan add a login page` also sends the message |
+| `/undo`, `/redo` | [take back](#undo) what agents wrote and edited after your last message, or bring it back |
 | `/new`, `/resume`, `/name` | start a conversation, go back to one, or name this one |
 | `/init` | have the agent write an `AGENTS.md`, which every later conversation in this project starts with, or improve the one that is there |
 | `/compact` | replace a long conversation by notes |
 | `/copy`, `/export`, `/session` | copy the last reply, save the conversation as Markdown, or see what it has used |
+
+For longer work the main agent keeps a to-do list, which the chat shows above the line where you type. Another app gets it as the `plan` of the Agent Client Protocol.
+
+### Plan mode
+
+In plan mode agents only look, and the main agent ends with a plan. The chat then asks whether to go ahead. Say yes, and plan mode ends and the work begins. Say no, or type what to change, and the agent goes on planning.
+
+- **`write` and `edit` are refused,** for every agent.
+- **Commands that can only read,** such as `ls`, `grep` or `git log`, follow your usual choice about commands. Liner Code Cli goes by a short list of them.
+- **Every other command is asked about each time,** also after "Yes to everything" or `/ask off`. What you allow there runs, and may change something.
+
+`liner-code --plan` starts the chat in it. With `--prompt`, where nobody can answer, those other commands are refused, so `liner-code --plan --allow-commands -p "..."` prints a plan and leaves your files alone. A conversation that you leave in plan mode is in it when you come back.
+
+### Undo
+
+`/undo` puts back every file that agents changed with `write` or `edit` after your last message, and deletes the ones that they made. Agents that the main agent started count too. `/undo` again goes one message further back, up to 50, and `/redo` goes forward. The conversation stays as it is, and the model is told which files moved. It also works after you quit and come back with `-c` or `/resume`, and it doesn't need Git.
+
+**What it can't take back is what commands did:** files that a command made, changed or deleted, packages that it installed, commits, and anything on another computer. `/undo` names the commands that ran, so you can look. Only files up to 20 MB are kept.
+
+If you or a command changed one of the files after the agents did, `/undo` changes nothing and says which. `/undo anyway` goes ahead, and `/redo` then brings your version back.
+
+The earlier versions are in `~/.liner-code-cli/undo`, where only you can read them. Those of a conversation that nobody used for 30 days are removed.
 
 ### From a second terminal
 
@@ -278,6 +302,9 @@ This is not a sandbox. What you allow runs with your permissions, and a program 
 | `src/agent.blood` | One agent's conversation and state |
 | `src/tools.blood`, `src/search.blood` | The tools, with `read`, `write` and `edit`, and `grep` and `find` |
 | `src/guard.blood` | What needs a yes, and which commands a yes covers |
+| `src/plan.blood` | Plan mode: what the model is told, and which commands can only read |
+| `src/undo.blood` | The copies of files behind `/undo` and `/redo` |
+| `src/todo.blood` | The main agent's to-do list |
 | `src/commands.blood` | The command queue behind `bash` |
 | `src/session.blood` | Session files |
 | `src/prompts.blood` | What agents are told |
@@ -307,6 +334,8 @@ Results over HTTPS on 4 cores of a 2.1 GHz Xeon, with all agents streaming at th
 With 100 agents it wrote 6.3 MB to disk in 25 seconds, of which 5.3 MB is the session file. It replaces files in one step but does not make the disk flush its cache, so a power cut can undo the last few writes.
 
 A model that writes 400 tokens per turn, 2 ms apart, takes 19% of one core with 100 agents. Version 0.5.0 took 27%.
+
+`node bench/plan.mjs` uses undo, plan mode and the to-do list in tmux, and checks the files after each step and what the model hears.
 
 `node bench/break.mjs` tries to break it in 20 ways at once: commands and files that never end, a server left in the background, a full disk, a folder that vanishes, a model that stalls, refuses, sends nonsense or goes away, and Liner being killed. The other work must go on, memory must stay low, and a stopped Liner must leave no command running. Only `kill -9` can leave some.
 

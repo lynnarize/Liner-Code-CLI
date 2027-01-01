@@ -44,6 +44,8 @@ pub enum Tool {
     StopAgents { ids: Vec<u64> },
     /// One agent that the main agent waits for, in the words that the Liner Code app teaches.
     Subagent { task: Task, reads_only: bool },
+    /// The main agent's list for the person.
+    Todo { items: Vec<Todo> },
     /// A tool of another program, with the JSON object that goes to it.
     Remote { tool: RemoteTool, input: str },
     Bad { why: str },
@@ -103,6 +105,7 @@ pub fn lead_tools() -> Vec<ToolSpec> {
         description: "Stop agents and their commands.",
         schema: r#"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"integer"}}},"required":["ids"]}"#,
     })
+    out.push(todo_tool())
     out
 }
 
@@ -165,6 +168,7 @@ pub fn tool_of(call: ToolCall) -> Tool {
             },
             "wait_agents" => Tool.WaitAgents { ids: ids_in(input)? },
             "stop_agents" => Tool.StopAgents { ids: ids_in(input)? },
+            "todo" => Tool.Todo { items: todo_in(input)? },
             "subagent" => {
                 let task = input.field("prompt")?.as_str()?
                 let title = input.str_or("title", "")?
@@ -241,9 +245,13 @@ pub fn read_file(mut disk: Disk, folder: str, path: str, offset: u64, limit: u64
 ///
 /// `mode` is for new files, in the Unix way.
 pub fn save(path: str, text: str, mode: u32 = 438) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    save_bytes(path, std.bytes.of_str(text).view_of(), mode)?
+}
+
+/// The same for what may not be text.
+pub fn save_bytes(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let real = std.sys.Fs.resolve(path)?
-    let bytes = std.bytes.of_str(text)
-    std.os.replace_file_bytes_with_mode(std.bytes.of_str(real).view_of(), bytes.view_of(), std.os.Durability.RenameOnly, mode) catch {
+    std.os.replace_file_bytes_with_mode(std.bytes.of_str(real).view_of(), bytes, std.os.Durability.RenameOnly, mode) catch {
         std.os.Errno { code } => fail std.sys.io_of(code, path),
     }
 }

@@ -153,7 +153,8 @@ pub fn fill(template: str, words: str) -> str {
 priv const SKILL_NOTE: str = "Use this skill."
 
 /// How the chat shows a message: a skill by its command, and all else as it is.
-pub fn short_form(text: str) -> str {
+pub fn short_form(full: str) -> str {
+    let text = without_plan_note(full)
     if !text.starts_with(SKILL_NOTE) { return text.clone() }
     let from = text.find("<skill name=\"") catch { NotFound { .. } => return text.clone() }
     let to = text.find_from("\">", from) catch { NotFound { .. } => return text.clone() }
