@@ -43,6 +43,14 @@ curl -fsSL https://raw.githubusercontent.com/lynnarize/Liner-Code-CLI/main/insta
 
 It checks the download and puts `liner-code` into `~/.local/bin`, without root. The same line updates it later. To remove it, delete that file, and `~/.liner-code-cli` with your settings, keys and conversations.
 
+On x86-64 Windows 10 or 11, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/lynnarize/Liner-Code-CLI/main/install.ps1 | iex
+```
+
+It puts `liner-code.exe` into `%LOCALAPPDATA%\Programs\liner-code` and adds that folder to your PATH, without an administrator. Settings, keys and conversations are in `.liner-code-cli` in your user folder. With [Git for Windows](https://git-scm.com/download/win) installed, agents run their commands in its Bash, as on the other systems. Without it they use `cmd.exe`. [What Windows doesn't have yet](liner/README.md#windows).
+
 Then start it in the project you want to work on:
 
 ```sh
@@ -60,6 +68,7 @@ This is an early version, and Blood itself is an early pre-alpha language.
 
 - Tested on Linux, with 100 agents on the real Fireworks API.
 - The macOS build (Apple Silicon) passes its tests on GitHub, with a fake model. It has not been tried with a real one yet.
+- The Windows build is experimental, as Blood's own support for Windows is. It is tested on GitHub with a fake model, and has not been tried with a real one yet.
 - Only Fireworks has been tried with a real key. The other AI services follow their documentation.
 - It is not a sandbox: a command that you allow runs with your permissions.
 - Pi's images, themes, conversation branches and TypeScript extensions are [not in it](liner/README.md#not-in-it).

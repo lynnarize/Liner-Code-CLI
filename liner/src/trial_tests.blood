@@ -6,6 +6,7 @@ test "a script's ending is told apart from what it printed" {
     assert ending_of("[ended by a signal]") == (1, "[ended by a signal]")
 }
 
+@target(os: "linux", os: "macos")
 test "text goes to the shell as it is" {
     provide { std.sys.Host } {
         let text = "it's $$HOME `x` \"y\"\n\\ *"
@@ -25,6 +26,7 @@ test "a message may begin with the word work" {
     assert !is_work_command(["work", "on", "the", "tests"]) && !is_work_command(["work", "on", "it"]) && !is_work_command(["fix it"])
 }
 
+@target(os: "linux", os: "macos")
 test "commands get Git settings beside those of the environment" {
     provide { std.sys.Host } {
         let t = Trial { on: true, home: "/tmp/it's", project: "/tmp" }
@@ -33,6 +35,7 @@ test "commands get Git settings beside those of the environment" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "an agent gets its copy while Git is still making another's" {
     provide { std.sys.Host } {
         let made: Option<std.sys.Output> = try std.sys.Process.run(std.sys.shell_command("mktemp -d"))

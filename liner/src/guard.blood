@@ -128,7 +128,7 @@ pub fn is_inside(folder: str, path: str) -> bool needs { std.sys.Fs } {
     if folder.is_empty() { return false }
     let windows = on_windows()
     for part in names_of(path, windows) { if part == ".." || std.text.ascii_lower_str(part) == ".git" { return false } }
-    if windows && path != folder {
+    if windows && std.text.ascii_lower_str(path.replace("/", "\\")) != std.text.ascii_lower_str(folder.replace("/", "\\")) {
         // The folder itself may have a short name, as Windows gives its own folder for temporary files.
         if !std.path.is_under_in(.Windows, path, folder) { return false }
         for part in names_of(path[folder.len()..path.len()].clone(), true) { if is_disguised(part) { return false } }

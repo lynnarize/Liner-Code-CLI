@@ -33,6 +33,7 @@ test "the guard asks for what nobody allowed" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "a write stays inside the folder only if no link leads out of it" {
     provide { std.sys.Host, std.os.Libc } {
         let base = std.sys.Fs.resolve("/tmp") ?? "/tmp"
@@ -59,6 +60,7 @@ test "a shortened conversation keeps the latest messages and the notes" {
     assert long[0] is Part.User { text } && text.contains("(the first 1 are left out)") && !text.contains("old\n")
 }
 
+@target(os: "linux", os: "macos")
 test "saving keeps permissions and links" {
     provide { std.sys.Host, std.os.Libc } {
         let disk = Disk {}

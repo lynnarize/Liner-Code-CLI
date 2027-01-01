@@ -17,9 +17,9 @@ blood build -o liner-code
 
 The first build downloads Blood's HTTPS library from `anoma.ly`.
 
-`./package.sh` builds a program for any x86-64 or Apple Silicon processor and packs it in `dist/`. The packed Linux program needs glibc 2.34 or newer (Ubuntu 22.04), and the Mac one macOS 15. `.github/workflows/liner.yml` tests and packs both for every pull request and every change to `main` that touches this folder, and keeps the archives with its run. The Mac program is not signed by Apple, so a copy downloaded with a browser needs `xattr -d com.apple.quarantine liner-code` once. One from `install.sh` doesn't.
+`./package.sh` builds a program for any x86-64 or Apple Silicon processor and packs it in `dist/`. On Windows, run it in Git's Bash, with LLVM and the Build Tools of Visual Studio installed. The packed Linux program needs glibc 2.34 or newer (Ubuntu 22.04), and the Mac one macOS 15. `.github/workflows/liner.yml` tests and packs all three for every pull request and every change to `main` that touches this folder, and keeps the archives with its run. The Mac program is not signed by Apple, so a copy downloaded with a browser needs `xattr -d com.apple.quarantine liner-code` once. One from `install.sh` doesn't.
 
-To publish the version in `src/main.blood`, start the Release workflow on `main`: Actions, Release, Run workflow. It tests both programs, publishes them as a GitHub release and installs that with `install.sh`. `./bench/install.sh` tries the installer on what `package.sh` packed.
+To publish the version in `src/main.blood`, start the Release workflow on `main`: Actions, Release, Run workflow. It tests all three programs, publishes them as a GitHub release and installs that with `install.sh` and `install.ps1`. `./bench/install.sh` and `bench/install.ps1` try the installers on what `package.sh` packed.
 
 ## Run
 
@@ -56,7 +56,16 @@ liner-code agents watch     # the same, again every second until all have ended
 liner-code agents stop 3    # stop agent 3, and let the others go on
 ```
 
-They use a socket in `~/.liner-code-cli/run` that only you can open. It is there only while the main agent works.
+They use a socket in `~/.liner-code-cli/run` that only you can open. It is there only while the main agent works. Windows doesn't have this yet.
+
+## Windows
+
+The Windows program needs an x86-64 Windows 10 or 11. It is experimental, because Blood's support for Windows is. What is different there:
+
+- **Commands** run in the Bash of [Git for Windows](https://git-scm.com/download/win), or in `cmd.exe` without it. The model is told which one it has. `LINER_CODE_BASH` names another `bash.exe`. The one of WSL is never used, because it sees other paths.
+- **A command that stays in the background,** such as a server, ends when Liner Code Cli does.
+- **Not there yet:** `liner-code work`, and `liner-code agents` from a second terminal. Under WSL, the Linux program has both.
+- **An unknown certificate:** Windows fetches some root certificates only when a program of its own needs them. If a service is refused for that, open its address in a browser once, or give the certificate with `--ca-file`.
 
 ## Work on its own
 
