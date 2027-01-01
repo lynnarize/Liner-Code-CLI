@@ -422,17 +422,17 @@ priv fn Acp.begin(mut a: Acp, mut s: Swarm) needs { std.sys.Host, http.HostLooku
         if !a.shortening { a.say("There is nothing to shorten yet.") }
         return
     }
-    s.say(expand(a.extras, text))
+    s.say(expand(a.extras, text, s.folder))
 }
 
 /// The message that `/name words` stands for, or `text` itself.
-priv fn expand(extras: Extras, text: str) -> str needs { std.sys.Fs } {
+pub fn expand(extras: Extras, text: str, folder: str) -> str needs { std.sys.Fs } {
     if !text.starts_with("/") { return text.clone() }
     let space = text.find(" ") ?? text.len()
     let name = text[0..space].clone()
     let words = text[space..text.len()].trim().clone()
     for k in extras.skills { if name == "/skill:${k.name}" { return skill_message(k, std.sys.Fs.read_text(k.path) ?? k.description, words) } }
-    for t in extras.templates { if name == "/${t.name}" { return fill(std.sys.Fs.read_text(t.path) ?? "", words) } }
+    for t in extras.templates { if name == "/${t.name}" { return fill(template_text(t, folder) ?? "", words) } }
     text.clone()
 }
 

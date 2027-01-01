@@ -1,12 +1,12 @@
 /// Liner Code Cli: a light coding agent that runs many subagents in one process.
 namespace liner
 
-pub const VERSION: str = "0.7.0"
+pub const VERSION: str = "0.8.0"
 
 @derive(cli.Command)
 @cli.Command(name: "liner-code", about: "Liner Code Cli: a light coding agent that runs many subagents at once")
 priv struct Args {
-    @cli.Command(positional: true, value_name: "MESSAGE", help: "open the chat with this message. The word acp alone lets another app drive Liner, over the Agent Client Protocol. From a second terminal, agents lists the agents at work in this folder, agents watch keeps the list current, and agents stop 3 stops one. For a goal that Liner pursues alone, see --check") message: Vec<str>,
+    @cli.Command(positional: true, value_name: "MESSAGE", help: "open the chat with this message. The word acp alone lets another app drive Liner, over the Agent Client Protocol. From a second terminal, agents lists the agents at work in this folder, agents watch keeps the list current, and agents stop 3 stops one. update gets the newest release. For a goal that Liner pursues alone, see --check") message: Vec<str>,
     @cli.Command(short: "p", last_wins: true, value_name: "TEXT", help: "do this and exit, instead of opening the chat") prompt: Option<str>,
     @cli.Command(short: "c", long: "continue", help: "continue the newest session of this folder") resume_latest: bool,
     @cli.Command(short: "r", last_wins: true, value_name: "ID", help: "continue this session") resume: Option<str>,
@@ -57,6 +57,7 @@ priv fn run(args: Args) -> u8
     fails { Stop, SessionError, std.sys.IoError }
 {
     if args.prompt.is_none() && is_agents_command(args.message) { return run_agents(args.message, std.sys.Fs.resolve(".")?)? }
+    if args.prompt.is_none() && is_update_command(args.message) { return update()? }
     let settings = load_settings()?
     let works = args.prompt.is_none() && is_work_command(args.message)
     if works && on_windows() { fail Stop { why: "liner-code work runs on Mac and Linux only. On Windows, install Liner inside WSL and start the work there" } }
@@ -128,6 +129,7 @@ priv fn run(args: Args) -> u8
         .Err(e) => swarm.tell(Note.Trouble { text: e.why }),
     }
     if !chat {
+        prompt = expand(extras, prompt, folder)
         swarm.guard.attended = false
         swarm.say(prompt)
         return run_once(mut swarm, settings)?
