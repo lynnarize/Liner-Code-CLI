@@ -196,11 +196,7 @@ priv fn look_at(path: str) -> Found needs { std.sys.Fs } fails { std.sys.IoError
 }
 
 /// Tells one content from another.
-priv fn print_of(found: Found) -> str {
-    if !found.there { return "" }
-    let print = std.hash.blake3(found.bytes.view_of())
-    std.enc.hex_str(print[0..16])
-}
+priv fn print_of(found: Found) -> str { if found.there { print_of_bytes(found.bytes.view_of()) } else { "" } }
 
 /// Looks at a file that is about to change.
 pub fn Undo.before(u: Undo, path: str) -> Before needs { std.sys.Fs } {
@@ -420,16 +416,16 @@ pub fn Swarm.move_files(mut s: Swarm, back: bool, anyway: bool) -> str needs { s
     moved.text(s.folder)
 }
 
-/// Writes or edits a file, and keeps what it was.
-pub fn Swarm.change_file(mut s: Swarm, folder: str, tool: Tool) -> ToolResult needs { std.sys.Host, std.os.Libc } {
+/// Writes or edits a file for agent `i`, and keeps what it was.
+pub fn Swarm.change_file(mut s: Swarm, i: u64, folder: str, tool: Tool) -> ToolResult needs { std.sys.Host, std.os.Libc } {
     let path = match tool {
         Tool.Write { path, .. } | Tool.Edit { path, .. } => within(folder, path),
         _ => return failed("this changes no file"),
     }
     let before = if s.can_undo { s.undo.before(path) } else { Before {} }
     let result = match tool {
-        Tool.Write { path: to, content } => write_file(mut s.disk, folder, to, content),
-        Tool.Edit { path: to, changes } => edit_file(mut s.disk, folder, to, changes),
+        Tool.Write { path: to, content } => write_file(mut s.disk, mut s.agents[i].seen, folder, to, content),
+        Tool.Edit { path: to, changes } => edit_file(mut s.disk, mut s.agents[i].seen, folder, to, changes),
         _ => failed("this changes no file"),
     }
     if s.can_undo && !result.error { s.undo.after(path, before) }

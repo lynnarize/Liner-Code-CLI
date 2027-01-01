@@ -354,7 +354,7 @@ pub fn Swarm.make_copies(mut s: Swarm, agents: Vec<u64>, checks: Vec<str>) {
 /// An agent has said its last words. Whether they hold is for its check to say.
 pub fn Swarm.try_out(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
     s.agents[i].tries = 0
-    let words = s.agents[i].reply.text.clone()
+    let words = s.agents[i].take_words()
     let attempt = s.trial.attempts.lookup(i) ?? Attempt { check: "" }
     if !attempt.check.is_empty() && words.trim().starts_with(CHECK_IS_WRONG) {
         s.settle(i, State.Failed, words)
@@ -473,7 +473,7 @@ priv fn Swarm.on_tree(mut s: Swarm, step: Stage, code: u64, text: str) needs { s
 /// The main agent has said its last words. It goes on if its agents still work, or if the check fails.
 pub fn Swarm.lead_ended(mut s: Swarm) needs { std.sys.Host } {
     s.agents[LEAD].tries = 0
-    s.trial.words = s.agents[LEAD].reply.text.clone()
+    s.trial.words = s.agents[LEAD].take_words()
     s.trial.rests = true
     s.agents[LEAD].activity = "waiting for agents"
     s.wake_lead()

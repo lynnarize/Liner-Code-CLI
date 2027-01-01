@@ -25,3 +25,23 @@ test "a quick command is looked at often, and a slow one seldom" {
     assert pause_after(100_000_000) == 5_000_000
     assert pause_after(60_000_000_000) == 50_000_000
 }
+
+@target(os: "linux", os: "macos")
+test "all of a long output is in a file that only the user can read" {
+    provide { std.sys.Host } {
+        let home = "/tmp/liner-outputs-${std.sys.Clock.now()}"
+        let job = Job.new(0, 0, "/", "true")
+        job.outputs = "$home/one"
+        let whole = ""
+        for i in 0..30_000 {
+            let line = std.bytes.of_str("line $i\n")
+            whole.push("line $i\n")
+            job.hear(line.view_of())
+        }
+        let text = job.text()
+        assert text.contains("bytes from the middle. All of it is in $home/one/")
+        assert (std.sys.Fs.read_text(job.file) ?? "") == whole
+        assert (try std.sys.Fs.stat(job.file)) is .Ok(stat) && stat.mode & 511 == 384
+        let _ = try std.sys.Fs.remove_tree(home)
+    }
+}

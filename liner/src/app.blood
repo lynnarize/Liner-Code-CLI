@@ -308,7 +308,7 @@ priv fn App.answer_plan(mut a: App, mut s: Swarm, value: str) needs { std.sys.Ho
 }
 
 /// Turns plan mode on or off.
-priv fn App.set_plan(mut a: App, mut s: Swarm, on: bool) needs { std.sys.Host, std.os.Libc } {
+priv fn App.set_plan(mut a: App, mut s: Swarm, on: bool) needs { std.sys.Host, std.os.Libc, tls.Tls } {
     a.plan_from_ns = 0
     s.guard.plan = on
     if !on { s.release_allowed() }
@@ -1176,7 +1176,8 @@ priv fn App.export(mut a: App, s: Swarm, path: str) needs { std.sys.Host, std.os
         },
     }
     let disk = Disk {}
-    let written = write_file(mut disk, s.folder, to, as_markdown(saved.shown))
+    let seen = Seen {}
+    let written = write_file(mut disk, mut seen, s.folder, to, as_markdown(saved.shown))
     a.transcript.add(if written.error { Kind.Trouble } else { Kind.Info }, if written.error { written.text.clone() } else { "Saved this conversation in $to." })
 }
 

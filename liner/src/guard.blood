@@ -33,6 +33,8 @@ pub struct Guard {
     pub plan: bool = false,
     /// Whether somebody is there to ask.
     pub attended: bool = true,
+    /// Where Liner keeps the long outputs of this conversation's commands, which its agents may read, or empty.
+    pub outputs: str = "",
     /// The working folder, with every link resolved.
     priv folder: str,
     /// Programs whose plain commands the person has allowed.
@@ -67,7 +69,7 @@ pub fn Guard.allows(g: Guard, tool: Tool) -> bool needs { std.sys.Fs } {
     if g.rule == Rule.Each {
         return match tool {
             Tool.Bash { .. } | Tool.Write { .. } | Tool.Edit { .. } => false,
-            Tool.Read { path, .. } | Tool.Search { path, .. } => is_inside(g.folder, within(g.folder, path)) && !is_secret(std.sys.Fs.resolve(within(g.folder, path)) ?? path) && !is_secret(path),
+            Tool.Read { path, .. } | Tool.Search { path, .. } => is_inside(g.outputs, within(g.folder, path)) || is_inside(g.folder, within(g.folder, path)) && !is_secret(std.sys.Fs.resolve(within(g.folder, path)) ?? path) && !is_secret(path),
             Tool.Remote { tool, .. } => tool.trusted,
             Tool.Fetch { url, .. } => g.sites.contains(site_of(url)),
             _ => true,

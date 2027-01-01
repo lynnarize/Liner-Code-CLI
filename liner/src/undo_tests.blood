@@ -2,8 +2,9 @@ namespace liner
 
 priv fn agent_writes(mut u: Undo, folder: str, name: str, text: str) needs { std.sys.Host, std.os.Libc } {
     let disk = Disk {}
+    let seen = Seen {}
     let before = u.before("$folder/$name")
-    assert !write_file(mut disk, folder, name, text).error
+    assert !write_file(mut disk, mut seen, folder, name, text).error
     u.after("$folder/$name", before)
 }
 
