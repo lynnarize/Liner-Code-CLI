@@ -102,9 +102,6 @@ jobs:
           "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
       - name: Build and pack
         run: ./package.sh
-      - name: TEMPORARY look
-        timeout-minutes: 3
-        run: node bench/look.mjs
       # Each of these runs even if one before it failed.
       - name: Unit tests
         if: ${{ !cancelled() }}
