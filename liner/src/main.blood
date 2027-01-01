@@ -113,6 +113,11 @@ priv fn run(args: Args) -> u8
         if args.model is .Some(model) { if model != swarm.lead_model() { swarm.set_lead_model(model) } }
         if args.effort is .Some(effort) { if effort != swarm.effort() { swarm.set_effort(effort) } }
     }
+    let servers: Result<Vec<KnownServer>, Stop> = try load_servers(folder)
+    match servers {
+        .Ok(known) => swarm.use_servers(known),
+        .Err(e) => swarm.tell(Note.Trouble { text: e.why }),
+    }
     if !chat {
         swarm.guard.attended = false
         swarm.say(prompt)

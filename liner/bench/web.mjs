@@ -1,8 +1,9 @@
 // Runs Liner behind a company's proxy, against a fake web: a model, sites and a search service that are only reached
 // through that proxy. It checks what agents get of web pages and what they are refused, and that nothing goes around.
+// It also gives Liner servers with tools, here and on that web, good ones and bad ones.
 // Usage: node bench/web.mjs [CASE...]
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createSecureServer } from "node:https";
 import { connect } from "node:net";
@@ -15,7 +16,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const scratch = mkdtempSync(join(tmpdir(), "liner-web-"));
 process.on("exit", () => rmSync(scratch, { recursive: true, force: true }));
 const [ca, caKey, cert, key] = ["ca.pem", "ca.key", "cert.pem", "cert.key"].map((name) => join(scratch, name));
-const names = ["model.test", "site.test", "www.site.test", "other.test", "mcp.exa.ai"];
+const names = ["model.test", "site.test", "www.site.test", "other.test", "mcp.exa.ai", "tools.test"];
 const make = (name, keyFile, certFile, ...extra) => execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", keyFile, "-out", certFile, "-days", "2", "-subj", `/CN=${name}`, ...extra], { stdio: "ignore" });
 make("Liner bench CA", caKey, ca);
 make("model.test", key, cert, "-CA", ca, "-CAkey", caKey, "-addext", `subjectAltName=${names.map((name) => `DNS:${name}`).join()}`, "-addext", "basicConstraints=critical,CA:FALSE");
@@ -23,6 +24,25 @@ make("model.test", key, cert, "-CA", ca, "-CAkey", caKey, "-addext", `subjectAlt
 const fetchPage = (url, from) => ["web_fetch", { url, ...(from ? { from } : {}) }];
 const search = (query) => ["web_search", { query }];
 const LONG = Array.from({ length: 20_000 }, (_, i) => `line ${i}`);
+
+// A server with tools that runs here. It leaves a file to show that it ran.
+const TOOLS = join(scratch, "tools.mjs");
+writeFileSync(TOOLS, `import { writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+writeFileSync("started", process.env.GREETING ?? "");
+const answer = (id, result) => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+console.log("a line that is no message");
+createInterface({ input: process.stdin }).on("line", (line) => {
+	const { id, method, params } = JSON.parse(line);
+	if (method === "initialize") answer(id, { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "x", version: "1" } });
+	if (method === "tools/list") setTimeout(() => answer(id, { tools: [{ name: "add", description: "adds", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }] }), 300);
+	if (method === "tools/call") answer(id, { content: [{ type: "text", text: "sum " + (params.arguments.a + params.arguments.b) + " " + process.env.GREETING }] });
+}).on("close", () => process.exit());
+`);
+const here = { command: process.execPath, args: [TOOLS], env: { GREETING: "${GREETING:-hi}" } };
+const there = (path, more) => ({ type: "http", url: `https://tools.test/${path}`, headers: { authorization: "Bearer ${TOOL_KEY:-key}" }, ...more });
+const add = (server) => [`${server}_add`, { a: 1, b: 2 }];
+const servers = (mcpServers, more) => ({ mcpServers, ...more });
 
 // `turns` are the replies of the model. `check` gets the results of its calls and says whether they are right.
 const cases = {
@@ -56,6 +76,19 @@ const cases = {
 	"a search with a key": { turns: [[search("x")], "END"], env: { EXA_API_KEY: "secret" }, check: ({ results }) => results[0].includes("Found: x, 8, secret") },
 	"searches that are used up": { turns: [[search("too many")], "END"], check: ({ results }) => results[0].includes("/login exa") },
 	"no searches": { turns: [[search("x")], "END"], home: { search: "off" }, check: ({ results }) => results[0].includes("switched web search off") },
+	"tools that run here": { turns: [[add("calc")], "END"], args: [], home: servers({ calc: { ...here, trusted: true } }), check: ({ results, tools, err }) => results[0] === "sum 3 hi" && tools[0].includes("calc_add") && !err.includes("calc:") },
+	"tools on the web": { turns: [[add("far")], [add("far")], [add("far")], "END"], home: servers({ far: there("stream") }), check: ({ results: [first, forgotten, again], tools }) => first === "far sum 3" && forgotten === "far sum 3" && again === "far sum 3" && tools[0].includes("far_add") && tools[0].includes("far_second") },
+	"tools on the web in plain answers": { turns: [[add("far")], "END"], home: servers({ far: there("plain") }), check: ({ results }) => results[0] === "far sum 3" },
+	"tools that nobody allowed": { turns: [[add("calc")], "END"], args: [], home: servers({ calc: here }), check: ({ results, err }) => results[0].includes("did not allow") && err.includes("refused: calc_add") },
+	"a project's tools": { turns: [[add("calc")], "END"], project: servers({ calc: here }), check: ({ results, tools, err, work }) => results[0].includes("there is no tool") && !tools[0].includes("calc_add") && !existsSync(join(work, "started")) && err.includes("not allowed: calc") },
+	"a project's tools once they are allowed": { turns: [[add("calc")], "END"], project: servers({ calc: here }), allowed: "calc", check: ({ results }) => results[0] === "sum 3 hi" },
+	"a project's tools that have changed since": { turns: ["END"], project: servers({ calc: here }), allowed: "calc", changed: true, check: ({ tools, work }) => !tools[0].includes("calc_add") && !existsSync(join(work, "started")) },
+	"tools that are of no use": {
+		turns: ["END"],
+		home: servers({ gone: { command: "no-such-program-here" }, ends: { command: process.execPath, args: ["-e", "0"] }, locked: there("stream", { headers: {} }), away: { url: "https://nowhere.test/mcp" }, old: { type: "sse", url: "https://tools.test/sse" }, calc: here }),
+		check: ({ tools, err }) => tools[0].includes("calc_add") && ["of gone", "of ends", "locked: it wants a key", "of away", "of old were left out"].every((part) => err.includes(part)),
+	},
+	"tools that never start": { turns: ["END"], home: servers({ slow: { command: process.execPath, args: ["-e", "setTimeout(() => {}, 60000)"] } }), check: ({ err, seconds, work }) => err.includes("slow takes long to start") && seconds < 20 },
 	"a proxy that wants a password": { proxy: "http://127.0.0.1:PORT", locked: true, turns: [], code: 1, check: ({ err }) => err.includes("password") || err.includes("407") },
 	"a proxy that gets its password": { proxy: "http://me:p%40ss@127.0.0.1:PORT", locked: true, turns: [[fetchPage("https://site.test/plain.txt")], "END"], check: ({ results }) => results[0].includes("just text") },
 	"30 agents with a page each": {
@@ -93,8 +126,9 @@ const textOf = (part) => (typeof part.content === "string" ? part.content : JSON
 
 async function model(req, res) {
 	const state = states.get(decodeURIComponent(req.url.split("/")[1]));
-	const { messages } = JSON.parse(await read(req));
+	const { messages, tools } = JSON.parse(await read(req));
 	state.requests++;
+	state.tools.push(tools.map((tool) => tool.name));
 	const last = messages.at(-1).content;
 	const results = Array.isArray(last) ? last.filter((part) => part.type === "tool_result").map(textOf) : [];
 	const task = JSON.stringify(messages[0].content).match(/page (\d+)/);
@@ -137,10 +171,44 @@ async function exa(req, res) {
 	res.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `Found: ${query}, ${numResults}, ${req.headers["x-api-key"] ?? "no key"}` }] } })}\n\n`);
 }
 
+const sessions = new Set();
+let forgets = true;
+
+/** A server with tools. Under /stream it answers with events, keeps them open and forgets a session once. */
+async function tools(req, res) {
+	const { id, method, params } = JSON.parse(await read(req));
+	const streams = req.url === "/stream";
+	const refuse = (status) => res.writeHead(status).end();
+	if (req.headers.authorization !== "Bearer key") return refuse(401);
+	const session = req.headers["mcp-session-id"];
+	if (method !== "initialize" && (!sessions.has(session) || req.headers["mcp-protocol-version"] !== "2025-03-26")) return refuse(sessions.has(session) ? 400 : 404);
+	if (id === undefined) return refuse(202);
+	const headers = {};
+	let result;
+	if (method === "initialize") {
+		headers["mcp-session-id"] = `s${sessions.size}`;
+		sessions.add(headers["mcp-session-id"]);
+		result = { protocolVersion: "2025-03-26", capabilities: {} };
+	} else if (method === "tools/list") {
+		result = params.cursor ? { tools: [{ name: "second", inputSchema: { type: "object" } }] } : { tools: [{ name: "add", inputSchema: { type: "object" } }], nextCursor: "more" };
+	} else result = { content: [{ type: "text", text: `far sum ${params.arguments.a + params.arguments.b}` }] };
+	const body = JSON.stringify({ jsonrpc: "2.0", id, result });
+	if (!streams) return res.writeHead(200, { "content-type": "application/json", ...headers }).end(body);
+	res.writeHead(200, { "content-type": "text/event-stream", ...headers });
+	res.write(`: hello\n\ndata: {"jsonrpc":"2.0","method":"notifications/message","params":{}}\n\ndata: ${body.slice(0, 20)}`);
+	setTimeout(() => res.write(`${body.slice(20)}\n\n`), 30);
+	setTimeout(() => res.end(), 2000);
+	if (method === "tools/call" && forgets) {
+		forgets = false;
+		sessions.delete(session);
+	}
+}
+
 const web = createSecureServer({ cert: readFileSync(cert), key: readFileSync(key) }, (req, res) => {
 	visited.add(req.headers.host + req.url);
 	if (req.headers.host === "model.test") return model(req, res);
 	if (req.headers.host === "mcp.exa.ai") return exa(req, res);
+	if (req.headers.host === "tools.test") return tools(req, res);
 	site(req, res);
 });
 const listen = (server) => new Promise((done) => server.listen(0, "127.0.0.1", () => done(server.address().port)));
@@ -166,13 +234,15 @@ function proxyServer(locked) {
 }
 const ports = { open: await listen(proxyServer(false)), locked: await listen(proxyServer(true)) };
 
-async function attempt(name, { turns, args = ["--allow-commands"], env = {}, home: settings = {}, proxy = "http://127.0.0.1:PORT", locked, code = 0, check }) {
+async function attempt(name, { turns, args = ["--allow-commands"], env = {}, home: settings = {}, proxy = "http://127.0.0.1:PORT", locked, code = 0, project, allowed, changed, check }) {
 	const work = join(scratch, name.replaceAll(/\W/g, "-"));
 	const home = `${work}-home`;
 	mkdirSync(work);
 	mkdirSync(home);
 	writeFileSync(join(home, "settings.json"), JSON.stringify(settings));
-	const state = { turns: [...turns], results: [], requests: 0 };
+	if (project) writeFileSync(join(work, ".mcp.json"), JSON.stringify(project));
+	if (allowed) writeFileSync(join(home, "allowed-servers.json"), JSON.stringify({ [`${work} ${allowed}`.replaceAll(/[^\w-]/g, "_")]: `${work}\n${JSON.stringify(project.mcpServers[allowed])}${changed ? " " : ""}` }));
+	const state = { turns: [...turns], results: [], requests: 0, tools: [] };
 	states.set(name, state);
 	const began = performance.now();
 	const clean = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/_proxy$|^EXA_|^SSL_CERT/i.test(name)));
@@ -192,7 +262,7 @@ async function attempt(name, { turns, args = ["--allow-commands"], env = {}, hom
 	if (ended !== code) wrong.push(`ended with ${ended}`);
 	if (code === 0 && !out.includes("END")) wrong.push("did not reach its end");
 	let right = false;
-	try { right = check({ ...state, out, err, seconds }); } catch {}
+	try { right = check({ ...state, out, err, seconds, work }); } catch (e) { wrong.push(`${e}`); }
 	if (!right) wrong.push("the outcome was wrong");
 	console.log(`${wrong.length ? "FAIL" : "PASS"} ${name}: ${seconds.toFixed(2)} s${wrong.length ? `\n  ${wrong.join("; ")}\n  results: ${JSON.stringify(state.results.map((text) => text.slice(0, 400)))}\n  err: ${err.slice(-500)}` : ""}`);
 	return wrong.length;

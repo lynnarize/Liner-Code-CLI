@@ -120,6 +120,7 @@ priv fn Swarm.answer_later(mut s: Swarm, agent: u64, call: u64, move result: Too
 
 /// Sends what waits to be sent, and gives agents what has come.
 pub fn Swarm.visit(mut s: Swarm) needs { std.sys.Host, tls.Tls, std.sys.Threads } {
+    for post in s.mcp.take_posts() { s.waiting_visits.push(Visit { errand: Errand.Server { server: post.server, id: post.id }, url: post.url.clone(), body: post.body.clone(), headers: post.headers.clone(), outside: false }) }
     while s.waiting_visits.len() > 0 {
         let visit = s.waiting_visits.remove(0) catch { NotFound { .. } => return }
         s.start_visit(visit)

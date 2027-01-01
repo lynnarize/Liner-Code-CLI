@@ -1,11 +1,16 @@
 /// Tools of other programs, over the Model Context Protocol: each server is a command that speaks JSON-RPC, one message
-/// per line, on its standard input and output. The app that drives Liner can also be one itself, over the pipe that they
+/// per line, on its standard input and output, or a web address that takes the same messages. The app that drives Liner can also be one itself, over the pipe that they
 /// already share, so that no process has to run for its tools.
 namespace liner
 
 priv const PROTOCOL: str = "2025-06-18"
-/// How long servers may take to say which tools they have.
-priv const START_NS: u64 = 20_000_000_000
+/// How long servers may take to say which tools they have. The first start of one from `npx` also downloads it.
+pub const START_NS: u64 = 20_000_000_000
+pub const LONG_START_NS: u64 = 90_000_000_000
+/// How long a call may take.
+priv const LONGEST_CALL_NS: u64 = 600_000_000_000
+/// Stands for the message that tells a server on the web that it was understood.
+priv const UNDERSTOOD: u64 = std.u64.MAX
 priv const LONGEST_NAME: u64 = 128
 
 pub struct ServerSpec {
@@ -19,6 +24,30 @@ pub struct ServerSpec {
     pub trusted: bool,
     /// A tool of it that Liner has itself, or empty. It is not offered.
     pub replaced: str,
+    /// Its address, if it is on the web, and what every request to it says.
+    pub url: str = "",
+    pub headers: Vec<(str, str)> = [],
+}
+
+/// A message for a server on the web.
+pub struct Post {
+    pub server: u64,
+    /// What its answer will name, or 0.
+    pub id: u64,
+    pub url: str,
+    pub body: str,
+    pub headers: Vec<(str, str)>,
+}
+
+/// What came of such a message.
+priv struct News {
+    server: u64,
+    id: u64,
+    /// A message of the server, or empty once it has said all.
+    message: str,
+    /// Why it has not, or empty, with the status of its answer if there was one.
+    why: str = "",
+    status: u16 = 0,
 }
 
 @derive(Copy, Eq)
@@ -35,6 +64,14 @@ priv struct Server {
     asked: u64 = 0,
     /// The start of a line whose end has not arrived.
     line: std.bytes.Bytes = std.bytes.Bytes.new(),
+    started_ns: u64 = 0,
+    url: str = "",
+    headers: Vec<(str, str)> = [],
+    /// What a server on the web calls this conversation, and the version of the protocol that it speaks.
+    session: str = "",
+    version: str = PROTOCOL,
+    /// Why it is gone, for the person.
+    why: str = "",
 }
 
 pub struct RemoteTool {
@@ -42,16 +79,22 @@ pub struct RemoteTool {
     /// What the server calls it.
     name: str,
     trusted: bool,
+    /// Whether its server says that it changes nothing.
+    pub only_looks: bool,
     /// What the model sees.
     spec: ToolSpec,
 }
 
-@derive(Copy)
 priv struct RemoteCall {
+    /// 0 while it waits for its server to be ready.
     id: u64,
     server: u64,
     agent: u64,
     call: u64,
+    since_ns: u64,
+    /// What a server on the web was asked, in case it has to be asked again.
+    params: str = "",
+    repeated: bool = false,
 }
 
 pub linear struct Connections {
@@ -68,52 +111,87 @@ pub linear struct Connections {
     priv tools: Vec<RemoteTool>,
     priv calls: Vec<RemoteCall>,
     priv last_id: u64,
-    priv opened_ns: u64,
+    /// How long servers may take to start.
+    pub patience_ns: u64,
+    /// Messages for servers on the web, and what came of them.
+    priv posts: Vec<Post>,
+    priv news: Vec<News>,
 }
 
 /// Starts every server in `folder`. Their tools are known once `is_settled`.
 pub fn Connections.open(specs: Vec<ServerSpec>, folder: str) -> Connections needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let c = Connections {
-        troubles: [], replaces: false, to_app: [], from_app: [], servers: [], children: Vec.new_linear<Option<std.sys.IoChild>>(), tools: [], calls: [], last_id: 0, opened_ns: std.sys.Clock.now(),
+        troubles: [], replaces: false, to_app: [], from_app: [], servers: [], children: Vec.new_linear<Option<std.sys.IoChild>>(), tools: [], calls: [], last_id: 0, patience_ns: START_NS, posts: [], news: [],
     }
-    for spec in specs {
-        let at = c.servers.len()
-        let piped = spec.command.is_empty()
-        c.servers.push(Server { name: spec.name.clone(), trusted: spec.trusted, piped, replaced: spec.replaced.clone() })
-        if piped {
-            c.children.push_linear(.None)
-            c.greet(at)
-            continue
-        }
-        let options = std.sys.SpawnOptions.piped()
-        options.stderr = std.sys.Stream.Null
-        let command = program_for(spec.command, spec.args) catch { Stop { why } => {
-            c.children.push_linear(.None)
-            c.servers[at].phase = Phase.Gone
-            c.troubles.push("could not start the tools of ${spec.name}: $why")
-            continue
-        } }
-        command.cwd = folder.clone()
-        let env: Vec<str> = []
-        for old in std.sys.Env.vars() {
-            let (name, value) = old
-            if !spec.env.any({ pair => pair.0 == name || (on_windows() && pair.0.eq_ignore_ascii_case(name)) }) { env.push("$name=$value") }
-        }
-        for (name, value) in spec.env { env.push("$name=$value") }
-        command.env = .Some(env)
-        match (try std.sys.spawn_io(command, options)) {
-            .Ok(child) => {
-                c.children.push_linear(.Some(move child))
-                c.greet(at)
-            },
-            .Err(e) => {
-                c.children.push_linear(.None)
-                c.servers[at].phase = Phase.Gone
-                c.troubles.push("could not start the tools of ${spec.name}: $e")
-            },
-        }
-    }
+    for spec in specs { c.add(spec, folder) }
     c
+}
+
+/// Starts one more server, or the one with the same name anew.
+pub fn Connections.add(mut c: Connections, spec: ServerSpec, folder: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    c.drop(spec.name)
+    let at = c.servers.len()
+    let piped = spec.command.is_empty() && spec.url.is_empty()
+    c.servers.push(Server { name: spec.name.clone(), trusted: spec.trusted, piped, replaced: spec.replaced.clone(), started_ns: std.sys.Clock.now(), url: spec.url.clone(), headers: spec.headers.clone() })
+    if piped || !spec.url.is_empty() {
+        c.children.push_linear(.None)
+        c.greet(at)
+        return
+    }
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = std.sys.Stream.Null
+    let command = program_for(spec.command, spec.args) catch { Stop { why } => {
+        c.children.push_linear(.None)
+        c.give_up(at, "could not start the tools of ${spec.name}: $why")
+        return
+    } }
+    command.cwd = folder.clone()
+    let env: Vec<str> = []
+    for old in std.sys.Env.vars() {
+        let (name, value) = old
+        if !spec.env.any({ pair => pair.0 == name || (on_windows() && pair.0.eq_ignore_ascii_case(name)) }) { env.push("$name=$value") }
+    }
+    for (name, value) in spec.env { env.push("$name=$value") }
+    command.env = .Some(env)
+    match (try std.sys.spawn_io(command, options)) {
+        .Ok(child) => {
+            c.children.push_linear(.Some(move child))
+            c.greet(at)
+        },
+        .Err(e) => {
+            c.children.push_linear(.None)
+            c.give_up(at, "could not start the tools of ${spec.name}: $e")
+        },
+    }
+}
+
+/// Ends the server with this name, if it runs.
+pub fn Connections.drop(mut c: Connections, name: str) needs { std.sys.Process } {
+    for at in 0..c.servers.len() {
+        if c.servers[at].name != name { continue }
+        if c.servers[at].phase != Phase.Gone { c.end(at) }
+        // Its place stays, since calls and tools go by it.
+        c.servers[at].name = ""
+        c.servers[at].why = ""
+    }
+}
+
+/// How the server with this name does, in a few words, or empty if it was not started.
+pub fn Connections.state_of(c: Connections, name: str) -> str needs { std.sys.Clock } {
+    for at in 0..c.servers.len() {
+        let s = c.servers[at]
+        if s.name != name { continue }
+        return match s.phase {
+            Phase.Ready => {
+                let n: u64 = 0
+                for t in c.tools { if t.server == at { n += 1 } }
+                if n == 1 { "1 tool" } else { "$n tools" }
+            },
+            Phase.Gone => s.why.clone(),
+            _ => if std.sys.Clock.now() - s.started_ns > c.patience_ns { "has not answered yet" } else { "starting" },
+        }
+    }
+    ""
 }
 
 priv fn Connections.greet(mut c: Connections, at: u64) needs { std.sys.Process } {
@@ -121,12 +199,57 @@ priv fn Connections.greet(mut c: Connections, at: u64) needs { std.sys.Process }
     c.servers[at].asked = id
 }
 
+/// What to send to servers on the web. `hear_from`, `ended` and `unreached` take what comes of it, for `collect` to read.
+pub fn Connections.take_posts(mut c: Connections) -> Vec<Post> { std.mem.replace<Vec<Post>>(mut c.posts, []) }
+
 /// A server on the web has given this conversation a name, which it wants to hear with every message.
-pub fn Connections.met(mut c: Connections, at: u64, session: str) { }
-/// Takes a message of a server on the web. `collect` reads it.
-pub fn Connections.hear_from(mut c: Connections, at: u64, message: str) { }
-pub fn Connections.ended(mut c: Connections, at: u64, id: u64) needs { std.sys.Process } { }
-pub fn Connections.unreached(mut c: Connections, at: u64, id: u64, status: u16, why: str) needs { std.sys.Process } { }
+pub fn Connections.met(mut c: Connections, at: u64, session: str) { c.servers[at].session = session.clone() }
+
+pub fn Connections.hear_from(mut c: Connections, at: u64, message: str) { c.news.push(News { server: at, id: 0, message: message.clone() }) }
+
+/// The answer to a message is over.
+pub fn Connections.ended(mut c: Connections, at: u64, id: u64) { c.news.push(News { server: at, id, message: "" }) }
+
+pub fn Connections.unreached(mut c: Connections, at: u64, id: u64, status: u16, why: str) { c.news.push(News { server: at, id, message: "", why: why.clone(), status }) }
+
+/// Goes on after one answer on the web.
+priv fn Connections.on_news(mut c: Connections, n: News, mut done: Vec<Finished>) needs { std.sys.Process, std.sys.Clock } {
+    let at = n.server
+    if c.servers[at].phase == Phase.Gone { return }
+    if !n.message.is_empty() {
+        let _ = try c.on_message(at, n.message, mut done)
+        return
+    }
+    if n.id == UNDERSTOOD {
+        c.servers[at].asked = c.request(at, "tools/list", "{}")
+        return
+    }
+    if n.id == 0 { return }
+    let why = if n.why.is_empty() { "it gave no answer" } else { n.why.clone() }
+    if n.id == c.servers[at].asked && c.servers[at].phase != Phase.Ready {
+        c.end(at)
+        c.give_up(at, "could not reach the tools of ${c.servers[at].name}: ${if n.status == 401 || n.status == 403 { "it wants a key. Give it one under \"headers\", next to its url" } else { why }}")
+        return
+    }
+    let found: Option<RemoteCall> = .None
+    for call in c.calls { if call.id == n.id { found = .Some(call.clone()) } }
+    let .Some(call) = found else { return }
+    c.calls.retain { other => other.id != n.id }
+    if n.status == 404 && !call.repeated {
+        // It has forgotten this conversation and done nothing, so it is greeted and asked again.
+        if c.servers[at].phase == Phase.Ready {
+            c.servers[at].session = ""
+            c.servers[at].phase = Phase.Greeting
+            c.servers[at].started_ns = std.sys.Clock.now()
+            c.greet(at)
+        }
+        call.id = 0
+        call.repeated = true
+        c.calls.push(call)
+        return
+    }
+    done.push(finished(call, failed("${c.servers[at].name}: $why")))
+}
 
 /// Takes a message of the app's own tools. `collect` reads it.
 pub fn Connections.hear(mut c: Connections, message: str) {
@@ -135,8 +258,15 @@ pub fn Connections.hear(mut c: Connections, message: str) {
 
 /// Whether every server has listed its tools, or has had its time.
 pub fn Connections.is_settled(c: Connections) -> bool needs { std.sys.Clock } {
-    if !c.servers.any({ s => s.phase == Phase.Greeting || s.phase == Phase.Listing }) { return true }
-    std.sys.Clock.now() - c.opened_ns > START_NS
+    let now = std.sys.Clock.now()
+    !c.servers.any({ s => (s.phase == Phase.Greeting || s.phase == Phase.Listing) && now - s.started_ns <= c.patience_ns })
+}
+
+/// The servers that have not listed their tools yet.
+pub fn Connections.starting(c: Connections) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in c.servers { if s.phase == Phase.Greeting || s.phase == Phase.Listing { out.push(s.name.clone()) } }
+    out
 }
 
 /// Whether something may arrive that somebody waits for.
@@ -155,8 +285,17 @@ pub fn Connections.tool_named(c: Connections, name: str) -> Option<RemoteTool> {
     .None
 }
 
-/// Writes one message. A server that can't take it is over.
-priv fn Connections.send(mut c: Connections, at: u64, message: str) needs { std.sys.Process } {
+/// Writes one message. A server that can't take it is over. `id` is what its answer will name, or 0.
+priv fn Connections.send(mut c: Connections, at: u64, message: str, id: u64 = 0) needs { std.sys.Process } {
+    if !c.servers[at].url.is_empty() {
+        let s = c.servers[at].clone()
+        let headers = s.headers.clone()
+        headers.push(("accept", "application/json, text/event-stream"))
+        if s.phase != Phase.Greeting { headers.push(("mcp-protocol-version", s.version)) }
+        if !s.session.is_empty() { headers.push(("mcp-session-id", s.session)) }
+        c.posts.push(Post { server: at, id, url: s.url, body: message.clone(), headers })
+        return
+    }
     if c.servers[at].piped {
         c.to_app.push(message.clone())
         return
@@ -171,30 +310,51 @@ priv fn Connections.send(mut c: Connections, at: u64, message: str) needs { std.
 priv fn Connections.request(mut c: Connections, at: u64, method: str, params: str) -> u64 needs { std.sys.Process } {
     c.last_id += 1
     let id = c.last_id
-    c.send(at, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}")
+    c.send(at, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}", id)
     id
 }
 
-/// Ends a server and forgets its tools.
+/// Ends a server that has failed.
 priv fn Connections.lose(mut c: Connections, at: u64) needs { std.sys.Process } {
+    let started = c.servers[at].phase == Phase.Ready
+    c.end(at)
+    c.give_up(at, if started || c.servers[at].piped { "the tools of ${c.servers[at].name} stopped working" } else { "the tools of ${c.servers[at].name} did not start: it ended or refused before it had listed them" })
+}
+
+/// Says why a server is of no use.
+priv fn Connections.give_up(mut c: Connections, at: u64, why: str) {
     c.servers[at].phase = Phase.Gone
-    c.troubles.push("the tools of ${c.servers[at].name} stopped working")
+    c.servers[at].why = why.clone()
+    c.troubles.push(why.clone())
+}
+
+/// Ends a server and forgets its tools.
+priv fn Connections.end(mut c: Connections, at: u64) needs { std.sys.Process } {
+    c.servers[at].phase = Phase.Gone
     c.tools.retain { t => t.server != at }
     let held = std.mem.replace<Option<std.sys.IoChild>>(mut c.children[at], .None)
     if move held is .Some(child) { child.abort() }
 }
 
 /// Calls a tool. The result comes from `collect`.
-pub fn Connections.call(mut c: Connections, agent: u64, call: u64, tool: RemoteTool, input: str) needs { std.sys.Process } {
-    let id = c.request(tool.server, "tools/call", "{\"name\":${quoted(tool.name)},\"arguments\":$input}")
-    c.calls.push(RemoteCall { id, server: tool.server, agent, call })
+pub fn Connections.call(mut c: Connections, agent: u64, call: u64, tool: RemoteTool, input: str) needs { std.sys.Process, std.sys.Clock } {
+    let params = "{\"name\":${quoted(tool.name)},\"arguments\":$input}"
+    let on_web = !c.servers[tool.server].url.is_empty()
+    let id = if on_web && c.servers[tool.server].phase != Phase.Ready { 0 } else { c.request(tool.server, "tools/call", params) }
+    c.calls.push(RemoteCall { id, server: tool.server, agent, call, since_ns: std.sys.Clock.now(), params: if on_web { params } else { "" } })
+}
+
+/// Sends what waited for a server to be ready.
+priv fn Connections.send_waiting(mut c: Connections, at: u64) needs { std.sys.Process } {
+    for i in 0..c.calls.len() { if c.calls[i].server == at && c.calls[i].id == 0 { c.calls[i].id = c.request(at, "tools/call", c.calls[i].params.clone()) } }
 }
 
 /// Reads what servers have sent and returns the calls that ended, without waiting.
-pub fn Connections.collect(mut c: Connections) -> Vec<Finished> needs { std.sys.Process } {
+pub fn Connections.collect(mut c: Connections) -> Vec<Finished> needs { std.sys.Process, std.sys.Clock } {
     let done: Vec<Finished> = []
+    for n in std.mem.replace<Vec<News>>(mut c.news, []) { c.on_news(n, mut done) }
     for at in 0..c.servers.len() {
-        if c.servers[at].phase == Phase.Gone { continue }
+        if c.servers[at].phase == Phase.Gone || !c.servers[at].url.is_empty() { continue }
         let (lines, ended) = c.read(at)
         for line in lines {
             // Programs that print something else on standard output are common enough to put up with.
@@ -205,8 +365,15 @@ pub fn Connections.collect(mut c: Connections) -> Vec<Finished> needs { std.sys.
     let gone: Vec<RemoteCall> = []
     for call in c.calls { if c.servers[call.server].phase == Phase.Gone { gone.push(call.clone()) } }
     for call in gone {
-        c.calls.retain { other => other.id != call.id }
+        c.calls.retain { other => other.agent != call.agent || other.call != call.call }
         done.push(finished(call, failed("${c.servers[call.server].name} stopped working")))
+    }
+    let now = std.sys.Clock.now()
+    let late: Vec<RemoteCall> = []
+    for call in c.calls { if now - call.since_ns > LONGEST_CALL_NS { late.push(call.clone()) } }
+    for call in late {
+        c.calls.retain { other => other.agent != call.agent || other.call != call.call }
+        done.push(finished(call, failed("${c.servers[call.server].name} did not answer within ${LONGEST_CALL_NS / 1_000_000_000} seconds")))
     }
     done
 }
@@ -265,8 +432,14 @@ priv fn Connections.on_message(mut c: Connections, at: u64, line: str, mut done:
             return
         }
         if c.servers[at].phase == Phase.Greeting {
-            c.send(at, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+            c.servers[at].version = root.field("result")?.str_or("protocolVersion", PROTOCOL)?
             c.servers[at].phase = Phase.Listing
+            c.send(at, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", UNDERSTOOD)
+            if !c.servers[at].url.is_empty() {
+                // Requests on the web can overtake each other, so the next one waits until this one has arrived.
+                c.servers[at].asked = 0
+                return
+            }
             c.servers[at].asked = c.request(at, "tools/list", "{}")
             return
         }
@@ -308,11 +481,13 @@ priv fn Connections.add_tools(mut c: Connections, at: u64, result: std.json.Curs
         if c.tools.any({ t => t.spec.name == title }) { continue }
         let schema = if tool.opt_field("inputSchema")? is .Some(found) { std.bytes.to_str(found.raw()?) ?? "" } else { "" }
         if schema.is_empty() { schema = "{\"type\":\"object\"}" }
-        c.tools.push(RemoteTool { server: at, name, trusted: c.servers[at].trusted, spec: ToolSpec { name: title, description: tool.str_or("description", "")?, schema } })
+        let only_looks = if tool.opt_field("annotations")? is .Some(hints) { hints.bool_or("readOnlyHint", false)? } else { false }
+        c.tools.push(RemoteTool { server: at, name, trusted: c.servers[at].trusted, only_looks, spec: ToolSpec { name: title, description: tool.str_or("description", "")?, schema } })
     }
     let next = result.str_or("nextCursor", "")?
     if next.is_empty() {
         c.servers[at].phase = Phase.Ready
+        c.send_waiting(at)
     } else { c.servers[at].asked = c.request(at, "tools/list", "{\"cursor\":${quoted(next)}}") }
 }
 

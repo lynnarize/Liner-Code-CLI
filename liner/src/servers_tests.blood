@@ -1,0 +1,35 @@
+namespace liner
+
+test "servers are read as other agents write them" {
+    provide { std.sys.Host } {
+        let all = servers_from("""
+{"mcpServers": {
+  "docs": {"command": "npx", "args": ["-y", "docs"], "env": {"A": "$${LINER_NO_SUCH:-b}"}, "trusted": true},
+  "web": {"type": "http", "url": "https://example.com/mcp", "headers": {"x": "y"}, "off": true},
+  "plain": {"url": "http://example.com/mcp"}, "here": {"url": "http://localhost:3000/mcp"}, "old": {"type": "sse", "url": "https://a.b/sse"},
+  "blank": {"command": "x", "args": ["$${LINER_NO_SUCH}"]}, "none": {}
+}}
+""", false)?
+        assert all.len() == 7
+        assert all[0].spec.command == "npx" && all[0].spec.args == ["-y", "docs"] && all[0].spec.env[0].1 == "b" && all[0].spec.trusted && all[0].on && all[0].trouble.is_empty()
+        assert all[1].spec.url == "https://example.com/mcp" && all[1].spec.command.is_empty() && !all[1].on && all[1].spec.headers[0].0 == "x"
+        assert all[2].trouble.contains("https://") && all[3].trouble.is_empty() && all[4].trouble.contains("sse") && all[5].trouble.contains("LINER_NO_SUCH") && all[6].trouble.contains("no command")
+        // A project can't switch its servers on, or trust them for the person.
+        let theirs = servers_from("{\"mcpServers\":{\"a\":{\"command\":\"x\",\"trusted\":true}}}", true)?
+        assert !theirs[0].on && !theirs[0].spec.trusted
+    }
+}
+
+test "a server is added as a command or as an address" {
+    assert definition_of("npx -y 'a b'")? == "{\"command\":\"npx\",\"args\":[\"-y\",\"a b\"]}"
+    assert definition_of("KEY=a=b npx x")? == "{\"command\":\"npx\",\"args\":[\"x\"],\"env\":{\"KEY\":\"a=b\"}}"
+    assert definition_of("https://example.com/mcp?a=b")? == "{\"type\":\"http\",\"url\":\"https://example.com/mcp?a=b\"}"
+    for wrong in ["", "KEY=x", "http://example.com/mcp", "https://a.b/mcp more"] { assert (try definition_of(wrong)) is .Err(_) }
+}
+
+test "a switch or a new server leaves the rest of the file alone" {
+    assert switched("{\"command\":\"x\"}", false).contains("\"off\": true") && !switched("{\"command\":\"x\",\"off\":true}", true).contains("off")
+    let text = with_raw("{\"effort\":\"low\",\"mcpServers\":{\"a\":{\"command\":\"x\"}}}", "mcpServers", with_raw("{\"a\":{\"command\":\"x\"}}", "b", "{\"url\":\"https://b.c\"}")?.trim())?
+    provide { std.sys.Host } { assert servers_from(text, false)?.len() == 2 }
+    assert text.contains("\"effort\": \"low\"")
+}
