@@ -33,6 +33,13 @@ pub struct Guard {
     pub plan: bool = false,
     /// Whether somebody is there to ask.
     pub attended: bool = true,
+    /// Whether commands run in the sandbox, and whether the person said yes to everything, also outside it.
+    pub boxing: Boxing = Boxing.Off,
+    priv all: bool = false,
+    /// With a sandbox, the places with keys, what may be read in them all the same, and where the tools may write.
+    pub private: Vec<str> = [],
+    pub shown: Vec<str> = [],
+    pub writable: Vec<str> = [],
     /// Where Liner keeps the long outputs of this conversation's commands, which its agents may read, or empty.
     pub outputs: str = "",
     /// The working folder, with every link resolved.
@@ -61,9 +68,21 @@ pub fn Guard.allows(g: Guard, tool: Tool) -> bool needs { std.sys.Fs } {
     if g.plan && !looks_only(tool) { return false }
     if tool is Tool.Bash { command } {
         let harm = harm_in(command)
-        if g.rule == Rule.Alone { return harm == Harm.None || harm == Harm.OwnWork }
+        if g.rule == Rule.Alone { return (harm == Harm.None || harm == Harm.OwnWork) && (g.boxing == Boxing.Off || !is_outside(command)) }
         if harm == Harm.Shared { return false }
         if harm == Harm.OwnWork && g.rule == Rule.Ask { return false }
+        if g.boxing != Boxing.Off && is_outside(command) { return g.all && g.rule == Rule.Allow }
+        // What can't reach the network can't tell anybody what it read, and what it writes stays in the folder.
+        if g.boxing == Boxing.Closed && !g.read_only && harm == Harm.None && (g.rule == Rule.Ask || g.rule == Rule.Refuse) { return true }
+    }
+    if g.boxing != Boxing.Off && !g.all {
+        // What a command in the sandbox can't do, no other tool does for it.
+        if tool is Tool.Read { path, .. } { if g.is_private(path, false) { return false } }
+        if tool is Tool.Search { path, .. } { if g.is_private(path, true) { return false } }
+        if tool is (Tool.Write { path, .. } | Tool.Edit { path, .. }) {
+            let fits = g.writable.any { place => is_inside(place, within(g.folder, path)) }
+            if !fits || g.rule != Rule.Each { return fits }
+        }
     }
     if g.rule == Rule.Allow || g.rule == Rule.Alone { return true }
     if g.rule == Rule.Each {
@@ -88,12 +107,21 @@ pub fn Guard.allows(g: Guard, tool: Tool) -> bool needs { std.sys.Fs } {
     }
 }
 
+/// Whether `path` leads to a place with keys, through links too, or has one below it if `deep`.
+priv fn Guard.is_private(g: Guard, path: str, deep: bool) -> bool needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(within(g.folder, path)) catch { _ => return false }
+    g.private.any { place => deep && holds(real, place) || holds(place, real) && !g.shown.any({ open => holds(place, open) && holds(open, real) }) }
+}
+
 /// Whether `path` is a file that usually holds keys.
 pub fn is_secret(path: str) -> bool { std.text.ascii_lower_str(leaf_of(path) ?? "").starts_with(".env") }
 
 /// Remembers what `answer` says about later commands like `tool`.
 pub fn Guard.learn(mut g: Guard, tool: Tool, answer: Answer) {
-    if answer == Answer.YesToAll { g.rule = Rule.Allow }
+    if answer == Answer.YesToAll {
+        g.rule = Rule.Allow
+        g.all = true
+    }
     if answer != Answer.YesToPrograms { return }
     if tool is Tool.Fetch { url, .. } { g.sites.push(site_of(url)) }
     if tool is Tool.Remote { tool: remote, .. } { g.tools.push(remote.spec.name.clone()) }
@@ -104,6 +132,7 @@ pub fn Guard.learn(mut g: Guard, tool: Tool, answer: Answer) {
 
 pub fn Guard.ask_again(mut g: Guard) {
     g.rule = Rule.Ask
+    g.all = false
     g.programs.clear()
     g.tools.clear()
 }

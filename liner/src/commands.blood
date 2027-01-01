@@ -8,6 +8,8 @@ pub struct Job {
     pub agent: u64,
     pub call: u64,
     pub command: str,
+    /// What the shell gets, if that is not the command itself.
+    pub runs: str = "",
     /// Where it runs.
     pub folder: str,
     pub limit_ns: u64 = COMMAND_LIMIT_NS,
@@ -106,7 +108,7 @@ pub fn CommandPool.start_waiting(mut p: CommandPool, mut waiting: Vec<Job>)
         let options = std.sys.SpawnOptions.piped()
         options.stdin = std.sys.StdinMode.Null
         options.stderr = std.sys.Stream.MergeStdout
-        let command = shell_for(job.command)
+        let command = shell_for(if job.runs.is_empty() { job.command.clone() } else { job.runs.clone() })
         command.cwd = job.folder.clone()
         match (try std.sys.spawn_io(command, options)) {
             .Ok(child) => {

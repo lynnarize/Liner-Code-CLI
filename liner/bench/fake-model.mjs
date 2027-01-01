@@ -40,7 +40,8 @@ function agentTurn(agent, turn) {
 		use("bash", { command: `cat ${path}; exit 3` }, `two ${agent}\n3é\n\n[exit code 3]`),
 	];
 	if (turn === TURNS - 1) return { text: `DONE-${agent}` };
-	return { calls: [turn < 6 ? steps[turn] : turn % 2 ? echo : steps[0]] };
+	// The reads differ, since an agent that makes the same call again and again is stopped.
+	return { calls: [turn < 6 ? steps[turn] : turn % 2 ? echo : use("read", { path: FILE, offset: 1, limit: 1_000_000 + turn }, fileText)] };
 }
 
 function leadTurn(count, turn) {

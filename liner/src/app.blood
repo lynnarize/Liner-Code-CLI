@@ -255,7 +255,7 @@ priv fn App.show_question(mut a: App, s: Swarm) needs { std.sys.Clock } {
         Tool.Bash { command } => a.question.ask(if s.guard.plan && harm_in(command) == Harm.None && !looks_only(q.tool) { "$who only plans, but this may change something:" } else { match harm_in(command) {
             Harm.Shared => "$who wants to overwrite or delete something that others see:",
             Harm.OwnWork => "$who wants to throw work away:",
-            _ => "$who wants to run:",
+            _ => if s.box.boxing != Boxing.Off && is_outside(command) { "$who wants to run this outside the sandbox:" } else { "$who wants to run:" },
         } }, command),
         Tool.Write { path, content } => a.question.ask("$who wants to write a file outside this folder, or one of Git's:", "$path\n\n$content"),
         Tool.Edit { path, changes } => {

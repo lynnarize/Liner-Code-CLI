@@ -47,6 +47,8 @@ pub struct Trial {
     pub check: str = "",
     /// What makes a new copy ready to work in, or empty.
     pub setup: str = "",
+    /// The sandbox of checks, and of `setup` too, since agents may have changed what that runs.
+    pub box: Box = Box {},
     /// Whether the check of the whole work passed at the end.
     pub passed: bool = false,
     /// How many tasks were combined, and how often a check sent an agent back.
@@ -103,7 +105,7 @@ pub fn Trial.last_words(t: Trial) -> str { t.words.clone() }
 /// only hook refuses to push.
 pub fn Trial.git_settings(t: Trial) -> str {
     let hooks = joined(t.home, "hooks").replace("\\", "\\\\").replace("\"", "\\\"")
-    "[core]\n\thooksPath = \"$hooks\"\n[user]\n\tname = Liner Code Cli\n\temail = liner-code-cli@localhost\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n"
+    "[core]\n\tfsmonitor = false\n\thooksPath = \"$hooks\"\n[user]\n\tname = Liner Code Cli\n\temail = liner-code-cli@localhost\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n"
 }
 
 /// `script` for the shell, with those settings after any that the environment has already.
@@ -135,8 +137,8 @@ priv fn Trial.add_all(t: Trial) -> str { "git -c core.excludesFile=${sh_quoted(j
 priv fn Trial.commit(t: Trial, message: str) -> str { "${t.add_all()}\ngit diff --cached --quiet || git commit -q -m ${sh_quoted(message)}" }
 
 /// The last lines of a script: a check that fails says how it ended.
-priv fn check_lines(check: str) -> str {
-    if check.is_empty() { "exit 0" } else { "sh -c ${sh_quoted(check)} && exit 0\necho \"[exit code $$?]\"\nexit $CHECK_FAILED" }
+priv fn Trial.check_lines(t: Trial, check: str) -> str {
+    if check.is_empty() { "exit 0" } else { "sh -c ${sh_quoted(t.box.wrap(check))} && exit 0\necho \"[exit code $$?]\"\nexit $CHECK_FAILED" }
 }
 
 /// Keeps what is in every copy as a commit under `refs/liner`, and removes the copies.
@@ -180,7 +182,7 @@ pub fn Trial.begin_script(t: Trial) -> str {
     let tree = sh_quoted(t.tree())
     let ready = sh_quoted(joined(t.home, "ready"))
     let ignored = sh_quoted(joined(t.home, "ignored"))
-    let setup = if t.setup.is_empty() { ":" } else { "sh -c ${sh_quoted(t.setup)}" }
+    let setup = if t.setup.is_empty() { ":" } else { "sh -c ${sh_quoted(t.box.wrap_setup(t.setup))}" }
     """
 ${t.clone_script(t.branch())}
 cd $repo
@@ -199,7 +201,7 @@ fi
 cd $tree
 ${t.tidy_tree()}
 cd ${sh_quoted(t.lead_folder())}
-${check_lines(t.check)}
+${t.check_lines(t.check)}
 """
 }
 
@@ -207,7 +209,7 @@ priv fn Trial.save_script(t: Trial) -> str { "set -e\ncd ${sh_quoted(t.tree())}\
 
 pub fn Trial.copy_script(t: Trial, id: u64) -> str {
     let copy = t.copy_of(id)
-    let setup = if t.setup.is_empty() { "" } else { "\nsh -c ${sh_quoted(t.setup)}" }
+    let setup = if t.setup.is_empty() { "" } else { "\nsh -c ${sh_quoted(t.box.wrap_setup(t.setup))}" }
     // Git reads every other copy's entry as it adds one, and gives up over one that is just being made or removed.
     """
 set -e
@@ -234,7 +236,7 @@ if [ -e "$$merging" ] && git diff --cached --check | grep 'leftover conflict mar
 if [ -e "$$merging" ] || ! git diff --cached --quiet; then git commit -q -m ${sh_quoted(name)}; fi
 if ! git merge -q --no-edit ${t.branch()} >/dev/null 2>&1; then git diff --name-only --diff-filter=U; exit $CONFLICT; fi
 cd ${sh_quoted(t.in_part(copy))}
-${check_lines(check)}
+${t.check_lines(check)}
 """
 }
 
@@ -253,7 +255,7 @@ ${t.deliver()} 2>/dev/null || :
 }
 
 priv fn Trial.finish_script(t: Trial) -> str {
-    "${t.save_script()}\necho \"$$(git rev-parse HEAD)\"\ncd ${sh_quoted(t.lead_folder())}\n${check_lines(t.check)}"
+    "${t.save_script()}\necho \"$$(git rev-parse HEAD)\"\ncd ${sh_quoted(t.lead_folder())}\n${t.check_lines(t.check)}"
 }
 
 priv fn Trial.put_aside_script(t: Trial, id: u64) -> str {
@@ -272,7 +274,7 @@ ${t.keep_copies()}
 cd $tree
 ${t.tidy_tree()}
 (cd ${sh_quoted(t.lead_folder())}
-${if checks { check_lines(t.check) } else { "exit 0" }}
+${if checks { t.check_lines(t.check) } else { "exit 0" }}
 ) </dev/null
 code=$$?
 cd ${sh_quoted(t.repo())}

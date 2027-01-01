@@ -130,6 +130,8 @@ pub linear struct Swarm {
     /// Which agent each reactor slot works for.
     priv owners: Map<u32, u64>,
     priv pool: CommandPool,
+    /// The sandbox of the agents' commands.
+    pub box: Box,
     pub jobs: Vec<Job>,
     /// Requests that are not for a model, those of them that were not sent yet, their open responses, and what they found.
     priv visits: Vec<Visit>,
@@ -225,6 +227,7 @@ pub fn Swarm.open(move start: Start, endpoint: Endpoint, limits: Limits, rule: R
         bodies: Vec.new_linear<Option<http.BodyHandle>>(),
         owners: Map.new(),
         pool: CommandPool.new(std.num.max(limits.max_commands, 1)),
+        box: Box {},
         jobs: [],
         visits: [], waiting_visits: [], visit_bodies: Vec.new_linear<Option<http.BodyHandle>>(), visited: [],
         mcp: Connections.open([], folder),
@@ -573,7 +576,9 @@ pub fn Swarm.step(mut s: Swarm, max_wait_ns: u64) needs { std.sys.Host, tls.Tls,
             continue
         }
         s.agents[done.agent].unchecked = false
-        s.give(done.agent, done.call, done.result, done.result.text)
+        let told = done.result.clone()
+        if told.error && s.box.boxing != Boxing.Off && !is_outside(done.command) { told.text.push(s.box.note(s.guard.attended && s.guard.rule != Rule.Refuse)) }
+        s.give(done.agent, done.call, told, done.result.text)
         s.resume(done.agent)
     }
     for done in s.mcp.collect() {
@@ -953,7 +958,7 @@ priv fn Swarm.go_on(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.
 /// Whether an agent is about to end without having tried what it changed. Work that nobody watches and the agents of Fusion have
 /// checks of their own.
 priv fn Swarm.should_check(s: Swarm, i: u64) -> bool {
-    if s.trial.on || (s.fusion.on && i != LEAD) || s.guard.plan || s.guard.read_only || s.guard.rule == Rule.Refuse { return false }
+    if s.trial.on || (s.fusion.on && i != LEAD) || s.guard.plan || s.guard.read_only || (s.guard.rule == Rule.Refuse && s.guard.boxing != Boxing.Closed) { return false }
     s.agents[i].unchecked && !s.agents[i].reminded
 }
 
@@ -1105,7 +1110,7 @@ priv fn Swarm.act(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Li
     let calls = s.agents[i].reply.calls.clone()
     if i == LEAD { s.fusion.count_round(calls.any({ call => call.name == "start_agents" || call.name == "wait_agents" })) }
     for at in 0..calls.len() {
-        let tool = if s.mcp.tool_named(calls[at].name) is .Some(tool) { Tool.Remote { tool, input: calls[at].input.clone() } } else if s.talks_only { Tool.Bad { why: "there is no tool ${calls[at].name}" } } else { tool_of(calls[at]) }
+        let tool = if s.mcp.tool_named(calls[at].name) is .Some(tool) { Tool.Remote { tool, input: calls[at].input.clone() } } else if s.talks_only { Tool.Bad { why: "there is no tool ${calls[at].name}" } } else { s.unboxed(tool_of(calls[at])) }
         s.agents[i].activity = headline(tool)
         s.agents[i].called += 1
         if s.keeps_steps && i != LEAD { s.agents[i].add_step(at, tool, std.sys.Clock.wall().ns / 1_000_000) }
@@ -1127,7 +1132,7 @@ priv fn Swarm.act(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Li
         if s.can_undo { s.undo.ran(tool) }
         let result: ToolResult = match tool {
             Tool.Bash { command } => {
-                s.jobs.push(Job.new(i, at, folder, s.trial.wrapped(command)))
+                s.jobs.push(s.job_of(i, at, folder, command))
                 continue
             },
             Tool.Search { pattern, path, glob, any_case, limit } => {
@@ -1241,7 +1246,7 @@ priv fn Swarm.carry_out(mut s: Swarm, q: Question) needs { std.sys.Host, std.os.
     if s.can_undo { s.undo.ran(q.tool) }
     let result = match q.tool {
         Tool.Bash { command } => {
-            s.jobs.push(Job.new(q.agent, q.call, s.folder, command))
+            s.jobs.push(s.job_of(q.agent, q.call, s.folder, command))
             return
         },
         Tool.Remote { tool, input } => {
@@ -1301,7 +1306,7 @@ pub fn headline(tool: Tool) -> str {
         Tool.Read { path, .. } => "read $path",
         Tool.Write { path, .. } => "write $path",
         Tool.Edit { path, .. } => "edit $path",
-        Tool.Bash { command } => "bash: ${first_line(command)}",
+        Tool.Bash { command } => "bash: ${first_line(shown_command(command))}",
         Tool.Search { pattern, path, glob, .. } => {
             let place = if path.is_empty() || path == "." { "" } else { " in $path" }
             if pattern.is_empty() { "find $glob$place" } else { "grep $pattern$place${if glob.is_empty() { "" } else { " ($glob)" }}" }

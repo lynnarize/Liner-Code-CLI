@@ -1,0 +1,69 @@
+namespace liner
+
+test "a command says in its first line that it has to run outside the sandbox" {
+    assert is_outside("$OUTSIDE\nnpm install") && is_outside("  $OUTSIDE  \nls")
+    assert !is_outside("npm install") && !is_outside("ls\n$OUTSIDE")
+    assert shown_command("$OUTSIDE\nnpm install") == "(outside the sandbox) npm install" && shown_command("ls") == "ls"
+    assert programs_of("$OUTSIDE\nnpm install").is_none()
+}
+
+test "commands in a sandbox without a network need no yes, and those outside need one each time" {
+    provide { std.sys.Host } {
+        let test_run = Tool.Bash { command: "X=1 sh run.sh" }
+        let outside = Tool.Bash { command: "$OUTSIDE\nnpm install" }
+        let reset = Tool.Bash { command: "git reset --hard" }
+        let g = Guard.new(Rule.Ask, "/tmp")
+        assert !g.allows(test_run)
+        g.boxing = Boxing.Closed
+        assert g.allows(test_run) && !g.allows(outside) && !g.allows(reset)
+        g.learn(Tool.Bash { command: "npm test" }, Answer.YesToPrograms)
+        assert !g.allows(outside)
+        // With a network, what a command reads can leave.
+        g.boxing = Boxing.Net
+        assert !g.allows(test_run) && !g.allows(outside)
+        g.learn(outside, Answer.YesToAll)
+        assert g.allows(test_run) && g.allows(outside)
+        for rule in [Rule.Refuse, Rule.Alone, Rule.Allow] {
+            let unseen = Guard.new(rule, "/tmp")
+            unseen.boxing = Boxing.Closed
+            assert unseen.allows(test_run) && !unseen.allows(outside)
+        }
+        let each = Guard.new(Rule.Each, "/tmp")
+        each.boxing = Boxing.Closed
+        assert !each.allows(test_run)
+        let still = Guard.new(Rule.Ask, "/tmp")
+        still.boxing = Boxing.Closed
+        still.read_only = true
+        assert !still.allows(test_run)
+    }
+}
+
+test "a sandbox has one of three names" {
+    assert (boxing_named("on") ?? Boxing.Off) == Boxing.Closed && (boxing_named("net") ?? Boxing.Off) == Boxing.Net && (boxing_named("") ?? Boxing.Net) == Boxing.Off
+    assert (try boxing_named("yes")) is .Err(_)
+}
+
+test "with a sandbox, the tools of Liner reach no keys and write in no other place either" {
+    provide { std.sys.Host } {
+        let base = std.sys.Fs.resolve(std.sys.temp_dir()) ?? "/tmp"
+        let place = joined(base, "liner-box-test-${std.sys.Clock.wall().ns}")
+        let work = joined(place, "work")
+        let keys = joined(place, "keys")
+        for folder in [work.clone(), joined(keys, "shown")] { assert (try std.sys.Fs.make_dir_all(folder)) is .Ok(_) }
+        assert (try std.sys.write_text(joined(keys, "id"), "x")) is .Ok(_) && (try std.sys.write_text(joined(keys, "shown/a"), "x")) is .Ok(_)
+        defer { let _ = try std.sys.Fs.remove_tree(place) }
+        for rule in [Rule.Ask, Rule.Refuse, Rule.Allow, Rule.Alone] {
+            let g = Guard.new(rule, work)
+            assert g.allows(Tool.Read { path: "../keys/id", offset: 1, limit: 1 })
+            g.boxing = Boxing.Net
+            g.private = [keys.clone()]
+            g.shown = [joined(keys, "shown")]
+            g.writable = [work.clone()]
+            assert !g.allows(Tool.Read { path: "../keys/id", offset: 1, limit: 1 }) && g.allows(Tool.Read { path: joined(keys, "shown/a"), offset: 1, limit: 1 })
+            assert !g.allows(Tool.Search { pattern: "x", path: place.clone(), glob: "", any_case: false, limit: 1 }) && g.allows(Tool.Search { pattern: "x", path: ".", glob: "", any_case: false, limit: 1 })
+            assert g.allows(Tool.Write { path: "a", content: "" }) && !g.allows(Tool.Write { path: joined(place, "b"), content: "" }) && !g.allows(Tool.Write { path: ".git/config", content: "" })
+            g.learn(Tool.Read { path: "../keys/id", offset: 1, limit: 1 }, Answer.YesToAll)
+            assert g.allows(Tool.Read { path: "../keys/id", offset: 1, limit: 1 })
+        }
+    }
+}
