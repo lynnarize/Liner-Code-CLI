@@ -24,6 +24,7 @@ priv struct Entry {
     text: str,
     spans: Vec<Span> = [],
     keep: Keep = Keep.All,
+    step: Standing = Standing.Plain,
 }
 
 /// The model's text that is still coming in, and what is already final of it.
@@ -46,6 +47,7 @@ pub struct ShownLine {
     /// Whether it begins its entry.
     pub first: bool,
     pub spans: Vec<Span> = [],
+    pub step: Standing = Standing.Plain,
 }
 
 pub struct Transcript {
@@ -58,6 +60,8 @@ pub struct Transcript {
     pub latest: str = "",
     priv tail: Tail = Tail {},
     priv unfolded: bool = false,
+    /// Whether the next text begins an entry of its own.
+    priv ended: bool = false,
 }
 
 /// Text from models and commands without the control codes that could take over the terminal.
@@ -80,16 +84,51 @@ pub fn Transcript.add(mut t: Transcript, kind: Kind, text: str) {
 }
 
 priv fn Transcript.begin(mut t: Transcript, move entry: Entry) {
+    t.ended = false
     t.entries.push(move entry)
     let had = t.lines.len()
     t.wrap_entry(t.entries.len() - 1)
     t.hold_view(had)
 }
 
-/// Adds a note of something the main agent did and returns its number, for `attach`.
-pub fn Transcript.add_call(mut t: Transcript, text: str) -> u64 {
-    t.add(Kind.Did, text)
-    t.entries.len() - 1
+/// Adds a note of something the main agent or the person did and returns its number, for `attach` and `tell`.
+pub fn Transcript.add_call(mut t: Transcript, verb: str, what: str, step: Standing) -> u64 {
+    t.begin(Entry { kind: Kind.Did, text: "" })
+    let number = t.entries.len() - 1
+    t.tell(number, verb, what, step)
+    number
+}
+
+/// Says anew what a note is about, now that it stands differently. What is below it stays.
+pub fn Transcript.tell(mut t: Transcript, number: u64, verb: str, what: str, step: Standing) {
+    if number >= t.entries.len() { return }
+    let rich = Rich {}
+    rich.push(tame(verb), Look.Strong)
+    if !what.is_empty() { rich.text.push(" ${tame(what)}") }
+    let old = t.entries[number].text.clone()
+    let below = old.find("\n") ?? old.len()
+    let moved = rich.text.len()
+    rich.text.push(old[below..old.len()])
+    for span in t.entries[number].spans {
+        if span.start >= below { rich.spans.push(Span { start: span.start - below + moved, end: span.end - below + moved, look: span.look }) }
+    }
+    t.entries[number].text = rich.text
+    t.entries[number].spans = rich.spans
+    t.entries[number].step = step
+    t.wrap_again(number)
+}
+
+/// Says with the colour of its mark how a call stands, in the same words.
+pub fn Transcript.mark(mut t: Transcript, number: u64, step: Standing) { if number < t.entries.len() { t.entries[number].step = step } }
+
+/// Breaks the lines of an entry that changed. Those after it, such as notes of other calls, move with it.
+priv fn Transcript.wrap_again(mut t: Transcript, number: u64) {
+    let had = t.lines.len()
+    let from = t.lines.len()
+    while from > 0 && t.lines[from - 1].entry >= number { from -= 1 }
+    t.lines.truncate(from)
+    for i in number..t.entries.len() { t.wrap_entry(i) }
+    t.hold_view(had)
 }
 
 /// Puts output or a change below a note. In a change, the first letter of each line says what happened to it.
@@ -109,13 +148,7 @@ pub fn Transcript.attach(mut t: Transcript, number: u64, text: str, is_change: b
     t.entries[number].text = rich.text
     t.entries[number].spans = rich.spans
     t.entries[number].keep = if is_change { Keep.First } else { Keep.Last }
-    // Entries after it, such as notes of other calls, move down.
-    let had = t.lines.len()
-    let from = t.lines.len()
-    while from > 0 && t.lines[from - 1].entry >= number { from -= 1 }
-    t.lines.truncate(from)
-    for i in number..t.entries.len() { t.wrap_entry(i) }
-    t.hold_view(had)
+    t.wrap_again(number)
 }
 
 /// Shows all of every output and change, or only a few lines again.
@@ -144,13 +177,14 @@ pub fn Transcript.height(t: Transcript) -> u64 { t.lines.len() }
 /// Adds to the model's text, or begins a new entry with it.
 pub fn Transcript.stream(mut t: Transcript, text: str) {
     let last = t.entries.len()
-    if last == 0 || t.entries[last - 1].kind != Kind.Model {
+    if last == 0 || t.ended || t.entries[last - 1].kind != Kind.Model {
         // Replies often begin with empty lines.
         if text.trim().is_empty() { return }
         t.entries.push(Entry { kind: Kind.Model, text: "" })
         t.wrap_entry(last)
         t.tail = Tail {}
         t.latest = ""
+        t.ended = false
         t.stream(text.trim_start())
         return
     }
@@ -173,6 +207,9 @@ pub fn Transcript.stream(mut t: Transcript, text: str) {
     if !begun { t.wrap_from(at, 0) } else if t.entries[at].text.len() > kept { t.wrap_from(at, kept + 1) }
     t.hold_view(had)
 }
+
+/// Keeps what the model says next apart from what it said so far, also when nothing shows between them.
+pub fn Transcript.end_reply(mut t: Transcript) { t.ended = true }
 
 pub fn Transcript.clear(mut t: Transcript) {
     t.entries.clear()
@@ -225,8 +262,10 @@ priv fn Transcript.wrap_entry(mut t: Transcript, entry: u64) {
 
 priv fn Transcript.wrap_from(mut t: Transcript, entry: u64, start: u64) {
     let at = start
+    // What is below a note has a line beside it.
+    let width = if t.entries[entry].kind == Kind.Did && t.width > 2 { t.width - 2 } else { std.num.max(t.width, 1) }
     while at <= t.entries[entry].text.len() {
-        let line = ui.tokens.next_wrapped_line(t.entries[entry].text, std.num.max(t.width, 1), mut at)
+        let line = ui.tokens.next_wrapped_line(t.entries[entry].text, width, mut at)
         t.lines.push(Line { entry, start: line.start, end: line.end })
     }
 }
@@ -243,8 +282,10 @@ pub fn Transcript.visible(t: Transcript, height: u64) -> Vec<ShownLine> {
     for i in (end - std.num.min(end, height))..end {
         let Line { entry, start, end: stop } = t.lines[i]
         let kind = t.entries[entry].kind
+        let step = t.entries[entry].step
         if start == GAP {
-            out.push(ShownLine { kind, text: "", first: false })
+            // It belongs to neither entry.
+            out.push(ShownLine { kind: Kind.Info, text: "", first: false })
         } else if start == FOLD {
             let text = "... $stop more lines, Ctrl+O shows them"
             out.push(ShownLine { kind, text: text.clone(), first: false, spans: [Span { start: 0, end: text.len(), look: Look.Emphasis }] })
@@ -255,7 +296,7 @@ pub fn Transcript.visible(t: Transcript, height: u64) -> Vec<ShownLine> {
                 if span.start >= stop { break }
                 spans.push(Span { start: std.num.max(span.start, start) - start, end: std.num.min(span.end, stop) - start, look: span.look })
             }
-            out.push(ShownLine { kind, text: t.entries[entry].text[start..stop].clone(), first: start == 0, spans })
+            out.push(ShownLine { kind, text: t.entries[entry].text[start..stop].clone(), first: start == 0, spans, step })
         }
     }
     out

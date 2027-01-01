@@ -28,6 +28,16 @@ priv enum Picking { Nothing, LeadModel, AgentModel, Fusion, Effort, Service, Log
 @derive(Copy, Eq)
 priv enum After { GoOn, Quit }
 
+/// A call of the main agent's current reply, and its entry in the chat.
+priv struct ShownCall {
+    entry: u64,
+    tool: Tool,
+    /// Whether it has no result yet.
+    open: bool,
+    /// Whether it waits for the person's answer.
+    asks: bool = false,
+}
+
 /// The question on screen.
 @derive(Copy)
 priv struct Shown {
@@ -54,8 +64,11 @@ pub struct App {
     /// The question on screen, and how many lines of it fit.
     priv question: Transcript = Transcript {},
     priv question_height: u64 = 0,
-    /// The chat's entries for the tool calls of the main agent's current reply.
-    priv calls: Vec<u64> = [],
+    /// The tool calls of the main agent's current reply, and since when they run.
+    priv calls: Vec<ShownCall> = [],
+    priv calls_from_ns: u64 = 0,
+    /// Since when somebody works, or 0.
+    priv busy_from_ns: u64 = 0,
     /// What the person sent, and which of it the editor shows. At the end, it shows something new.
     priv history: Vec<str> = [],
     priv recalled: u64 = 0,
@@ -125,7 +138,7 @@ pub fn App.new(settings: Settings, extras: Extras) -> App { App { settings: sett
 
 /// Shows a saved conversation.
 pub fn App.replay(mut a: App, saved: Saved) {
-    let entries: Map<str, u64> = Map.new()
+    let entries: Map<str, (u64, bool)> = Map.new()
     for message in saved.shown {
         let pictures = person_pictures(message)
         for p in pictures {
@@ -136,7 +149,7 @@ pub fn App.replay(mut a: App, saved: Saved) {
             match part {
                 Part.User { text } => {
                     if text.starts_with(OWN_COMMAND) {
-                        let entry = a.transcript.add_call("you ran a command")
+                        let entry = a.transcript.add_call("You", "ran a command", Standing.Plain)
                         a.transcript.attach(entry, text[OWN_COMMAND.len()..text.len()].trim(), false)
                     } else if is_note(text) { a.transcript.add(Kind.Info, text.split("\n")[0]) } else { a.transcript.add(Kind.User, with_marks(short_form(text), pictures)) }
                 },
@@ -146,13 +159,16 @@ pub fn App.replay(mut a: App, saved: Saved) {
                     let tool = tool_of(call)
                     if tool is Tool.Todo { .. } { continue }
                     // Another app may have offered tools that this chat does not have.
-                    let entry = a.transcript.add_call(if tool is Tool.Bad { .. } { call.name.clone() } else { headline(tool) })
+                    let (verb, what) = if tool is Tool.Bad { .. } { ("Used", call.name.clone()) } else { say_call(tool, Standing.Done) }
+                    let entry = a.transcript.add_call(verb, what, Standing.Done)
+                    let shows = tool is Tool.Bash { .. } || tool is Tool.Search { .. }
                     a.transcript.attach(entry, diff_of(tool), true)
-                    if diff_of(tool).is_empty() { entries.insert(call.id.clone(), entry) }
+                    if diff_of(tool).is_empty() { entries.insert(call.id.clone(), (entry, shows)) }
                 },
                 Part.Result { id, result } => {
-                    let .Some(entry) = entries.lookup(id) else { continue }
-                    if result.error || shows_result(a.transcript.text_of(entry)) { a.transcript.attach(entry, result.text, false) }
+                    let .Some((entry, shows)) = entries.lookup(id) else { continue }
+                    if result.error { a.transcript.mark(entry, Standing.Failed) }
+                    if result.error || shows { a.transcript.attach(entry, result.text, false) }
                 },
             }
         }
@@ -164,30 +180,37 @@ pub fn App.replay(mut a: App, saved: Saved) {
     a.recalled = a.history.len()
 }
 
-/// Whether a call with this headline is one whose result the chat shows.
-priv fn shows_result(headline: str) -> bool { headline.starts_with("bash: ") || headline.starts_with("grep ") || headline.starts_with("find ") }
-
 /// Moves what happened into the chat. Returns whether anything did.
-priv fn App.take_notes(mut a: App, mut s: Swarm) -> bool {
+priv fn App.take_notes(mut a: App, mut s: Swarm, now: u64) -> bool {
     let notes = s.take_notes()
     for note in notes {
         match note {
             Note.Text { text } => a.transcript.stream(text),
             Note.Did { text } => a.transcript.add(Kind.Did, text),
             Note.Call { at, tool, change, .. } => {
-                if at == 0 { a.calls.clear() }
+                if at == 0 {
+                    a.calls.clear()
+                    a.calls_from_ns = now
+                }
                 // The list has a place of its own.
                 if tool is Tool.Todo { .. } {
-                    a.calls.push(std.u64.MAX)
+                    a.calls.push(ShownCall { entry: std.u64.MAX, tool: tool.clone(), open: false })
+                    a.transcript.end_reply()
                     continue
                 }
-                let entry = a.transcript.add_call(headline(tool))
+                let (verb, what) = say_call(tool, Standing.Running)
+                let entry = a.transcript.add_call(verb, what, Standing.Running)
                 a.transcript.attach(entry, change, true)
-                a.calls.push(entry)
+                a.calls.push(ShownCall { entry, tool: tool.clone(), open: true })
             },
-            Note.Result { at, shown, .. } => if at < a.calls.len() { a.transcript.attach(a.calls[at], shown, false) },
+            Note.Result { at, result, shown } => if at < a.calls.len() {
+                // A command that went wrong has run all the same.
+                a.end_call(at, if result.error && !result.text.contains("[exit code ") { Standing.Failed } else { Standing.Done })
+                if result.error { a.transcript.mark(a.calls[at].entry, Standing.Failed) }
+                a.transcript.attach(a.calls[at].entry, shown, false)
+            },
             Note.Own { command, output } => {
-                let entry = a.transcript.add_call("you ran: $command")
+                let entry = a.transcript.add_call("You", "ran $command", Standing.Plain)
                 a.transcript.attach(entry, output, false)
             },
             // The list shows how agents do. The chat only mentions those that went wrong.
@@ -195,7 +218,31 @@ priv fn App.take_notes(mut a: App, mut s: Swarm) -> bool {
             Note.Trouble { text } => a.transcript.add(Kind.Trouble, text),
         }
     }
+    // A reply that was cut off has calls without a result.
+    if !s.is_busy() { for at in 0..a.calls.len() { if a.calls[at].open { a.end_call(at, Standing.Failed) } } }
     !notes.is_empty()
+}
+
+/// Says in the chat which calls wait for an answer. One that got it has run only since then.
+priv fn App.tell_asking(mut a: App, s: Swarm, now: u64) {
+    for at in 0..a.calls.len() {
+        if !a.calls[at].open { continue }
+        let about = headline(a.calls[at].tool)
+        let asks = s.questions.any({ q => q.agent == 0 && headline(q.tool) == about })
+        if asks == a.calls[at].asks { continue }
+        a.calls[at].asks = asks
+        if !asks { a.calls_from_ns = now }
+        let standing = if asks { Standing.Asking } else { Standing.Running }
+        let (verb, what) = say_call(a.calls[at].tool, standing)
+        a.transcript.tell(a.calls[at].entry, verb, what, standing)
+    }
+}
+
+/// Says in the chat that a call has ended.
+priv fn App.end_call(mut a: App, at: u64, step: Standing) {
+    a.calls[at].open = false
+    let (verb, what) = say_call(a.calls[at].tool, step)
+    a.transcript.tell(a.calls[at].entry, verb, what, step)
 }
 
 /// Puts the oldest question on screen.
@@ -427,8 +474,9 @@ priv fn App.on_key(mut a: App, mut s: Swarm, event: terminal.Event, code: u32, m
             let (answer, choice) = answers(s.questions[0], s.guard.plan)[a.chosen].clone()
             a.chosen = 0
             let q = s.questions[0].clone()
+            let (verb, what) = say_call(q.tool, Standing.Failed)
             let who = if q.agent == 0 { "the main agent" } else { "agent ${s.agents[q.agent].id}" }
-            a.transcript.add(Kind.Did, "you said \"${choice.value}\" to $who: ${headline(q.tool)}")
+            let _ = a.transcript.add_call("You", "said \"${choice.value}\" to $who: ${std.text.ascii_lower_str(verb)} $what", Standing.Plain)
             s.answer(answer)
             return After.GoOn
         }
@@ -631,7 +679,7 @@ priv fn App.on_key_letter(mut a: App, mut s: Swarm, event: terminal.Event, code:
 
 priv fn App.interrupt(mut a: App, mut s: Swarm) needs { std.sys.Host, tls.Tls } {
     let unsent = s.interrupt()
-    a.take_notes(mut s)
+    a.take_notes(mut s, a.calls_from_ns)
     a.transcript.add(Kind.Info, "Stopped. Your next message continues from here.")
     // Messages that never reached the model go back to the editor.
     let typed: Vec<str> = []
@@ -1166,69 +1214,185 @@ pub fn count_text(n: u64) -> str {
     if n < 1000 { "$n" } else if n < 1_000_000 { "${n / 1000}k" } else { "${n / 1_000_000}.${n / 100_000 % 10}M" }
 }
 
+/// What the box around the editor says with its colour.
+@derive(Copy, Eq)
+priv enum Mood { Yours, Busy, Asks, Plans }
+
+/// What moves on this drawing of the screen.
+@derive(Copy)
+priv struct Pace {
+    frame: u64,
+    /// For how long the newest calls have run, in seconds.
+    seconds: u64,
+    /// Whether anybody works, so that what runs may move.
+    alive: bool,
+}
+
+priv fn paint(color: u32) -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(color) }
+
+priv fn seconds_since(from: u64, now: u64) -> u64 { if from > 0 && now > from { (now - from) / 1_000_000_000 } else { 0 } }
+
+priv fn draw_gap(lines: u64, mut v: tui.View<u8>) { for _ in 0..lines { v.text("", tui.TextOptions { width: .Fill, height: .Fixed { cells: 1 } }) } }
+
+/// One line over the whole width.
+priv fn whole(foreground: ui.tokens.PackedColor) -> tui.TextOptions { tui.TextOptions { width: .Fill, height: .Fixed { cells: 1 }, foreground } }
+
+priv fn plain(foreground: ui.tokens.PackedColor) -> tui.Style { tui.Style { foreground } }
+
+priv fn strong(foreground: ui.tokens.PackedColor) -> tui.Style { tui.Style { foreground, bold: true } }
+
+priv fn App.mood(a: App, s: Swarm) -> Mood {
+    if a.picking != Picking.Nothing || a.key_for.is_some() {
+        Mood.Yours
+    } else if a.is_asking(s) {
+        Mood.Asks
+    } else if s.guard.plan {
+        Mood.Plans
+    } else if s.is_active() { Mood.Busy } else { Mood.Yours }
+}
+
 pub fn App.draw(mut a: App, s: Swarm, now: u64, mut v: tui.View<u8>) {
     let cols = v.width().to_u64()
     let rows = v.height().to_u64()
+    // A small window has no lines to give away.
+    let roomy = rows >= 24
+    let gap: u64 = if roomy { 1 } else { 0 }
     let menu_rows = std.num.min(a.menu.len(), MAX_MENU_LINES)
     let editor_lines = std.num.min(std.num.max(a.editor.line_count(), 1), MAX_EDITOR_LINES)
     let agents = s.agents.len() - 1
     let beside = agents > 0 && cols >= 90
-    let below: u64 = if agents > 0 && !beside { std.num.min(agents + 1, 6) } else { 0 }
+    let below: u64 = if agents > 0 && !beside { std.num.min(agents + 1 + map_rows(agents, cols), if roomy { 8 } else { 6 }) } else { 0 }
     let asking = a.is_asking(s)
+    let offering = a.offers_plan(s)
     if asking { a.question.set_width(if cols > 5 { cols - 4 } else { 1 }) }
-    let question_rows = if asking { std.num.min(a.question.height(), std.num.max(rows / 2, 7) - 4) } else { 0 }
+    let question_rows = if asking { std.num.min(a.question.height(), std.num.max(rows / 2, 7) - 4) } else if offering { 1 } else { 0 }
     // A long question starts at its beginning.
     if asking && a.question_height == 0 { a.question.scroll(true, a.question.height(), question_rows) }
     if asking { a.question_height = question_rows }
     // Once all is done, one line is enough.
     let todo_rows = if s.todo.is_empty() { 0 } else if todo_done(s.todo) == s.todo.len() { 1 } else { 1 + std.num.min(std.num.min(s.todo.len(), MAX_TODO_LINES), rows / 5) }
-    let used = menu_rows + editor_lines + 2 + 2 + below + question_rows + todo_rows
+    // While the main agent itself waits for an answer, the question says so.
+    let working = s.is_active() && !(s.is_busy() && s.agents[0].activity == "needs your answer")
+    let work_rows = if working { 1 + gap } else { 0 }
+    let question_gaps = if question_rows > 0 { 2 * gap } else { 0 }
+    let used = menu_rows + editor_lines + 2 + 1 + below + (if below > 0 { gap } else { 0 }) + question_rows + question_gaps + todo_rows + (if todo_rows > 0 { gap } else { 0 }) + gap
     let height = if rows > used + 1 { rows - used } else { 1 }
     let chat_cols = if beside { cols - AGENT_LIST_WIDTH.to_u64() } else { cols }
-    a.chat_height = height
-    a.transcript.set_width(if chat_cols > 4 { chat_cols - 3 } else { 1 })
-    a.editor.sync_scroll(std.num.max(cols, 5).to_u16() - 4, editor_lines.to_u16())
+    // The work line comes right after the chat, so it moves down with it.
+    let chat_rows = if height > work_rows { height - work_rows } else { 1 }
+    a.chat_height = chat_rows
+    a.transcript.set_width(if chat_cols > 5 { chat_cols - 4 } else { 1 })
     let th = v.theme.clone()
+    let pace = Pace { frame: now / BEAT_NS, seconds: seconds_since(a.calls_from_ns, now), alive: s.is_active() }
     v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
         v.row(tui.Box { width: .Fill, height: .Fixed { cells: height.to_u16() }, clip: true }) { mut v =>
-            v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v => a.draw_chat(s, th, chat_cols, height, mut v) }
+            v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+                a.draw_chat(s, th, chat_cols, chat_rows, pace, mut v)
+                if working && height > work_rows {
+                    draw_gap(gap, mut v)
+                    draw_work(if s.is_busy() { in_short(s.agents[0].activity) } else { "Running your command" }, seconds_since(a.busy_from_ns, now), th, chat_cols, pace, mut v)
+                }
+            }
             if beside {
                 v.col(tui.Box { width: .Fixed { cells: AGENT_LIST_WIDTH }, height: .Fill, padding: tui.Insets { left: 1 }, clip: true }) { mut v =>
-                    draw_agents(s, th, height, mut v)
+                    draw_agents(s, th, AGENT_LIST_WIDTH.to_u64() - 1, height, pace, mut v)
                 }
             }
         }
+        draw_gap(gap, mut v)
         if below > 0 {
-            v.col(tui.Box { width: .Fill, height: .Fixed { cells: below.to_u16() }, clip: true }) { mut v => draw_agents(s, th, below, mut v) }
+            v.col(tui.Box { width: .Fill, height: .Fixed { cells: below.to_u16() }, clip: true }) { mut v => draw_agents(s, th, cols, below, pace, mut v) }
+            draw_gap(gap, mut v)
         }
         if todo_rows > 0 {
             v.col(tui.Box { width: .Fill, height: .Fixed { cells: todo_rows.to_u16() }, clip: true }) { mut v => draw_todo(s.todo, todo_rows, th, mut v) }
+            draw_gap(gap, mut v)
         }
-        if question_rows > 0 {
-            v.col(tui.Box { width: .Fill, height: .Fixed { cells: question_rows.to_u16() }, clip: true }) { mut v => draw_lines(a.question.visible(question_rows), th, mut v) }
+        let edge = if asking { th.warn.foreground } else { paint(BLUE) }
+        if asking {
+            v.col(tui.Box { width: .Fill, height: .Fixed { cells: question_rows.to_u16() }, clip: true }) { mut v => draw_lines(a.question.visible(question_rows), th, pace, mut v) }
+        } else if offering {
+            let g = v.open_rich(whole(edge))
+            v.span(" ┃ ", plain(edge))
+            v.span("Go ahead with this plan?", strong(edge))
+            v.end_rich(move g)
         }
+        if question_rows > 0 && roomy { v.text(" ┃", whole(edge)) }
         let first = if a.chosen >= menu_rows { a.chosen - menu_rows + 1 } else { 0 }
         for i in first..std.num.min(first + menu_rows, a.menu.len()) {
-            let mark = if i == a.chosen { "> " } else { "  " }
-            v.text_untrusted("$mark${a.menu[i].label}  ${a.menu[i].note}", tui.TextOptions { width: .Fill, height: .Fixed { cells: 1 }, bold: i == a.chosen, foreground: if i == a.chosen { th.title.foreground } else { th.quiet.foreground } })
+            let g = v.open_rich(whole(th.quiet.foreground))
+            v.span(if question_rows > 0 { " ┃ " } else { " " }, plain(edge))
+            let on = i == a.chosen
+            v.span(if on { "❯ " } else { "  " }, strong(if question_rows > 0 { edge } else { paint(RED) }))
+            v.span(tame(a.menu[i].label), if on { strong(th.title.foreground) } else { plain(th.quiet.foreground) })
+            v.span("  ${tame(a.menu[i].note)}", plain(if on { th.quiet.foreground } else { th.faint.foreground }))
+            v.end_rich(move g)
         }
-        let look = tui.TextInputOptions {
-            height: .Fixed { cells: (editor_lines + 2).to_u16() },
-            border: .Rounded,
-            padding: tui.Insets { left: 1, right: 1 },
-        }
+        if question_rows > 0 { draw_gap(gap, mut v) }
+        a.draw_editor(s, th, cols, editor_lines, mut v)
+        draw_status(a, s, th, now, cols, mut v)
+    }
+}
+
+/// The editor in its box. The box names the model, and what is special about this moment.
+priv fn App.draw_editor(mut a: App, s: Swarm, th: tui.Theme, cols: u64, lines: u64, mut v: tui.View<u8>) {
+    let mood = a.mood(s)
+    let edge = match mood {
+        Mood.Yours => paint(RED),
+        Mood.Busy => paint(LINE),
+        Mood.Asks => th.warn.foreground,
+        Mood.Plans => paint(BLUE),
+    }
+    let inside = if cols > 8 { cols - 8 } else { 0 }
+    let label = match mood {
+        Mood.Asks => if s.questions.len() > 1 { "needs your answer, ${s.questions.len()} questions" } else { "needs your answer" },
+        _ => if s.guard.plan { "plan mode" } else if s.guard.rule == Rule.Allow { "not asking" } else { "" },
+    }
+    draw_edge("╭", "╮", fitted(label, inside), edge, if s.guard.plan || mood == Mood.Asks { edge } else { th.quiet.foreground }, true, cols, mut v)
+    a.editor.sync_scroll(std.num.max(cols, 7).to_u16() - 6, lines.to_u16())
+    v.row(tui.Box { width: .Fill, height: .Fixed { cells: lines.to_u16() } }) { mut v =>
+        draw_side("│ ❯ ", "│", 4, lines, edge, mut v)
+        let look = tui.TextInputOptions { height: .Fixed { cells: lines.to_u16() }, background: th.base }
         if a.key_for is .Some(provider) {
             let dots = tui.TextInputState.single_line()
             dots.set_text("*".repeat(a.key.len()))
             tui.text_input_themed(mut v, "key", mut dots, "Paste the API key for ${provider.name}, then Enter. Esc leaves", look)
         } else { tui.text_input_themed(mut v, "editor", mut a.editor, a.hint(s), look) }
-        draw_status(a, s, th, now, mut v)
+        draw_side(" │", " │", 2, lines, edge, mut v)
     }
+    draw_edge("╰", "╯", fitted(models_line(s), inside), edge, th.quiet.foreground, false, cols, mut v)
+}
+
+/// The left or right edge of a box of `lines` lines, of which the first can have something in it.
+priv fn draw_side(first: str, other: str, width: u16, lines: u64, edge: ui.tokens.PackedColor, mut v: tui.View<u8>) {
+    v.col(tui.Box { width: .Fixed { cells: width }, height: .Fill }) { mut v => for i in 0..lines { v.text(if i == 0 { first } else { other }, whole(edge)) } }
+}
+
+/// The upper or lower edge of a box, with a label on its left or right.
+priv fn draw_edge(left: str, right: str, label: str, edge: ui.tokens.PackedColor, ink: ui.tokens.PackedColor, at_left: bool, cols: u64, mut v: tui.View<u8>) {
+    if cols < 2 { return }
+    let g = v.open_rich(whole(edge))
+    if label.is_empty() {
+        v.span("$left${"─".repeat(cols - 2)}$right", plain(edge))
+    } else {
+        // The corners, a line of one cell and a space on each side.
+        let rest = "─".repeat(if cols > letters(label) + 5 { cols - letters(label) - 5 } else { 0 })
+        v.span(if at_left { "$left─ " } else { "$left$rest " }, plain(edge))
+        v.span(label, tui.Style { foreground: ink, bold: at_left && ink == edge })
+        v.span(if at_left { " $rest$right" } else { " ─$right" }, plain(edge))
+    }
+    v.end_rich(move g)
+}
+
+/// The models at work.
+priv fn models_line(s: Swarm) -> str {
+    let out = "${short_name(s.lead_model())} (${s.effort()})"
+    if s.fusion.on { out.push(" + ${short_name(s.agent_model())} (${s.worker.effort})") } else if s.agent_model() != s.lead_model() { out.push(", agents ${short_name(s.agent_model())}") }
+    out
 }
 
 /// What the empty editor says.
 priv fn App.hint(a: App, s: Swarm) -> str {
-    let more = if s.questions.is_empty() { 0 } else { s.questions.len() - 1 }
     match a.picking {
         Picking.LeadModel => "Choose the model: Up, Down, Enter, or type its id",
         Picking.AgentModel => "Choose the model for new agents: Up, Down, Enter, or type its id",
@@ -1240,20 +1404,18 @@ priv fn App.hint(a: App, s: Swarm) -> str {
         Picking.Fork => "Go on from before which message? Up, Down, Enter, or type to search",
         Picking.Tree => "Choose the copy to go to: Up, Down, Enter, or type to search",
         Picking.Server => "Choose the server to switch on or off: Up, Down, Enter. Esc leaves",
-        Picking.Nothing => if a.offers_plan(s) {
-            "Go ahead with this plan? Up, Down and Enter answer. You can also type a message"
-        } else if s.guard.plan && !a.is_asking(s) {
-            "Say what to plan. Shift+Tab leaves plan mode"
-        } else if !a.is_asking(s) {
-            "Say what to do, or / for commands"
-        } else if more == 0 { "Up, Down and Enter answer. You can also type a message" } else { "Up, Down and Enter answer. $more more waiting. You can also type a message" },
+        Picking.Nothing => if a.offers_plan(s) || a.is_asking(s) {
+            "Up, Down and Enter answer. You can also type a message"
+        } else if s.is_active() {
+            if s.agents.len() > 1 { "Add something while they work" } else { "Add something while it works" }
+        } else if s.guard.plan { "Say what to plan. Shift+Tab leaves plan mode" } else { "Say what to do, or / for commands" },
     }
 }
 
-priv fn App.draw_chat(a: App, s: Swarm, th: tui.Theme, cols: u64, height: u64, mut v: tui.View<u8>) {
+priv fn App.draw_chat(a: App, s: Swarm, th: tui.Theme, cols: u64, height: u64, pace: Pace, mut v: tui.View<u8>) {
     let lines = a.transcript.visible(height)
     if !lines.is_empty() {
-        draw_lines(lines, th, mut v)
+        draw_lines(lines, th, pace, mut v)
         return
     }
     let quiet = th.quiet.foreground
@@ -1266,8 +1428,7 @@ priv fn App.draw_chat(a: App, s: Swarm, th: tui.Theme, cols: u64, height: u64, m
     if s.endpoint.key.is_empty() && !s.endpoint.trouble.is_empty() {
         told.push(("No API key for ${s.endpoint.provider.name} yet. Type /login to save one.", th.warn.foreground))
     } else { told.push(("Try: start 10 agents that each review one part of this project", quiet)) }
-    told.push(("/ commands   @ files   ! your own command   /help keys", th.faint.foreground))
-    draw_welcome(told, th, cols, height, mut v)
+    draw_welcome(told, [("/", "commands"), ("@", "files"), ("!", "your own command"), ("/help", "keys")], th, cols, height, mut v)
 }
 
 priv fn style_of(look: Look, th: tui.Theme) -> tui.Style {
@@ -1283,58 +1444,132 @@ priv fn style_of(look: Look, th: tui.Theme) -> tui.Style {
     }
 }
 
-priv fn draw_lines(lines: Vec<ShownLine>, th: tui.Theme, mut v: tui.View<u8>) {
+/// What stands before a line, in three cells, and its colour.
+priv fn lead_in(line: ShownLine, th: tui.Theme, pace: Pace) -> (str, ui.tokens.PackedColor) {
+    match line.kind {
+        Kind.User => ("▌  ", paint(RED)),
+        Kind.Question => (" ┃ ", th.warn.foreground),
+        Kind.Did => if !line.first { ("   │ ", paint(LINE)) } else { (" ● ", match line.step {
+            Standing.Plain => th.faint.foreground,
+            Standing.Asking => th.warn.foreground,
+            Standing.Running => if pace.alive { paint(swell(pace.frame, 0)) } else { th.faint.foreground },
+            Standing.Done => th.ok.foreground,
+            Standing.Failed => th.danger.foreground,
+        }) },
+        _ => ("   ", th.text.foreground),
+    }
+}
+
+priv fn draw_lines(lines: Vec<ShownLine>, th: tui.Theme, pace: Pace, mut v: tui.View<u8>) {
     for line in lines {
-        let mark = if !line.first { "   " } else if line.kind == Kind.User { " > " } else if line.kind == Kind.Did { " - " } else if line.kind == Kind.Question { " ? " } else { "   " }
         let color = match line.kind {
             Kind.User => th.title.foreground,
-            Kind.Question => th.warn.foreground,
+            Kind.Question => if line.first { th.warn.foreground } else { th.text.foreground },
             Kind.Model => th.text.foreground,
             Kind.Did | Kind.Agent | Kind.Info => th.quiet.foreground,
             Kind.Trouble => th.danger.foreground,
         }
-        let whole = tui.TextOptions { width: .Fill, height: .Fixed { cells: 1 }, foreground: color, bold: line.kind == Kind.User }
-        if line.spans.is_empty() {
-            v.text("$mark${line.text}", whole)
-            continue
-        }
-        let plain = tui.Style { foreground: color }
-        let g = v.open_rich(whole)
-        v.span(mark, plain)
+        let behind = if line.kind == Kind.User { paint(PANEL) } else { ui.tokens.PackedColor.default() }
+        let bold = line.kind == Kind.User || (line.kind == Kind.Question && line.first)
+        let (mark, mark_color) = lead_in(line, th, pace)
+        let g = v.open_rich(tui.TextOptions { background: behind, ..whole(color) })
+        let usual = tui.Style { foreground: color, background: behind, bold }
+        v.span(mark, tui.Style { foreground: mark_color, background: behind })
         let at: u64 = 0
         for span in line.spans {
-            if span.start > at { v.span(line.text[at..span.start], plain) }
+            if span.start > at { v.span(line.text[at..span.start], usual) }
             v.span(line.text[span.start..span.end], style_of(span.look, th))
             at = span.end
         }
-        if at < line.text.len() { v.span(line.text[at..line.text.len()], plain) }
+        if at < line.text.len() { v.span(line.text[at..line.text.len()], usual) }
+        // Quick ones end before anyone could read a time.
+        if line.first && line.step == Standing.Running && pace.alive && pace.seconds > 0 { v.span("  ${time_text(pace.seconds)}", plain(th.faint.foreground)) }
         v.end_rich(move g)
     }
 }
 
+/// What the main agent does now, with the heartbeat beside it.
+priv fn draw_work(what: str, seconds: u64, th: tui.Theme, cols: u64, pace: Pace, mut v: tui.View<u8>) {
+    let g = v.open_rich(whole(th.quiet.foreground))
+    v.span(" ", plain(th.quiet.foreground))
+    for (cell, color) in heartbeat(pace.frame, if cols < 60 { 8 } else { 12 }) { v.span(cell, plain(paint(color))) }
+    v.span("  ", plain(th.quiet.foreground))
+    for (letter, color) in shine(what, pace.frame) { v.span(letter, strong(paint(color))) }
+    v.span("  ${time_text(seconds)}", plain(th.quiet.foreground))
+    v.span("  Esc stops", plain(th.faint.foreground))
+    v.end_rich(move g)
+}
+
 /// The to-do list in `height` lines, of which the first counts.
 priv fn draw_todo(list: Vec<Todo>, height: u64, th: tui.Theme, mut v: tui.View<u8>) {
-    v.text(" To do: ${todo_done(list)} of ${list.len()} done", tui.TextOptions { width: .Fill, height: .Fixed { cells: 1 }, foreground: th.title.foreground, bold: true })
-    for (line, state) in todo_lines(list, height - 1) {
-        let color = match state {
-            TodoState.Done => th.faint.foreground,
-            TodoState.Active => th.text.foreground,
-            TodoState.Pending => th.quiet.foreground,
+    let done = todo_done(list)
+    let full = done * 16 / list.len()
+    let g = v.open_rich(whole(th.quiet.foreground))
+    v.span(" To do  ", strong(th.title.foreground))
+    v.span("━".repeat(full), plain(if done == list.len() { th.ok.foreground } else { paint(RED) }))
+    v.span("━".repeat(16 - full), plain(paint(LINE)))
+    v.span("  $done of ${list.len()} done", plain(th.quiet.foreground))
+    v.end_rich(move g)
+    for (text, state) in todo_lines(list, height - 1) {
+        let (mark, mark_color, color) = match state {
+            TodoState.Done => (" ✓ ", th.ok.foreground, th.faint.foreground),
+            TodoState.Active => (" ▸ ", paint(RED), th.text.foreground),
+            TodoState.Pending => (" ○ ", th.faint.foreground, th.quiet.foreground),
         }
-        v.text_untrusted(" $line", tui.TextOptions { width: .Fill, height: .Fixed { cells: 1 }, foreground: color, bold: state == TodoState.Active })
+        let g = v.open_rich(whole(color))
+        v.span(mark, plain(mark_color))
+        v.span(tame(text), tui.Style { foreground: color, bold: state == TodoState.Active })
+        v.end_rich(move g)
     }
 }
 
-/// The agents of this conversation in `height` lines: a summary, then those that work, went wrong and finished.
-priv fn draw_agents(s: Swarm, th: tui.Theme, height: u64, mut v: tui.View<u8>) {
+/// From how many agents on a map shows them all at once.
+priv const MAP_FROM: u64 = 6
+
+/// How many agents a line of the map has. Few ones stand apart, many close together.
+priv fn map_width(agents: u64, cols: u64) -> u64 {
+    let room = if cols > 2 { cols - 2 } else { 1 }
+    std.num.min(if agents <= room / 2 * 3 { std.num.max(room / 2, 1) } else { room }, 60)
+}
+
+priv fn map_rows(agents: u64, cols: u64) -> u64 { if agents < MAP_FROM { 0 } else { (agents + map_width(agents, cols) - 1) / map_width(agents, cols) } }
+
+/// A cell for each agent, in the order they started.
+priv fn draw_map(s: Swarm, th: tui.Theme, cols: u64, rows: u64, pace: Pace, mut v: tui.View<u8>) {
+    let width = map_width(s.agents.len() - 1, cols)
+    let cell = if width * 2 <= cols { "■ " } else { "■" }
+    for row in 0..rows {
+        let g = v.open_rich(whole(th.quiet.foreground))
+        v.span(" ", plain(th.quiet.foreground))
+        for i in row * width + 1..std.num.min((row + 1) * width + 1, s.agents.len()) {
+            let agent = s.agents[i]
+            v.span(cell, plain(match agent.state {
+                State.Working => if agent.activity.is_empty() { paint(LINE) } else if agent.activity == "needs your answer" { th.warn.foreground } else { paint(swell(pace.frame, i)) },
+                State.Failed => th.danger.foreground,
+                State.Stopped => th.faint.foreground,
+                State.Done => th.ok.foreground,
+            }))
+        }
+        v.end_rich(move g)
+    }
+}
+
+/// The agents of this conversation in `height` lines: a summary, a map of them, then those that work, went wrong and
+/// finished.
+priv fn draw_agents(s: Swarm, th: tui.Theme, cols: u64, height: u64, pace: Pace, mut v: tui.View<u8>) {
     let total = s.agents.len() - 1
     let counts = [0u64, 0, 0, 0]
     for i in 1..s.agents.len() { counts[rank(s.agents[i].state)] += 1 }
-    let text = "${counts[0]} working, ${counts[3]} done"
-    if counts[1] > 0 { text.push(", ${counts[1]} failed") }
-    if counts[2] > 0 { text.push(", ${counts[2]} stopped") }
-    v.text(text, tui.TextOptions { width: .Fill, foreground: th.title.foreground, bold: true })
-    let room = height - 1
+    let g = v.open_rich(whole(th.quiet.foreground))
+    v.span(" ${agent_count(total)}", strong(th.title.foreground))
+    let told = [("working", paint(RED)), ("failed", th.danger.foreground), ("stopped", th.quiet.foreground), ("done", th.ok.foreground)]
+    for i in [0u64, 3, 1, 2] { if counts[i] > 0 { v.span("  ${counts[i]} ${told[i].0}", plain(told[i].1)) } }
+    v.end_rich(move g)
+    // The map must leave room for a few names.
+    let map = map_rows(total, cols)
+    let has_map = map > 0 && map + 4 <= height
+    if has_map { draw_map(s, th, cols, map, pace, mut v) }
+    let room = height - 1 - if has_map { map } else { 0 }
     // The last line says how many did not fit.
     let shown = if total > room && room > 0 { room - 1 } else { room }
     let drawn: u64 = 0
@@ -1345,17 +1580,22 @@ priv fn draw_agents(s: Swarm, th: tui.Theme, height: u64, mut v: tui.View<u8>) {
             let agent = s.agents[i]
             if rank(agent.state) != wanted { continue }
             drawn += 1
+            let asks = agent.activity == "needs your answer"
             let (mark, color) = match agent.state {
-                State.Working => ("*", th.text.foreground),
-                State.Failed => ("!", th.danger.foreground),
-                State.Stopped => ("x", th.warn.foreground),
-                State.Done => ("+", th.ok.foreground),
+                State.Working => if asks { (" ? ", th.warn.foreground) } else { (" ● ", if agent.activity.is_empty() { paint(LINE) } else { paint(swell(pace.frame, i)) }) },
+                State.Failed => (" ✗ ", th.danger.foreground),
+                State.Stopped => (" ○ ", th.faint.foreground),
+                State.Done => (" ✓ ", th.ok.foreground),
             }
-            let what = if agent.state == State.Working { if agent.activity.is_empty() { "queued" } else { agent.activity.clone() } } else { state_name(agent.state) }
-            v.text_untrusted("$mark ${agent.id} ${agent.name}: $what", tui.TextOptions { width: .Fill, height: .Fixed { cells: 1 }, foreground: color })
+            let works = agent.state == State.Working
+            let g = v.open_rich(whole(th.quiet.foreground))
+            v.span(mark, plain(color))
+            v.span("${agent.id} ${tame(agent.name)}", plain(if works { th.text.foreground } else { th.quiet.foreground }))
+            v.span("  ${if works { tame(at_work(agent.activity)) } else { state_name(agent.state) }}", plain(if asks && works { th.warn.foreground } else { th.faint.foreground }))
+            v.end_rich(move g)
         }
     }
-    if total > drawn { v.text("  and ${total - drawn} more", tui.TextOptions { width: .Fill, foreground: th.quiet.foreground }) }
+    if total > drawn { v.text("   and ${total - drawn} more", whole(th.faint.foreground)) }
 }
 
 priv fn rank(state: State) -> u64 {
@@ -1367,31 +1607,18 @@ priv fn rank(state: State) -> u64 {
     }
 }
 
-priv fn draw_status(a: App, s: Swarm, th: tui.Theme, now: u64, mut v: tui.View<u8>) {
-    let left = " ${short_name(s.lead_model())} (${s.effort()})"
-    if s.fusion.on { left.push(" + ${short_name(s.agent_model())} (${s.worker.effort})") } else if s.agent_model() != s.lead_model() { left.push(", agents ${short_name(s.agent_model())}") }
-    if s.guard.plan { left.push(", plan mode") } else if s.guard.rule == Rule.Allow { left.push(", not asking") }
+priv fn draw_status(a: App, s: Swarm, th: tui.Theme, now: u64, cols: u64, mut v: tui.View<u8>) {
     let u = s.usage
     // The part of the limit that the conversation has reached.
     let full = if s.agents[0].tokens > 0 && s.compact_at() > 0 { "${std.num.min(s.agents[0].tokens * 100 / s.compact_at(), 100)}% full, " } else { "" }
     let speed = s.speed.text(now)
-    let right = "$full${if speed.is_empty() { "" } else { "$speed, " }}${count_text(u.input + u.cached)} in, ${count_text(u.output)} out "
-    let middle = if a.is_asking(s) && a.question.above > 0 {
-        "${a.question.above} more lines: Page Down"
-    } else if a.transcript.above > 0 {
-        "${a.transcript.above} lines below"
-    } else if !s.questions.is_empty() {
-        "${s.questions.len()} waiting for your answer"
-    } else if s.is_busy() {
-        "${s.agents[0].activity}, Esc stops"
-    } else if s.is_active() {
-        "running your command, Esc stops it"
-    } else { "" }
-    v.text(" Disk: ${s.disk_use()}", tui.TextOptions { width: .Fill, height: .Fixed { cells: 1 }, foreground: th.quiet.foreground })
+    let right = "${if cols < 60 { "" } else { full }}${if speed.is_empty() || cols < 60 { "" } else { "$speed, " }}${count_text(u.input + u.cached)} in, ${count_text(u.output)} out  "
+    let middle = if a.is_asking(s) && a.question.above > 0 { "${a.question.above} more lines: Page Down" } else if a.transcript.above > 0 { "${a.transcript.above} lines below" } else { "" }
     v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 2 }) { mut v =>
-        v.text(left, tui.TextOptions { foreground: th.quiet.foreground })
-        v.text_untrusted(middle, tui.TextOptions { width: .Fill, foreground: th.title.foreground })
-        v.text(right, tui.TextOptions { foreground: th.quiet.foreground })
+        if middle.is_empty() {
+            v.text("  ${s.disk_short()}", tui.TextOptions { width: .Fill, foreground: th.faint.foreground })
+        } else { v.text("  $middle", tui.TextOptions { width: .Fill, foreground: th.title.foreground }) }
+        v.text(right, tui.TextOptions { foreground: th.faint.foreground })
     }
 }
 
@@ -1417,6 +1644,8 @@ pub fn run_app(mut s: Swarm, mut a: App) -> u8
     let scratch: [u8; 4096] = [0; 4096]
     let events: Vec<terminal.Event> = []
     let next_frame: u64 = 0
+    let beat: u64 = 0
+    let was_active = false
     // A closed terminal must not leave commands running.
     let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Hup])?
     defer { let _ = try signals.close() }
@@ -1425,8 +1654,17 @@ pub fn run_app(mut s: Swarm, mut a: App) -> u8
         // Servers with tools also start while nobody works.
         let steps = s.is_active() || s.mcp.is_waiting()
         if steps { s.step(BUSY_WAIT_NS)? }
-        if a.take_notes(mut s) || s.is_active() { rt.mark_dirty() }
+        let seen = host.now()
+        if s.is_active() {
+            if a.busy_from_ns == 0 { a.busy_from_ns = seen }
+        } else { a.busy_from_ns = 0 }
+        // What moves goes on, and the list of agents changes without notes.
+        let active = s.is_active()
+        if a.take_notes(mut s, seen) || active != was_active || (active && seen / BEAT_NS != beat) { rt.mark_dirty() }
+        was_active = active
+        beat = seen / BEAT_NS
         a.show_question(s)
+        a.tell_asking(s, seen)
         a.notice_plan(s)
         if rt.is_dirty() { a.update_menu(s) }
         if !a.clip.is_empty() {

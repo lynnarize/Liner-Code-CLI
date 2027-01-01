@@ -38,10 +38,10 @@ pub fn logo_for(cols: u64, rows: u64, below: u64) -> Logo {
 
 priv fn row(foreground: ui.tokens.PackedColor, bold: bool) -> tui.TextOptions { tui.TextOptions { width: .Fill, height: .Fixed { cells: 1 }, foreground, bold } }
 
-/// Draws the letters and the line under them. `lines` come after that.
-pub fn draw_welcome(lines: Vec<(str, ui.tokens.PackedColor)>, th: tui.Theme, cols: u64, rows: u64, mut v: tui.View<u8>) {
+/// Draws the letters and the line under them. `lines` come after that, and then `keys` with what each is for.
+pub fn draw_welcome(lines: Vec<(str, ui.tokens.PackedColor)>, keys: Vec<(str, str)>, th: tui.Theme, cols: u64, rows: u64, mut v: tui.View<u8>) {
     let quiet = row(th.quiet.foreground, false)
-    let logo = logo_for(cols, rows, lines.len() + 2)
+    let logo = logo_for(cols, rows, lines.len() + 3)
     if logo != Logo.Small { v.text("", quiet) }
     match logo {
         Logo.Beside => for i in 0..6 { v.text("  ${LINER[i]}  ${CODE[i]}", row(ui.tokens.PackedColor.hex(REDS[i]), false)) },
@@ -58,4 +58,10 @@ pub fn draw_welcome(lines: Vec<(str, ui.tokens.PackedColor)>, th: tui.Theme, col
     v.end_rich(move g)
     v.text("", quiet)
     for (text, color) in lines { v.text_untrusted("  $text", row(color, false)) }
+    let g = v.open_rich(quiet)
+    for (key, what) in keys {
+        v.span("  $key", tui.Style { foreground: ui.tokens.PackedColor.hex(BLOOD), bold: true })
+        v.span(" $what ", tui.Style { foreground: th.quiet.foreground })
+    }
+    v.end_rich(move g)
 }

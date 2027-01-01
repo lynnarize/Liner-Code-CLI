@@ -32,7 +32,7 @@ export FIREWORKS_API_KEY=...   # or ANTHROPIC_API_KEY, or type /login in the cha
 
 `./liner-code --help` lists the options. With `--prompt`, the main agent's text goes to standard output and everything else to standard error.
 
-In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up and Down go through your earlier messages, Page Up and Page Down scroll, and Ctrl+O shows or hides long output. The line at the bottom counts what Liner Code Cli has read from disk and written to it, sessions included. It can't see what commands do. Next to the tokens is how fast the models have written since your last message, in tokens a second. It adds up all agents, and leaves out the time in which none of them was writing. A `~` marks an estimate, because the services count tokens only at the end of a reply. A message sent while the main agent works reaches it with its next request.
+In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up and Down go through your earlier messages, Page Up and Page Down scroll, and Ctrl+O shows or hides long output. `r/w 9K/33K` at the bottom is what Liner Code Cli has read from disk and written to it, sessions included. It can't see what commands do. Next to the tokens is how fast the models have written since your last message, in tokens a second. It adds up all agents, and leaves out the time in which none of them was writing. A `~` marks an estimate, because the services count tokens only at the end of a reply. A message sent while the main agent works reaches it with its next request.
 
 | Type | To |
 |---|---|
@@ -53,7 +53,9 @@ In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up 
 | `/compact` | replace a long conversation by notes |
 | `/copy`, `/export`, `/session` | copy the last reply, save the conversation as Markdown, or see what it has used |
 
-For longer work the main agent keeps a to-do list, which the chat shows above the line where you type. Another app gets it as the `plan` of the Agent Client Protocol.
+The box where you type says who is at work: its edge is red when it is your turn, grey while agents work, yellow when one needs your answer, and blue in plan mode. Its lower edge names the model. While the main agent works, a heartbeat runs beside what it does and for how long. From six agents on, a map has a cell for each: red works, yellow needs your answer, green is done. What moves is drawn ten times a second, and only while something runs, so an idle chat uses no CPU.
+
+For longer work the main agent keeps a to-do list, which the chat shows above that box. Another app gets it as the `plan` of the Agent Client Protocol.
 
 ### Plan mode
 
@@ -112,7 +114,7 @@ liner-code --provider anthropic --model claude-opus-5-6 \
   --fusion fireworks:accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast
 ```
 
-The two can come from different services, each with its own key. The status line shows both, and `/session` what each has used. It is meant for everyday work with one or a few agents, not only for many.
+The two can come from different services, each with its own key. The box where you type names both, and `/session` what each has used. It is meant for everyday work with one or a few agents, not only for many.
 
 - **The main agent takes one look, then hands the work over.** It starts one agent, or several for parts that don't depend on each other, and decides what is left open. What takes a few lines it does itself.
 - **Each agent gets your own words** and the main agent's task, so the main agent doesn't have to repeat you.

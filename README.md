@@ -6,7 +6,9 @@ It is a rewrite of the [Pi](https://github.com/earendil-works/pi) CLI as one sma
 
 ![The welcome screen: Liner Code in large red letters, powered by BLOOD](liner/docs/welcome.png)
 
-![The chat with 100 agents at work, a list of what each one is doing, and what has been read from and written to disk](liner/docs/chat.png)
+![The chat while it fixes a failing test: each step, the changed line, a heartbeat while the model thinks, and the to-do list](liner/docs/work.png)
+
+![The chat with 100 agents at work: a map with a cell for each, and a list of what each one is doing](liner/docs/chat.png)
 
 ## Why it is light
 
