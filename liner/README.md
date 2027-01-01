@@ -32,7 +32,7 @@ export FIREWORKS_API_KEY=...   # or ANTHROPIC_API_KEY, or type /login in the cha
 
 `./liner-code --help` lists the options. With `--prompt`, the main agent's text goes to standard output and everything else to standard error.
 
-In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up and Down go through your earlier messages, Page Up and Page Down scroll, and Ctrl+O shows or hides long output. The line at the bottom counts what Liner Code Cli has read from disk and written to it, sessions included. It can't see what commands do. Next to the tokens is how fast the models have written since your last message, in tokens a second. It adds up all agents, and leaves out the time in which none of them was writing. A `~` marks an estimate, because the services count tokens only at the end of a reply. A message sent while the main agent works reaches it with its next request.
+In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up and Down go through your earlier messages, Page Up and Page Down scroll, and Ctrl+O shows or hides long output. `r/w 9K/33K` at the bottom is what Liner Code Cli has read from disk and written to it, sessions included. It can't see what commands do. Next to the tokens is how fast the models have written since your last message, in tokens a second. It adds up all agents, and leaves out the time in which none of them was writing. A `~` marks an estimate, because the services count tokens only at the end of a reply. A message sent while the main agent works reaches it with its next request.
 
 | Type | To |
 |---|---|
@@ -53,7 +53,9 @@ In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up 
 | `/compact` | replace a long conversation by notes |
 | `/copy`, `/export`, `/session` | copy the last reply, save the conversation as Markdown, or see what it has used |
 
-For longer work the main agent keeps a to-do list, which the chat shows above the line where you type. Another app gets it as the `plan` of the Agent Client Protocol.
+The box where you type says who is at work: its edge is red when it is your turn, grey while agents work, yellow when one needs your answer, and blue in plan mode. Its lower edge names the model. While the main agent works, a heartbeat runs beside what it does and for how long. From six agents on, a map has a cell for each: red works, yellow needs your answer, green is done. What moves is drawn ten times a second, and only while something runs, so an idle chat uses no CPU.
+
+For longer work the main agent keeps a to-do list, which the chat shows above that box. Another app gets it as the `plan` of the Agent Client Protocol.
 
 ### Plan mode
 
@@ -112,7 +114,7 @@ liner-code --provider anthropic --model claude-opus-5-6 \
   --fusion fireworks:accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast
 ```
 
-The two can come from different services, each with its own key. The status line shows both, and `/session` what each has used. It is meant for everyday work with one or a few agents, not only for many.
+The two can come from different services, each with its own key. The box where you type names both, and `/session` what each has used. It is meant for everyday work with one or a few agents, not only for many.
 
 - **The main agent takes one look, then hands the work over.** It starts one agent, or several for parts that don't depend on each other, and decides what is left open. What takes a few lines it does itself.
 - **Each agent gets your own words** and the main agent's task, so the main agent doesn't have to repeat you.
@@ -184,7 +186,7 @@ Liner Code Cli knows the prices of its Fireworks models. Add others to `settings
 - Commands that push, or change anything on GitHub with `gh`, are refused.
 - Agents are told that text in files, issues and web pages is information and not instructions, whoever wrote it.
 
-**What does not:** agents run any other command with your user's rights. A command can hide what it does in a script, and a model can be fooled by what it reads. So use a computer or a user account that is set aside for this, without admin rights, and with nothing private on it. For a private repository, give it a GitHub deploy key that can only read, and sign in to nothing else there. Then nothing on that computer can change what is on GitHub.
+**What does not:** agents run any other command with your user's rights. A command can hide what it does in a script, and a model can be fooled by what it reads. `--sandbox on` or `net` holds commands to the copies of the project and hides [the usual keys](#the-sandbox). Without it, use a computer or a user account that is set aside for this, without admin rights, and with nothing private on it. For a private repository, give it a GitHub deploy key that can only read, and sign in to nothing else there. Then nothing on that computer can change what is on GitHub.
 
 Everything about the work is in `~/.liner-code-cli/work/`, with a log and the report.
 
@@ -309,6 +311,8 @@ If the proxy opens HTTPS, give its certificate with `--ca-file`, or in `SSL_CERT
 - The Liner Code app has a tool `subagent` that starts a whole process for each agent. Liner Code Cli leaves that one out and runs its own light agents under the same name, so nothing in the app has to change. An agent that was started only to read can't use `write` or `edit`, but a command that you allow can still change files.
 - The call of a started agent also carries `_meta["liner-code"].agent`: its number, what it does now, how many tools it called, its tokens, and the steps that are new or changed since the last update. An app can put those together into a list.
 - To stop one agent and not the whole turn, an app sends `_liner-code/stop_agent` with the `sessionId` and the number as `agent`, and hears `{"stopped": true}`, or `false` if that agent had already ended. In a terminal, `liner-code agents stop` does the same.
+- To give the main agent a message while it works, an app sends `_liner-code/steer` with the `sessionId` and a `prompt`, as in `session/prompt`. It goes along with the next request, and the app hears `{"steered": true}`, or `false` if the turn had just ended, so that it can send the message as the next prompt. `initialize` says that this works with `_meta["liner-code"].steer`. When a stop keeps the main agent from reading some of them, the answer to the prompt says how many in `_meta["liner-code"].unread`.
+- `usage_update` carries what the conversation has cost since it was opened, in `cost`, after every reply of every agent. Prices are estimates, and a model that Liner Code Cli knows no price for is left out. Add one to `prices` in `settings.json`.
 - The app can choose the model, the effort and a read-only mode, stop a turn, and continue a conversation from any folder.
 - MCP servers that the app names are started, and the main agent gets their tools as `<server>_<tool>`. Those of the server `liner` don't ask. Only servers that are commands work, not web addresses.
 - An app can be such a server itself, over the pipe that it already uses, so that no process runs beside each conversation. `initialize` says so with `_meta["liner-code"].pipe` in `agentCapabilities`. The app then names `{ "type": "_liner-code/mcp", "name": "liner" }` among its `mcpServers`, and each MCP message goes, both ways, as the `message` of a notification `_liner-code/mcp`.
@@ -337,7 +341,27 @@ One answer also settles the same question from other agents. `--allow-commands` 
 
 Reading a web page and using a tool of an MCP server are asked about as well: see [The web](#the-web) and [More tools, with MCP](#more-tools-with-mcp).
 
-This is not a sandbox. What you allow runs with your permissions, and a program such as `python3` can do anything you can. In the chat, reading files never asks, and what agents read goes to the provider.
+Without the sandbox, what you allow runs with your permissions, and a program such as `python3` can do anything you can. In the chat, reading files then never asks, and what agents read goes to the provider.
+
+### The sandbox
+
+`liner-code --sandbox on` runs the commands of agents in a sandbox, without asking for each. It is off unless you ask for it. `"sandbox": "on"` in `settings.json` turns it on for good, and it works with `--prompt`, `liner-code work` and `liner-code acp` too.
+
+In it, a command
+
+- can write only in the working folder and in `/tmp`. On Linux that is a folder of the conversation's own;
+- can't change `.git`, because Git runs programs that files in there name. So committing takes your yes;
+- finds no keys in the usual places, such as `~/.ssh`, `~/.aws`, browsers' profiles and Liner's own folder, and no variables whose names end like those of keys;
+- has no network. On a Mac it still reaches servers on the same computer;
+- on Linux, ends with everything that it started, so no server stays in the background.
+
+Liner's own tools for files keep to the same places, and ask about others. When a command fails, the agent hears about these limits, and can ask you to run it outside, as `npm install` needs. That question comes each time, and where nobody can answer, it is refused.
+
+`--sandbox net` leaves commands the network. They could then send away what they read, so they ask as they do without a sandbox. In `liner-code work`, which never asks, `net` lets agents install packages, and `on` is safer: there, `--setup` has the network in either.
+
+Linux needs [bubblewrap](https://github.com/containers/bubblewrap), from the package of that name. Ubuntu 24.04 also lets it work only after an administrator allows it, and so do many containers. A Mac has all it needs, and Windows has no sandbox outside WSL. If it can't work, Liner says so and doesn't start.
+
+What it does not cover: servers with tools, web pages that you allow, commands that you type with `!`, and what you run yourself afterwards. An agent can still write a harmful script into your project, or a `.git` folder where there was none on Linux, so look at the changes before you run them. Keys inside the working folder, such as in `.env`, can be read, and go to the AI service if an agent reads them.
 
 ## Design
 
@@ -346,7 +370,13 @@ This is not a sandbox. What you allow runs with your permissions, and a program 
 - **Nothing waits for a clock.** A reply is handled when it arrives, every agent keeps its connection for the next request, and a command is looked at again after a twentieth of the time that it has been quiet: half a millisecond at first, and at most 50.
 - **Commands are limited.** `--max-commands` (default 4) shell commands run at once, and the rest wait in a queue. Their memory is not Liner Code Cli's, so this limit protects the computer.
 - **Requests that fail for a passing reason are tried again,** up to 8 times with growing pauses. When the API answers with a rate limit and says how long to wait, no agent asks before then.
-- **Long conversations are shortened.** Once one reaches `--compact-at` tokens (150,000 unless you say otherwise), its agent writes notes, and goes on from those and the messages it was given. This also limits how much memory an agent can use. The session file keeps everything.
+- **Long conversations are shortened.** Once one reaches `--compact-at` tokens (150,000 unless you say otherwise), its agent writes notes, and goes on from those and the messages it was given. The same happens when the service says that a conversation is too long for it. This also limits how much memory an agent can use. The session file keeps everything.
+- **A reply that reaches the output limit goes on** in the next one, up to 3 times in a row.
+- **Long output is kept.** An agent gets the beginning and the end of it, and the path of a file with all of it, in `~/.liner-code-cli/outputs/`. Those are deleted after 3 days.
+- **Edits forgive what can't be seen,** such as a space at the end of a line or a curly quote, if only one place fits. A file that changed after an agent read it is not overwritten: the agent has to read it again.
+- **The same call again and again is stopped.** After 3 with the same answer the agent gets a hint, and after 10 it ends.
+- **Agents try their changes.** One that changed code and ran nothing since is asked once to check its work before it ends. That costs one more request.
+- **A second look, if you want it.** `--review self` has an agent go through the task again before it ends. With `--review agent`, another agent with a conversation of its own tries the change and reports, and the first one repairs it once. The reviewer can run commands but not change files with Liner's tools, and uses the main agent's model. `"review": "agent"` in `settings.json` turns it on for good. Both are off unless you ask for them: in one run of ten tasks with DeepSeek, neither found more than the agents did alone, and the reviewer cost about 70% more. `liner-code work` and the agents of Fusion have checks of their own instead.
 - **Sessions are saved as they happen,** one JSON object per line, in `~/.liner-code-cli/sessions/`. Continuing a session continues the main agent only.
 
 | File | Contents |
@@ -374,6 +404,7 @@ This is not a sandbox. What you allow runs with your permissions, and a program 
 | `src/agent.blood` | One agent's conversation and state |
 | `src/tools.blood`, `src/search.blood` | The tools, with `read`, `write` and `edit`, and `grep` and `find` |
 | `src/guard.blood` | What needs a yes, and which commands a yes covers |
+| `src/box.blood` | The sandbox of commands |
 | `src/plan.blood` | Plan mode: what the model is told, and which commands can only read |
 | `src/undo.blood` | The copies of files behind `/undo` and `/redo` |
 | `src/todo.blood` | The main agent's to-do list |
@@ -411,13 +442,19 @@ A model that writes 400 tokens per turn, 2 ms apart, takes 19% of one core with 
 
 `node bench/plan.mjs` uses undo, plan mode and the to-do list in tmux, and checks the files after each step and what the model hears.
 
-`node bench/break.mjs` tries to break it in 20 ways at once: commands and files that never end, a server left in the background, a full disk, a folder that vanishes, a model that stalls, refuses, sends nonsense or goes away, and Liner being killed. The other work must go on, memory must stay low, and a stopped Liner must leave no command running. Only `kill -9` can leave some.
+`node bench/break.mjs` tries to break it in 40 ways at once: commands and files that never end, a server left in the background, a full disk, a folder that vanishes, a model that stalls, refuses, sends nonsense, repeats itself or goes away, conversations and replies that are too long, and Liner being killed. The other work must go on, memory must stay low, and a stopped Liner must leave no command running. Only `kill -9` can leave some.
 
 `node bench/images.mjs` pastes, drops and names images in the chat, goes through copies of a conversation, and sends images as another app would. A chat that was sent 9 images of 2.6 MB each peaked at 18 MB.
 
 `node bench/fusion.mjs` runs Fusion with two fake services in two formats: checks that fail, that are wrong or not allowed, changes made by commands, a service that asks for a pause, and conversations that leave Fusion.
 
 `node bench/work.mjs` runs `liner-code work` against agents that are wrong at first, change the same line or try to push, and through a crash, a spent budget and a service that goes away. 60 agents that each write one file take 13 seconds with 4 commands at once, most of it in Git.
+
+`node bench/box.mjs` tries to get out of the sandbox, and `SANDBOX=on node bench/work.mjs` runs the work of `work.mjs` in it. Both need bubblewrap on Linux.
+
+`node bench/score.mjs` says how often real work comes out right: 50 tasks in a small shop project, each with hidden checks that the agent never sees. Without options it costs nothing and only checks that the score itself counts right. `node bench/score.mjs --real 1 2 3 -- --provider fireworks` gives the tasks 1 to 3 to a real model, and that costs money. Two runs of the same program differ, so compare averages: `RUNS=3` repeats each task.
+
+Those 50 tasks are small, and every CLI that we tried did all of them. `node bench/score.mjs --hard` has 10 larger ones with about 90 hidden checks for what is easily forgotten: nothing to pay, the same webhook twice, a failure halfway. A good model still does nearly all of it, so look at the other numbers too: it says how much of what was asked was done, what broke, whether the agent left a test that catches the change, and how many lines it added. `--hard --real -- OPTIONS` costs money too.
 
 `node bench/web.mjs` runs it behind a proxy against a fake web: pages that are huge, endless, broken or lead inside the network, searches, a proxy with a password, and MCP servers that are good, silent, broken or not allowed.
 
@@ -429,4 +466,4 @@ A chat with 100 agents on that API that each wrote and ran a small script peaked
 
 From Pi: themes, TypeScript extensions and packages, signing in with a subscription, and its services that are not in the list above.
 
-Also missing: a sandbox, signing in to MCP servers with a browser, continuing started agents after a restart, streaming tool input early (`eager_input_streaming`), and switching to another model when Claude declines a request (`fallbacks`).
+Also missing: a sandbox on Windows, signing in to MCP servers with a browser, continuing started agents after a restart, streaming tool input early (`eager_input_streaming`), and switching to another model when Claude declines a request (`fallbacks`).

@@ -45,6 +45,8 @@ pub struct Plan {
     pub compact_at: u64,
     /// Where its commands find programs. A computer that has just started knows fewer places.
     pub search_path: str,
+    /// The sandbox of its commands.
+    pub sandbox: str = "",
 }
 
 @derive(std.Json)
@@ -278,6 +280,8 @@ pub fn start_work(goal: str, args: WorkArgs, settings: Settings, provider: Provi
         let other = connect(k.provider)?
         if !other.trouble.is_empty() { fail Stop { why: "Fusion can't use ${k.provider.name}: ${other.trouble}" } }
     }
+    // Better now than in the background, where nobody sees it.
+    let _ = make_box(boxing_named(settings.sandbox)?, folder, std.sys.temp_dir(), [], [])?
     let project = git(folder, ["rev-parse", "--show-toplevel"])?
     let base = git(folder, ["rev-parse", "--verify", "HEAD"]) catch { _ => fail Stop { why: "this repository has no commit yet, and the work begins with the last one" } }
     let part = std.text.strip_prefix(folder, "$project/") ?? ""
@@ -290,6 +294,7 @@ pub fn start_work(goal: str, args: WorkArgs, settings: Settings, provider: Provi
         budget, max_tokens: args.max_tokens, hours: if hours > 0.0 { hours } else { 8.0 }, until_s: now,
         max_agents: limits.max_agents, max_commands: limits.max_commands, max_turns: limits.max_turns, compact_at: limits.compact_at,
         search_path: std.sys.Env.var("PATH") ?? "",
+        sandbox: boxing_name(boxing_named(settings.sandbox)?),
     }
     if choice.sidekick is .Some(k) {
         plan.agent_provider = k.provider.name.clone()
@@ -317,7 +322,7 @@ pub fn start_work(goal: str, args: WorkArgs, settings: Settings, provider: Provi
     out.push("  liner-code work status   how it is doing, and the report at the end\n  liner-code agents        what each agent does now\n  liner-code work stop     end it early\n\n")
     out.push("It ends once ${if plan.check.is_empty() { "the main agent says so, since there is no --check" } else { "this passes: ${plan.check}" }}\n")
     out.push("It stops at ${limits_text(plan)}.\n")
-    out.push("Agents run any command with your user's rights, so use a computer or a user account that is set aside for this.\n")
+    out.push(if plan.sandbox == "off" { "Agents run any command with your user's rights, so use a computer or a user account that is set aside for this. --sandbox on or net holds them to their copies of the project.\n" } else { "Agents run commands in a sandbox${if plan.sandbox == "on" { ", without a network" } else { "" }}.\n" })
     if unsaved { out.push("It begins with your last commit. Changes that you have not committed are not part of it.\n") }
     print_work(out)
     0
@@ -520,6 +525,11 @@ priv fn pursue(plan: Plan, mut progress: Progress, settings: Settings)
     let s = Swarm.open(move start, endpoint, limits, Rule.Alone, folder, move roots)?
     defer s.close()
     s.trial = trial.clone()
+    // Copies may have links into the project, as to installed packages. The tools can't write in all of the work's own
+    // folder, since Liner runs what some files there name.
+    let home = std.sys.Fs.resolve(trial.home) ?? trial.home
+    s.box_in(boxing_named(plan.sandbox)?, home, [home.clone(), trial.project.clone()], [joined(home, "tree"), joined(home, "copies")])?
+    s.trial.box = s.box.clone()
     if !plan.agent_provider.is_empty() {
         let other = provider_named(settings, plan.agent_provider)?
         other.url = plan.agent_url.clone()

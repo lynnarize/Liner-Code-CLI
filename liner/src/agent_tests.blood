@@ -143,3 +143,64 @@ test "edits match the original text once each" {
         assert (try apply_changes(text, changes)) is .Err(_)
     }
 }
+
+test "what the output limit cut is left out, and the rest stays as it came" {
+    let whole = fed(STREAM.replace("\"stop_reason\":\"tool_use\"", "\"stop_reason\":\"max_tokens\""), 64)
+    assert whole.ending() is Ending.Cut
+    whole.keep_whole()
+    assert whole.calls.len() == 1 && (whole.message() ?? "").contains("\"input\":{\"command\":\"ls\"}")
+    let cut = fed(STREAM.replace("\"stop_reason\":\"tool_use\"", "\"stop_reason\":\"max_tokens\"").replace("and\\\":\\\"ls\\\"}", "and"), 64)
+    assert cut.ending() is Ending.Cut
+    cut.keep_whole()
+    assert cut.calls.is_empty() && (cut.message() ?? "") == r#"{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"c2ln+/="},{"type":"text","text":"café \"now\""}]}"#
+    // Thinking alone can't end a message.
+    let thought = STREAM[0..STREAM.find("data: {\"type\":\"content_block_start\",\"index\":1") ?? 0]
+    let only = fed("$thought${STREAM[STREAM.find("data: {\"type\":\"message_delta") ?? 0..STREAM.len()].replace("tool_use", "max_tokens")}", 64)
+    assert only.ending() is Ending.Cut
+    only.keep_whole()
+    assert only.message().is_none()
+}
+
+test "a conversation that is too long is told from other faults" {
+    for why in ["prompt is too long: 210000 tokens > 200000 maximum", "input length and `max_tokens` exceed context limit: 190000 + 64000 > 200000", "This model's maximum context length is 131072 tokens", "Your input exceeds the context window of this model."] {
+        assert http_ending(400, "", "{\"error\":{\"type\":\"invalid_request_error\",\"message\":${quoted(why)}}}") is Ending.TooLong { .. }
+    }
+    assert http_ending(400, "", "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages.3: image exceeds 5 MB maximum\"}}") is Ending.Failed { .. }
+    assert http_ending(429, "", "{\"error\":{\"type\":\"x\",\"message\":\"too many input tokens for this minute\"}}") is Ending.Retry { .. }
+}
+
+test "a history for notes keeps its end and gets shorter each time" {
+    let history = std.bytes.Bytes.new()
+    for i in 0..40 {
+        if i > 0 { history.push_str(",") }
+        history.push_str("${user_message("ask $i ${"x".repeat(5000)}")},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"did $i\"}]}")
+    }
+    let once = short_history(history, 1)
+    let twice = short_history(history, 3)
+    assert once.contains("You: did 39") && once.contains("bytes left out]") && once.len() < history.len() / 2 + 2000
+    assert twice.contains("You: did 39") && !twice.contains("You: did 0\n") && twice.len() < history.len() / 8 + 2000
+    assert twice.contains("parts left out") && twice.ends_with(NOTES_PLEASE)
+}
+
+/// Calls `name` once, gets `text`, and returns what the model is told.
+priv fn round(mut a: Agent, name: str, input: str, text: str) -> str {
+    a.reply.calls = [ToolCall { id: "x", name: name.clone(), input: input.clone() }]
+    a.expect_results()
+    a.set_result(0, ToolResult { text: text.clone() })
+    a.take_results() ?? ""
+}
+
+test "an agent that repeats a call with the same result is told so" {
+    let a = Agent { id: 1, name: "a" }
+    assert !round(mut a, "grep", "{}", "no matches").contains("[Liner: ")
+    assert !round(mut a, "read", "{}", "text").contains("[Liner: ")
+    assert !round(mut a, "grep", "{}", "no matches").contains("[Liner: ")
+    assert round(mut a, "grep", "{}", "no matches").contains("3 times now")
+    assert !round(mut a, "grep", "{}", "a match").contains("[Liner: ")
+    for _ in 3..MOST_REPEATS { round(mut a, "grep", "{}", "no matches") }
+    assert a.repeats == MOST_REPEATS
+    a.revive()
+    assert a.repeats == 0
+    // A bot can wait for a message again and again.
+    for _ in 0..30 { assert !round(mut a, "liner_wait", "{}", "nothing").contains("[Liner: ") }
+}

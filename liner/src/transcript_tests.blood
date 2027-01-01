@@ -65,13 +65,39 @@ test "a long output folds to its end, and a change to its start" {
     let long = ""
     for i in 1..21 { long.push("+$i\n") }
     let t = Transcript {}
-    let first = t.add_call("bash: x")
-    let second = t.add_call("edit y")
+    let first = t.add_call("Ran", "x", Standing.Done)
+    let second = t.add_call("Changing", "y", Standing.Running)
     t.attach(second, long, true)
     t.attach(first, long, false)
     let text = shown(t)
-    assert text.starts_with("bash: x|... 12 more lines, Ctrl+O shows them|+13|") && text.contains("|+20|edit y|+1|")
+    assert text.starts_with("Ran x|... 12 more lines, Ctrl+O shows them|+13|") && text.contains("|+20|Changing y|+1|")
     assert text.ends_with("|+8|... 12 more lines, Ctrl+O shows them|")
+    t.tell(second, "Changed", "y", Standing.Done)
+    assert shown(t) == text.replace("Changing y", "Changed y")
+    let change = t.visible(9)[0]
+    assert change.text == "+1" && change.step == Standing.Done && change.spans[0].look == Look.Added && change.spans[0].end == 2
     t.toggle_fold()
     assert t.height() == 42
+}
+
+test "a reply after a hidden call begins on a line of its own" {
+    let t = Transcript {}
+    t.stream("Fixed.")
+    t.end_reply()
+    t.stream("\n")
+    t.stream("Try it")
+    t.stream(" now.")
+    assert shown(t) == "Fixed.||Try it now.|" && t.latest == "Try it now."
+}
+
+test "what a call says changes with how it stands, and its output stays" {
+    let t = Transcript {}
+    let (verb, what) = say_call(Tool.Bash { command: "npm test" }, Standing.Asking)
+    let call = t.add_call(verb, what, Standing.Asking)
+    assert shown(t) == "Asks to run npm test|"
+    t.attach(call, "one\ntwo", false)
+    let (done, _) = say_call(Tool.Bash { command: "npm test" }, Standing.Done)
+    t.tell(call, done, what, Standing.Done)
+    assert shown(t) == "Ran npm test|one|two|"
+    assert t.visible(3)[2].spans[0].start == 0 && t.visible(3)[2].spans[0].end == 3 && t.visible(3)[2].spans[0].look == Look.Quiet
 }

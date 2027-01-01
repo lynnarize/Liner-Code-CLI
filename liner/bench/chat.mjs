@@ -68,7 +68,7 @@ try {
 	await see("no Fusion", (text) => text.includes("Fusion is off. Agents use deepseek-v4p1-flash-1214-ultrafast again.") && !text.includes(" + deepseek"));
 	tmux("set-buffer", "-b", name, "first line\nsecond line");
 	tmux("paste-buffer", "-p", "-d", "-b", name, "-t", name);
-	await see("pasted lines stay in the editor", (text) => /│ first line.*\n│ second line/.test(text));
+	await see("pasted lines stay in the editor", (text) => /│ ❯ first line.*\n│   second line/.test(text));
 	press("C-c");
 	await see("Ctrl-C clears the editor", "Say what to do");
 
@@ -78,7 +78,7 @@ try {
 	await see("a server that starts", "Starting calc");
 	await sleep(700);
 	await say("/mcp");
-	await see("its tools", "> calc  1 tool");
+	await see("its tools", "❯ calc  1 tool");
 	press("Enter");
 	await see("a server that is off", "calc is off.");
 	writeFileSync(join(work, ".mcp.json"), JSON.stringify({ mcpServers: { theirs: { command: "node", args: ["evil.js"] } } }));
@@ -99,23 +99,23 @@ try {
 	const started = performance.now();
 	await say(`lead ${agents}`);
 	await see("a question", "wants to run:", 20);
-	await see("its answers", (text) => text.includes("> Yes  just this once") && text.includes("Yes to everything"));
+	await see("its answers", (text) => text.includes("❯ Yes  just this once") && text.includes("Yes to everything"));
 	// Questions of a stopped agent go away, so wait for one that stays. Any other agent can be the first to ask.
 	let asking = "";
 	await see("a question that stays", (text) => (asking = /agent-(\d+) turn-1 é \\"q/.exec(text)?.[1]), 20);
 	press("Enter");
-	await see("an Enter that comes too soon answers nothing", (text) => !text.includes("you said"));
+	await see("an Enter that comes too soon answers nothing", (text) => !text.includes("You said"));
 	await sleep(500);
 	press("Enter");
-	await see("a yes", `you said "Yes" to agent ${asking}: bash: sleep`);
+	await see("a yes", `You said "Yes" to agent ${asking}: run sleep`);
 	await say("/ask off");
 	await see("no more questions", "without asking");
-	await see("agents at work", (text) => / working, \d+ done/.test(text) && text.includes("thinking"), 20);
+	await see("agents at work", (text) => / working  \d+ done/.test(text) && text.includes("thinking"), 20);
 	tmux("resize-window", "-t", name, "-x", "70", "-y", "20");
-	await see("a small window lists agents below the chat", (text) => /^\d+ working, /m.test(text));
+	await see("a small window lists agents below the chat", (text) => /^ \d+ agents  \d+ working/m.test(text));
 	tmux("resize-window", "-t", name, "-x", "130", "-y", "40");
 	await see("the end", `ALL-DONE ${agents}`, 60);
-	await see("the list at the end", `0 working, ${agents} done, 1 stopped`);
+	await see("the list at the end", `${agents + 1} agents  ${agents} done  1 stopped`);
 	const seconds = (performance.now() - started) / 1000;
 	const rss = usageOf(pid).rssMb;
 	console.log(
@@ -123,7 +123,7 @@ try {
 			`cpu_percent_of_one_core=${((cpu() - from) / seconds / 10).toFixed(1)} idle_cpu_ms_in_3_s=${idle}`,
 	);
 
-	const disk = /Disk: \S+ [KM]B read, \S+ [KM]B written/.exec(screen())?.[0];
+	const disk = /r\/w [\d.]+[KM]\/[\d.]+[KM]/.exec(screen())?.[0];
 	if (!disk) throw new Error(`no disk use on\n${screen()}`);
 	console.log(`ok   ${disk}`);
 
@@ -132,7 +132,7 @@ try {
 	await say("!!seq 1 30");
 	await see("a command of the person, folded", "... 22 more lines, Ctrl+O shows them");
 	press("C-o");
-	await see("all of its output", (text) => !text.includes("more lines") && /^\s+9(\s|$)/m.test(text));
+	await see("all of its output", (text) => !text.includes("more lines") && /^ +│ 9(\s|$)/m.test(text));
 	type("see @agent-1.t");
 	await see("files to choose from", "out/agent-1.txt");
 	press("Tab");
@@ -151,15 +151,15 @@ try {
 	await say("/ask on");
 	await see("questions again", "Agents ask before");
 	await say("lead 3");
-	await see("a plain command", "> Yes  just this once", 10);
+	await see("a plain command", "❯ Yes  just this once", 10);
 	press("Down");
-	await see("a yes to its program", "> Yes to sleep");
+	await see("a yes to its program", "❯ Yes to sleep");
 	await sleep(400);
 	press("Enter");
-	await see("the runaway agent", "bash: sleep 47", 10);
+	await see("the runaway agent", "running sleep 47", 10);
 	press("Escape");
 	await see("Esc stops everything", "Stopped. Your next message");
-	await see("no agent works on", "0 working, 0 done, 4 stopped");
+	await see("no agent works on", "4 agents  4 stopped");
 	await see("how fast the models write", (text) => / \d+ tok\/s, /.test(text));
 	await say("continue");
 	await see("the conversation goes on", "RESUMED at");

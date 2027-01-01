@@ -68,6 +68,18 @@ jobs:
         run: node bench/web.mjs
       - name: Working on its own
         run: node bench/work.mjs
+      # Ubuntu lets only programs with a profile of their own make the namespaces that bubblewrap needs.
+      - name: Install the sandbox
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: The sandbox
+        run: |
+          node bench/box.mjs
+          SANDBOX=on node bench/work.mjs
+      - name: The score counts right
+        run: node bench/score.mjs && node bench/score.mjs --hard
       - name: Fusion
         run: node bench/fusion.mjs
       - name: The chat

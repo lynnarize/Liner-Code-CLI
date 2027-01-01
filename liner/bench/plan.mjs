@@ -1,4 +1,4 @@
-// Uses undo, plan mode and the to-do list in the chat as a person would, in tmux, against a small fake model that
+// Uses undo─ plan mode ─ and the to-do list in the chat as a person would, in tmux, against a small fake model that
 // checks what it hears of them.
 // Usage: node bench/plan.mjs   (needs tmux)
 import { execFileSync } from "node:child_process";
@@ -87,13 +87,13 @@ try {
 	await see("nothing to undo", "there is nothing to take back");
 
 	await say("first change");
-	await see("the to-do list", (text) => text.includes("To do: 1 of 3 done") && text.includes("[x] step 1") && text.includes("[>] step 2") && text.includes("[ ] step 3"));
+	await see("the to-do list", (text) => text.includes("1 of 3 done") && text.includes("✓ step 1") && text.includes("▸ step 2") && text.includes("○ step 3"));
 	await see("a question", "wants to run:");
 	await sleep(500);
 	press("Enter");
 	await see("the end of the first", "FIRST-DONE");
 	await say("second change");
-	await see("the end of the second", (text) => text.includes("SECOND-DONE") && text.includes("To do: 3 of 3 done") && !text.includes("[x] step 1"));
+	await see("the end of the second", (text) => text.includes("SECOND-DONE") && text.includes("3 of 3 done") && !text.includes("✓ step 1"));
 	expect("both changes", text("a.txt") === "three\n" && text("new/b.txt") === "b\n");
 
 	await say("/undo");
@@ -118,10 +118,10 @@ try {
 	expect("the beginning again", text("a.txt") === "one\n");
 
 	press("BTab");
-	await see("plan mode", (text) => text.includes(", plan mode") && text.includes("Say what to plan"));
+	await see("plan mode", (text) => text.includes("─ plan mode ─") && text.includes("Say what to plan"));
 	await say("plan it");
 	await see("a command is asked about", "only plans, but this may change something:");
-	await see("only yes and no", (text) => text.includes("> Yes  just this once") && !text.includes("Yes to"));
+	await see("only yes and no", (text) => text.includes("❯ Yes  just this once") && !text.includes("Yes to"));
 	expect("the model heard of the undo", String(heard.at(-1).before).startsWith("Files have changed, because I used /undo."));
 	await sleep(500);
 	press("Down", "Enter");
@@ -133,11 +133,11 @@ try {
 	expect("why, for the model", heard.at(-1).results[0].includes("plan mode is on") && heard.at(-1).asked.includes("<plan-mode>on"));
 	await say("what is open");
 	await see("another message first", "Which one do you want?");
-	await see("no yes to a question", (text) => !text.includes("Go ahead with this plan?") && text.includes(", plan mode"));
+	await see("no yes to a question", (text) => !text.includes("Go ahead with this plan?") && text.includes("─ plan mode ─"));
 	await say("/quit");
 	await see("the shell again", "Continue with:");
 	await say(`clear; ${open("--continue")}`);
-	await see("plan mode in a later run", ", plan mode");
+	await see("plan mode in a later run", "─ plan mode ─");
 	await say("plan it");
 	await see("the question again", "only plans");
 	await sleep(500);
@@ -150,7 +150,7 @@ try {
 	press("Enter");
 	await see("the work on the plan", "PLAN-DONE");
 	expect("the planned file", text("planned.txt") === "yes\n" && heard.at(-1).asked.includes("<plan-mode>off"));
-	await see("plan mode is over", (text) => !text.includes(", plan mode") && text.includes("Say what to do"));
+	await see("plan mode is over", (text) => !text.includes("─ plan mode ─") && text.includes("Say what to do"));
 	await say("after it");
 	await see("a plain message", "AFTER-DONE");
 	expect("without a note", heard.at(-1).asked === "after it");

@@ -28,6 +28,10 @@ pub struct Settings {
     pub proxy: str = "",
     /// `off` switches web search off.
     pub search: str = "",
+    /// The sandbox for the commands of agents: `on`, `net` or empty for none.
+    pub sandbox: str = "",
+    /// Who looks at a change again before its agent ends: `self`, `agent` or empty for nobody.
+    pub review: str = "",
     /// Sites whose pages agents may read without asking.
     pub sites: Vec<str> = [],
 }
@@ -119,6 +123,8 @@ pub fn settings_from(text: str) -> Settings fails { std.json.Bad, Stop } {
         prices,
         proxy: root.str_or("proxy", "")?,
         search: root.str_or("search", "")?,
+        sandbox: root.str_or("sandbox", "")?,
+        review: root.str_or("review", "")?,
         sites: sites_in(root)?,
     }
 }

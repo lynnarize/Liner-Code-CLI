@@ -47,7 +47,7 @@ pub fn todo_headline(list: Vec<Todo>) -> str {
     "to-do list: ${todo_done(list)} of ${list.len()} done$now"
 }
 
-/// The lines of the list that fit in `room`, around the item that is worked on.
+/// The items of the list that fit in `room`, around the one that is worked on.
 pub fn todo_lines(list: Vec<Todo>, room: u64) -> Vec<(str, TodoState)> {
     let out: Vec<(str, TodoState)> = []
     let shown = std.num.min(room, list.len())
@@ -55,14 +55,7 @@ pub fn todo_lines(list: Vec<Todo>, room: u64) -> Vec<(str, TodoState)> {
     while at < list.len() && list[at].state == TodoState.Done { at += 1 }
     // One that is done stays above it, and the rest of the room is for what comes.
     let from = std.num.min(if at > 0 { at - 1 } else { 0 }, list.len() - shown)
-    for i in from..from + shown {
-        let mark = match list[i].state {
-            TodoState.Done => "[x]",
-            TodoState.Active => "[>]",
-            TodoState.Pending => "[ ]",
-        }
-        out.push(("$mark ${list[i].text}", list[i].state))
-    }
+    for i in from..from + shown { out.push((list[i].text.clone(), list[i].state)) }
     out
 }
 
@@ -70,7 +63,14 @@ pub fn todo_lines(list: Vec<Todo>, room: u64) -> Vec<(str, TodoState)> {
 pub fn todo_note(list: Vec<Todo>) -> str {
     if todo_done(list) == list.len() { return "" }
     let lines: Vec<str> = []
-    for (line, _) in todo_lines(list, list.len()) { lines.push(line.clone()) }
+    for item in list {
+        let mark = match item.state {
+            TodoState.Done => "[x]",
+            TodoState.Active => "[>]",
+            TodoState.Pending => "[ ]",
+        }
+        lines.push("$mark ${item.text}")
+    }
     "\n\nThe to-do list that the user sees now:\n\n${std.text.join(lines, "\n")}"
 }
 

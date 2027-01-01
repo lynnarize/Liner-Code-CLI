@@ -63,6 +63,27 @@ pub struct Agent {
     pub tokens: u64 = 0,
     /// Whether its next reply is the notes that will replace the conversation.
     pub compacting: bool = false,
+    /// How often the service said in a row that its conversation is too long.
+    pub too_long: u64 = 0,
+    /// Whether its conversation was just shortened, and no reply came to what is left.
+    pub is_fresh: bool = false,
+    /// How many of its replies in a row reached the output limit, and the text that they began.
+    pub cuts: u64 = 0,
+    pub begun: str = "",
+    /// Whether it has changed code and run nothing since, and whether it was told so.
+    pub unchecked: bool = false,
+    pub reminded: bool = false,
+    /// What it wrote and edited since its last message, each with the file on the first line. Kept only for a review.
+    pub changes: Vec<str> = [],
+    /// Whether its change had a second look, and what it had said before that.
+    pub reviewed: bool = false,
+    pub draft: str = "",
+    /// The agent that tries its change now, and the one whose change it tries itself.
+    pub reviewer: Option<u64> = .None,
+    pub reviews: Option<u64> = .None,
+    /// Its latest rounds of calls with what came of them, as fingerprints, and how often the last one is among them.
+    priv rounds: Vec<str> = [],
+    pub repeats: u64 = 0,
     /// Whether it was started only to look.
     pub reads_only: bool = false,
     /// The tools it has called, each once.
@@ -70,6 +91,8 @@ pub struct Agent {
     /// Why it failed, in one word: the model's stop reason, `max_turns`, or empty for anything else.
     pub cause: str = "",
     priv results: Vec<Option<ToolResult>> = [],
+    /// The files that it has read and written, as they were then.
+    pub seen: Seen = Seen {},
     /// How many tools it has called.
     pub called: u64 = 0,
     /// The calls that run, and those that ended since the app last heard. Only an app has them kept.
@@ -120,8 +143,34 @@ pub fn Agent.revive(mut a: Agent) {
     a.turns = 0
     a.tries = 0
     a.compacting = false
+    a.too_long = 0
+    a.cuts = 0
+    a.begun = ""
+    a.rounds = []
+    a.repeats = 0
+    a.unchecked = false
+    a.reminded = false
+    a.changes = []
+    a.reviewed = false
+    a.draft = ""
     a.cause = ""
 }
+
+/// Notes that a good reply came.
+pub fn Agent.hear_reply(mut a: Agent) {
+    a.tries = 0
+    a.too_long = 0
+    a.is_fresh = false
+}
+
+/// What it said at its end, also when the output limit cut that into parts. Returns the earlier parts only once.
+pub fn Agent.take_words(mut a: Agent) -> str {
+    a.cuts = 0
+    "${std.mem.replace<str>(mut a.begun, "")}${a.reply.text}"
+}
+
+/// Whether the model has answered anything in its conversation.
+pub fn Agent.has_replies(a: Agent) -> bool { a.answered_to > 0 }
 
 pub fn Agent.is_settled(a: Agent) -> bool { a.state != State.Working }
 
@@ -177,6 +226,34 @@ pub fn Agent.set_result(mut a: Agent, call: u64, move result: ToolResult) {
     if call < a.results.len() { a.results[call] = .Some(move result) }
 }
 
+/// How many rounds it remembers, and how often the same calls may bring the same before it is told, and before it is stopped.
+priv const ROUNDS: u64 = 20
+priv const HINT_AT: u64 = 3
+pub const MOST_REPEATS: u64 = 10
+
+/// Liner's own tools that have a name like those of other programs.
+priv const OWN_TOOLS: [str; 5] = ["web_search", "web_fetch", "start_agents", "wait_agents", "stop_agents"]
+
+priv fn is_own_tool(name: str) -> bool {
+    for own in OWN_TOOLS { if name == own { return true } }
+    false
+}
+
+/// Counts how often its calls have brought the same lately.
+priv fn Agent.count_round(mut a: Agent, results: Vec<ToolResult>) {
+    let all = std.bytes.Bytes.new()
+    for i in 0..results.len() {
+        // Other programs' tools can wait for something, such as a customer's next message.
+        if a.reply.calls[i].name.contains("_") && !is_own_tool(a.reply.calls[i].name) { return }
+        all.push_str("${a.reply.calls[i].name} ${a.reply.calls[i].input} ${results[i].text.len()} ${results[i].pictures.len()} ${results[i].text}\n")
+    }
+    let print = print_of_bytes(all.view_of())
+    if a.rounds.len() >= ROUNDS { let _ = try a.rounds.remove(0) }
+    a.rounds.push(print.clone())
+    a.repeats = 0
+    for round in a.rounds { if round == print { a.repeats += 1 } }
+}
+
 /// The message that answers every tool call, once all results are in. Returns it only once.
 pub fn Agent.take_results(mut a: Agent) -> Option<str> {
     if a.results.is_empty() { return .None }
@@ -186,6 +263,11 @@ pub fn Agent.take_results(mut a: Agent) -> Option<str> {
         ready.push(result.clone())
     }
     a.results.clear()
+    a.count_round(ready)
+    if a.repeats >= HINT_AT {
+        let last = ready.len() - 1
+        ready[last].text.push("\n\n[Liner: you have made this same call ${a.repeats} times now and got the same result, so calling it again brings nothing new. Try something else, or end and say what stands in the way. To wait for something, use one command that waits for it.]")
+    }
     .Some(results_message(a.reply.calls, ready))
 }
 

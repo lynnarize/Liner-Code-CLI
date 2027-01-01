@@ -112,3 +112,14 @@ test "start_agents waits in Fusion unless it is told not to, and only there take
     if tool is Tool.StartAgents { tasks, background } { found = background && tasks[0].check == "true" }
     assert found
 }
+
+test "what a conversation has cost leaves out only what nobody knows a price for" {
+    let million = Usage { input: 1000000, cached: 0, output: 1000000 }
+    let sonnet = ModelUse { model: "claude-sonnet-5-6", requests: 1, usage: million }
+    let other = ModelUse { model: "somebody/model", requests: 1, usage: million }
+    assert cost_known(Settings {}, [], "claude-sonnet-5-6") == .Some(0.0)
+    assert cost_known(Settings {}, [], "somebody/model") == .None && cost_known(Settings {}, [other.clone()], "somebody/model") == .None
+    assert cost_known(Settings {}, [sonnet.clone(), other.clone()], "somebody/model") == .Some(12.5)
+    let priced = Settings { prices: [("somebody/model", Price { input: 1.0, cached: 0.1, output: 2.0 })] }
+    assert cost_known(priced, [sonnet, other], "somebody/model") == .Some(15.5)
+}

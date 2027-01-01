@@ -6,7 +6,9 @@ It is a rewrite of the [Pi](https://github.com/earendil-works/pi) CLI as one sma
 
 ![The welcome screen: Liner Code in large red letters, powered by BLOOD](liner/docs/welcome.png)
 
-![The chat with 100 agents at work, a list of what each one is doing, and what has been read from and written to disk](liner/docs/chat.png)
+![The chat while it fixes a failing test: each step, the changed line, a heartbeat while the model thinks, and the to-do list](liner/docs/work.png)
+
+![The chat with 100 agents at work: a map with a cell for each, and a list of what each one is doing](liner/docs/chat.png)
 
 ## Why it is light
 
@@ -78,7 +80,7 @@ This is an early version, and Blood itself is an early pre-alpha language.
 - The macOS build (Apple Silicon) passes its tests on GitHub, with a fake model. It has not been tried with a real one yet.
 - The Windows build is experimental, as Blood's own support for Windows is. It is tested on GitHub with a fake model, and has not been tried with a real one yet.
 - Only Fireworks has been tried with a real key. The other AI services follow their documentation.
-- It is not a sandbox: a command that you allow runs with your permissions.
+- A command that you allow runs with your permissions. `--sandbox on` [keeps commands in the project folder](liner/README.md#the-sandbox), on Mac and Linux.
 - Pi's themes and TypeScript extensions are [not in it](liner/README.md#not-in-it).
 
 ## License

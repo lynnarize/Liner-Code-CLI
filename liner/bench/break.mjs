@@ -22,8 +22,8 @@ const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const bash = (command) => ["bash", { command }];
 const read = (path) => ["read", { path }];
 
-/** Streams a reply in Claude's format: text, or a list of tool calls. */
-function say(res, reply, id) {
+/** Streams a reply in Claude's format: text, or a list of tool calls. An input that is a string goes out as it is. */
+function say(res, reply, id, stop) {
 	const calls = Array.isArray(reply) ? reply : [];
 	res.writeHead(200, { "content-type": "text/event-stream" });
 	const send = (data) => res.write(`event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -34,7 +34,7 @@ function say(res, reply, id) {
 		send({ type: "content_block_delta", index, delta });
 		send({ type: "content_block_stop", index });
 	});
-	send({ type: "message_delta", delta: { stop_reason: calls.length ? "tool_use" : "end_turn" }, usage: { output_tokens: 7 } });
+	send({ type: "message_delta", delta: { stop_reason: stop ?? (calls.length ? "tool_use" : "end_turn") }, usage: { output_tokens: 7 } });
 	send({ type: "message_stop" });
 	res.end();
 }
@@ -43,13 +43,21 @@ const refuse = (status, headers = {}) => (res) => {
 	res.writeHead(status, { "content-type": "application/json", ...headers });
 	res.end(JSON.stringify({ type: "error", error: { type: "api_error", message: "from the fake model" } }));
 };
+/** A reply that reaches the output limit. */
+const limited = (reply) => (res) => say(res, reply, `cut${Math.random()}`.replace(".", ""), "max_tokens");
+const tooLong = (res) => {
+	res.writeHead(400, { "content-type": "application/json" });
+	res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "prompt is too long: 210000 tokens > 200000 maximum" } }));
+};
+const write = (path, content) => ["write", { path, content }];
 /** Starts a good reply and then sends `junk` in place of the rest. */
 const junk = (text) => (res) => {
 	res.writeHead(200, { "content-type": "text/event-stream" });
 	res.end(text);
 };
 
-// `turns` are the replies in order: calls, a final text, or a function that answers the request itself and is asked again.
+// `turns` are the replies in order: calls, a final text, or a function of the response and the case. It gives back a reply, or
+// answers the request itself.
 // `check` gets what came of it and says whether that is right. `within` is how many seconds it may take after its first
 // request, since 20 programs that start at once hold each other up.
 const cases = {
@@ -82,6 +90,64 @@ const cases = {
 	"an address that needs a key": { turns: [refuse(401)], within: 5, code: 1, check: ({ err }) => err.includes("from the fake model") },
 	"a wait that is too long": { turns: [refuse(429, { "retry-after": "99999999999999999999" }), "END"], within: 10 },
 	"a server that is away": { away: 4000, turns: ["END"], within: 15 },
+	"a conversation that is too long": {
+		setup: (work) => writeFileSync(join(work, "big.txt"), "some words\n".repeat(4000)),
+		turns: [[read("big.txt")], tooLong, "MY NOTES", "END"],
+		within: 5,
+		check: ({ asked }) => asked[2].length === 1 && asked[2][0].content.startsWith("This is the conversation that you are in") && JSON.stringify(asked[2]).length < JSON.stringify(asked[1]).length / 2 && asked[3][0].content.includes("<notes>\nMY NOTES\n</notes>") && asked[3][0].content.includes("begin"),
+	},
+	"a conversation that never fits": { turns: [[bash("echo one")], ...Array(20).fill(tooLong)], within: 5, code: 1, check: ({ requests, err }) => requests < 7 && err.includes("prompt is too long") },
+	"a first message that is too long": { turns: Array(20).fill(tooLong), within: 5, code: 1, check: ({ requests }) => requests === 1 },
+	"a reply that reaches the output limit": {
+		turns: [limited("The first half"), limited([bash("echo whole"), ["write", '{"path":"x","content":"cut he']]), limited([["write", '{"path":"x","content":"cut he']]), "END"],
+		within: 5,
+		check: ({ asked, results }) => asked[1].at(-2).content[0].text === "The first half" && asked[1].at(-1).content.includes("output limit") && results.length === 1 && results[0] === "whole\n" && asked[3].at(-1).content.includes("output limit"),
+	},
+	"replies that always reach the output limit": { turns: Array(20).fill(limited("more")), within: 5, code: 1, check: ({ requests, err }) => requests === 4 && err.includes("output limit") },
+	"the middle of a long output": {
+		turns: [[bash("seq 30000; echo the cause; seq 30000")], (_, { results }) => [["grep", { pattern: "the cause", path: / is in (.+), for read/.exec(results[0])[1] }]], "END"],
+		within: 5,
+		check: ({ results }) => results[1].includes("the cause"),
+	},
+	"the same call again and again": { turns: Array(50).fill([["grep", { pattern: "not there" }]]), within: 5, code: 1, check: ({ requests, results, err }) => requests === 10 && !results[1].includes("[Liner: ") && results[2].includes("[Liner: ") && err.includes("same call 10 times") },
+	"a file that changed meanwhile": {
+		setup: (work) => writeFileSync(join(work, "a.txt"), "one\n"),
+		turns: [[read("a.txt")], [bash("echo two >>a.txt")], [write("a.txt", "mine\n")], [read("a.txt")], [write("a.txt", "one\ntwo\nmine\n")], "END"],
+		within: 5,
+		check: ({ results }) => results[2].includes("has changed since you last read it") && results[3] === "one\ntwo\n" && results[4].startsWith("Wrote"),
+	},
+	"the next line of a long file": {
+		setup: (work) => writeFileSync(join(work, "a.txt"), Array.from({ length: 20000 }, (_, i) => `line ${i + 1}\n`).join("")),
+		turns: [[read("a.txt")], (_, { results }) => [["read", { path: "a.txt", offset: Number(/use offset (\d+)/.exec(results[0])[1]), limit: 1 }]], "END"],
+		within: 5,
+		check: ({ results }) => { const [, last, next] = /lines 1 to (\d+) of 20000; use offset (\d+)/.exec(results[0]); return results[0].includes(`line ${last}\n[`) && Number(next) === Number(last) + 1 && results[1].startsWith(`line ${next}\n[`); },
+	},
+	"a change that nobody tried": { turns: [[write("a.js", "1")], "I am done", [bash("node --version")], "END"], within: 5, check: ({ asked, requests }) => requests === 4 && asked[2].at(-1).content.includes("have run nothing since") },
+	"a change that was tried": { turns: [[write("a.js", "1")], [bash("echo fine")], "END"], within: 5, check: ({ requests }) => requests === 3 },
+	"a second look that finds nothing": {
+		args: ["--review", "self"],
+		turns: [[write("a.js", "1")], "I am done END", "Nothing to change."],
+		within: 5,
+		check: ({ asked, requests }) => requests === 3 && ["<task>\nbegin\n</task>", "You changed: a.js.", "have run nothing since"].every((words) => asked[2].at(-1).content.includes(words)),
+	},
+	"a second look that repairs": { args: ["--review", "self"], turns: [[write("a.js", "1")], "I am done END", [write("a.js", "2")], "Better now END"], within: 5, check: ({ requests, out }) => requests === 4 && out.trim().endsWith("Better now END") },
+	"a reviewer that finds a mistake": {
+		args: ["--review", "agent"],
+		turns: [[write("a.js", "1")], "I am done END", [write("a.js", "3")], "a.js has 1 and should have 2", [write("a.js", "2")], "Repaired END"],
+		within: 5,
+		check: ({ asked, requests, results, out }) => requests === 6 && asked[2].length === 1 && asked[2][0].content.includes("a.js\n+1") && results[1].includes("only to look") && asked[4].length === 5 && asked[4].at(-1).content.includes("should have 2") && out.trim().endsWith("Repaired END"),
+	},
+	"a reviewer that finds nothing": { args: ["--review", "agent"], turns: [[write("a.js", "1")], "I am done END", [bash("echo tried")], "Nothing to change."], within: 5, check: ({ requests }) => requests === 4 },
+	"a reviewer that fails": { args: ["--review", "agent"], turns: [[write("a.js", "1")], "I am done END", refuse(400)], within: 5, check: ({ requests }) => requests === 3 },
+	"a reviewer of a started agent": {
+		args: ["--review", "agent"],
+		turns: [[["start_agents", { agents: [{ name: "part", task: "write a.js" }] }], ["wait_agents", {}]], [write("a.js", "1")], "The part is done", "Nothing to change.", "END"],
+		within: 5,
+		check: ({ asked, requests, results }) => requests === 5 && asked[3][0].content.includes("write a.js") && results.at(-1).includes("The part is done") && !results.at(-1).includes("Nothing to change"),
+	},
+	"a polite stop during a review": { args: ["--review", "agent"], kill: "SIGTERM", turns: [[write("a.js", "1")], "I am done", [bash("sleep 65")], "END"], within: 10, resumes: true },
+	"a question with a review on": { args: ["--review", "agent"], turns: [[bash("echo fine")], "END"], within: 5, check: ({ requests }) => requests === 2 },
+	"a change of words only": { turns: [[write("a.md", "1")], "END"], within: 5, check: ({ requests }) => requests === 2 },
 	"a folder that is gone": { turns: [[bash("rm -rf \"$PWD\"")], [bash("echo fine"), ["write", { path: "new.txt", content: "x" }], ["grep", { pattern: "x" }]], "END"], within: 8, check: ({ results }) => results.length === 4 },
 	"a full disk": { full: true, turns: [[["write", { path: "/dev/full", content: "x" }]], "END"], within: 5, check: ({ err }) => err.includes("no longer being saved") },
 	"a kill in the middle": { kill: "SIGKILL", turns: [[bash("echo one")], [bash("sleep 62")], "END"], within: 10, resumes: true },
@@ -100,7 +166,7 @@ if (windows) {
 		check: ({ results }) => /^Windows_NT\r?\n.*commands-without/.test(results[0]) && results[1].startsWith('"a b"'),
 	};
 }
-if (windows) for (const name of ["a named pipe", "an endless file", "a folder that is gone", "a full disk", "a closed terminal", "a polite stop"]) delete cases[name];
+if (windows) for (const name of ["a named pipe", "an endless file", "a folder that is gone", "a full disk", "a closed terminal", "a polite stop", "a polite stop during a review"]) delete cases[name];
 
 const states = new Map();
 const server = createServer(async (req, res) => {
@@ -109,12 +175,14 @@ const server = createServer(async (req, res) => {
 	for await (const part of req) parts.push(part);
 	const { messages } = JSON.parse(Buffer.concat(parts));
 	state.requests++;
+	state.asked.push(messages);
 	state.first();
 	const last = messages.at(-1).content;
 	if (Array.isArray(last)) state.results.push(...last.filter((part) => part.type === "tool_result").map((part) => (typeof part.content === "string" ? part.content : JSON.stringify(part.content))));
 	if (last === "go on") return say(res, `RESUMED ${messages.length}`, "r");
-	const reply = state.turns.shift() ?? "too many requests";
-	if (typeof reply === "function") return reply(res);
+	let reply = state.turns.shift() ?? "too many requests";
+	if (typeof reply === "function") reply = reply(res, state);
+	if (!reply) return;
 	say(res, reply, state.requests);
 });
 await new Promise((done) => server.listen(0, "127.0.0.1", done));
@@ -154,7 +222,7 @@ async function attempt(name, { turns, args = [], env = {}, setup, within, code =
 	mkdirSync(work);
 	mkdirSync(home);
 	setup?.(work);
-	const state = { turns: [...turns], results: [], requests: 0 };
+	const state = { turns: [...turns], results: [], requests: 0, asked: [] };
 	const first = new Promise((done) => (state.first = done));
 	states.set(name, state);
 	let port = server.address().port;
@@ -231,7 +299,7 @@ async function startTime() {
 	const began = performance.now();
 	const child = spawn(join(root, "liner-code"), ["--base-url", `http://127.0.0.1:${server.address().port}/start`, "--prompt", "begin"], { cwd: work, env: { ...process.env, ANTHROPIC_API_KEY: "test-key", LINER_CODE_CLI_HOME: work }, stdio: "ignore" });
 	const over = new Promise((done) => child.once("close", done));
-	const took = await new Promise((done) => states.set("start", { turns: ["END"], results: [], requests: 0, first: () => done(performance.now() - began) }));
+	const took = await new Promise((done) => states.set("start", { turns: ["END"], results: [], requests: 0, asked: [], first: () => done(performance.now() - began) }));
 	await over;
 	states.delete("start");
 	rmSync(work, { recursive: true });
