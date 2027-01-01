@@ -295,8 +295,10 @@ pub fn mentioned_pictures(folder: str, text: str) -> Vec<str> needs { std.sys.Fs
 }
 
 /// How a message names an image file. The space keeps what comes next out of the name.
-pub fn mention_of(folder: str, path: str) -> str {
-    let near = std.text.strip_prefix(path, if folder.ends_with("/") { folder.clone() } else { "$folder/" }) ?? path
+pub fn mention_of(folder: str, path: str) -> str needs { std.sys.Fs } {
+    let inside = if folder.ends_with("/") { folder.clone() } else { "$folder/" }
+    // The path can lead into the folder through a link.
+    let near = std.text.strip_prefix(path, inside) ?? std.text.strip_prefix(std.sys.Fs.resolve(within(folder, path)) ?? path, inside) ?? path
     if near.contains(" ") { "@\"$near\" " } else { "@$near " }
 }
 

@@ -115,6 +115,11 @@ test "a dropped file is known by its path, and a sentence is not" {
         assert dropped_pictures(folder, "file://$folder/a%20b.png") == ["$folder/a b.png"]
         for other in ["look at c.jpg", "$folder/notes.txt", "$folder/gone.png", "", "it's"] { assert dropped_pictures(folder, other).is_empty() }
         assert mention_of(folder, "$folder/a b.png") == "@\"a b.png\" " && mention_of(folder, "/x/c.jpg") == "@/x/c.jpg "
+        // `/var` on a Mac is a link, and the working folder is known by where it leads.
+        let link = "$folder-link"
+        defer { let _ = try std.sys.Fs.remove(link) }
+        let made: Option<std.sys.Output> = try std.sys.Process.run(std.sys.shell_command("ln -s $folder $link"))
+        assert made.is_some() && mention_of(std.sys.Fs.resolve(folder)?, "$link/c.jpg") == "@c.jpg "
         assert mentioned_pictures(folder, "see @\"a b.png\", (@c.jpg). me@c.jpg @notes.txt @gone.png") == ["a b.png", "c.jpg"]
     }
 }
