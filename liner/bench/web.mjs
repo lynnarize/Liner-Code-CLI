@@ -3,7 +3,7 @@
 // It also gives Liner servers with tools, here and on that web, good ones and bad ones.
 // Usage: node bench/web.mjs [CASE...]
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createSecureServer } from "node:https";
 import { connect } from "node:net";
@@ -13,7 +13,8 @@ import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const scratch = mkdtempSync(join(tmpdir(), "liner-web-"));
+// A Mac's folder for such things is a link, and Liner goes by the real one.
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), "liner-web-")));
 process.on("exit", () => rmSync(scratch, { recursive: true, force: true }));
 const [ca, caKey, cert, key] = ["ca.pem", "ca.key", "cert.pem", "cert.key"].map((name) => join(scratch, name));
 const names = ["model.test", "site.test", "www.site.test", "other.test", "mcp.exa.ai", "tools.test"];
