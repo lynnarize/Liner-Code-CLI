@@ -51,7 +51,7 @@ priv linear struct Relay {
 priv const MARK: u64 = 0xfd4c_696e
 priv const HELLO_LENGTH: u64 = 10
 priv const MAX_WAYS: u64 = 60_000
-priv const PIECE: u64 = 32_768
+priv const TUNNEL_PIECE: u64 = 32_768
 priv const LONGEST_ANSWER: u64 = 16_384
 /// How often the thread looks whether it is still needed, should nobody be able to tell it.
 priv const RELAY_LOOK_NS: u64 = 10_000_000_000
@@ -452,7 +452,7 @@ priv fn take(fd: std.os.Fd, mut into: Flow) -> Got needs { std.sys.Net } {
         into.bytes.clear()
         into.sent = 0
     }
-    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut into.bytes, PIECE)
+    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut into.bytes, TUNNEL_PIECE)
     match got {
         .Ok(0) => Got.Ended,
         .Ok(_) => Got.Some,
