@@ -45,3 +45,23 @@ test "all of a long output is in a file that only the user can read" {
         let _ = try std.sys.Fs.remove_tree(home)
     }
 }
+
+@target(os: "linux", os: "macos")
+test "a short step of Liner runs while slow tests have every place" {
+    provide { std.sys.Host } {
+        let pool = CommandPool.new(1)
+        let quick = Job.new(3, 1, "/", "echo quick")
+        quick.quick = true
+        let jobs: Vec<Job> = [Job.new(1, 1, "/", "sleep 20"), Job.new(2, 1, "/", "echo waits"), move quick]
+        pool.start_waiting(mut jobs)
+        assert jobs.len() == 1 && jobs[0].agent == 2
+        let ended: Vec<u64> = []
+        let until = std.sys.Clock.now() + 10_000_000_000
+        while ended.is_empty() && std.sys.Clock.now() < until {
+            std.sys.Clock.sleep(std.time.millis(1))
+            for done in pool.collect() { ended.push(done.agent) }
+        }
+        pool.stop()
+        assert ended == [3]
+    }
+}

@@ -55,6 +55,9 @@ pub struct Trial {
     pub combined: u64 = 0,
     pub sent_back: u64 = 0,
     priv attempts: Map<u64, Attempt> = Map.new(),
+    /// The agent whose copy another one works in, by the other's number, and copies whose work is combined.
+    priv places: Map<u64, u64> = Map.new(),
+    priv spare: Vec<u64> = [],
     /// What waits for its turn in `tree`, where one thing happens at a time.
     priv line: std.VecDeque<Stage> = std.VecDeque.new(),
     priv step: Option<Stage> = .None,
@@ -90,7 +93,11 @@ pub fn Trial.branch(t: Trial) -> str { "liner/${t.id}" }
 pub fn Trial.tree(t: Trial) -> str { joined(t.home, "tree") }
 priv fn Trial.repo(t: Trial) -> str { joined(t.home, "repo.git") }
 priv fn Trial.copies(t: Trial) -> str { joined(t.home, "copies") }
-priv fn Trial.copy_of(t: Trial, id: u64) -> str { joined(t.copies(), "agent-$id") }
+/// The name of an agent's copy. One that got the copy of an agent before it works under that one's name.
+priv fn Trial.copy_name(t: Trial, id: u64) -> str { "agent-${t.places.lookup(id) ?? id}" }
+priv fn Trial.copy_of(t: Trial, id: u64) -> str { joined(t.copies(), t.copy_name(id)) }
+/// Says whose work is in a copy: the name of its agent, or `spare`.
+priv fn Trial.owner_of(t: Trial, id: u64) -> str { sh_quoted(joined(t.home, "owners/${t.copy_name(id)}")) }
 priv fn Trial.kept_as(t: Trial, id: u64) -> str { "refs/liner/${t.id}/agent-$id" }
 priv fn Trial.in_part(t: Trial, folder: str) -> str { if t.part.is_empty() { folder.clone() } else { joined(folder, t.part) } }
 /// Where the main agent works.
@@ -146,7 +153,8 @@ priv fn Trial.keep_copies(t: Trial) -> str {
     """
 for copy in ${sh_quoted(t.copies())}/agent-*; do
   [ -d "$$copy" ] || continue
-  (cd "$$copy" && { ${t.add_all()}; git commit -q -m 'Unfinished work'; git update-ref "refs/liner/${t.id}/$${copy##*/}" HEAD; }) >/dev/null 2>&1 || :
+  name=$$(cat ${sh_quoted(joined(t.home, "owners"))}/"$${copy##*/}" 2>/dev/null) || name=$${copy##*/}
+  [ "$$name" = spare ] || (cd "$$copy" && { ${t.add_all()}; git commit -q -m 'Unfinished work'; git update-ref "refs/liner/${t.id}/$$name" HEAD; }) >/dev/null 2>&1 || :
   git worktree remove --force "$$copy" 2>/dev/null || rm -rf "$$copy"
 done
 git worktree prune
@@ -207,12 +215,85 @@ ${t.check_lines(t.check)}
 
 priv fn Trial.save_script(t: Trial) -> str { "set -e\ncd ${sh_quoted(t.tree())}\n${t.commit("Changes by the main agent")}" }
 
+/// Commands that only install packages. What they leave stays right while the lists of packages stay the same.
+priv const INSTALLERS: [str; 15] = ["npm ci", "npm install", "npm i", "pnpm install", "pnpm i", "yarn install", "bun install", "pip install", "pip3 install", "python -m pip install", "python3 -m pip install", "uv sync", "poetry install", "bundle install", "composer install"]
+/// What may stand before them.
+priv const BEFORE_INSTALL: [str; 4] = ["cd", "python -m venv", "python3 -m venv", "uv venv"]
+
+/// Whether a setup does nothing but install packages. Anything else, such as a build, can depend on every file of the project.
+pub fn only_installs(setup: str) -> bool {
+    for sign in ["|", "<", ">", "$$", "`", "(", ")", "\\", "#"] { if setup.contains(sign) { return false } }
+    let installs = false
+    for part in setup.replace("&&", "\n").replace(";", "\n").split("\n") {
+        let step = part.trim()
+        if step.is_empty() { continue }
+        if step.contains("&") { return false }
+        if step == "yarn" || INSTALLERS.any({ known => step == known || step.starts_with("$known ") }) { installs = true } else if !BEFORE_INSTALL.any({ known => step.starts_with("$known ") }) { return false }
+        if !step.contains("pip") { continue }
+        // A package from a folder of the project is a copy of its code as it was then, unless it is installed as editable.
+        let last = ""
+        for word in step.split(" ") {
+            if ["-r", "--requirement", "-c", "--constraint"].any({ flag => flag == last }) {
+                // One with another name would change unseen, since `PACKAGE_LISTS` doesn't have it.
+                if !word.contains("requirements") && !word.contains("constraints") { return false }
+            } else if (word == "." || word.contains("/")) && last != "-e" && last != "--editable" { return false }
+            last = word.clone()
+        }
+    }
+    installs
+}
+
+/// Whether the copies of finished agents are kept for the next ones, which then need no setup.
+pub fn Trial.reuses(t: Trial) -> bool { only_installs(t.setup) }
+
+/// Files that say which packages a project needs.
+priv const PACKAGE_LISTS: str = r#"(^|/)(package\.json|[^/]*lock[^/]*|[^/]*requirements[^/]*|[^/]*constraints[^/]*|requirements/.*|pyproject\.toml|setup\.(py|cfg)|Gemfile[^/]*|[^/]*\.gemspec|composer\.json|pnpm-workspace\.yaml|\.npmrc|\.yarnrc[^/]*|\.python-version|\.nvmrc|\.node-version|patches/.*)$"#
+
+/// Lists what Git ignores in the current folder, which is where a setup puts its packages.
+priv fn Trial.list_ignored(t: Trial) -> str { "git -c core.excludesFile=${sh_quoted(joined(t.home, "ignored"))} ls-files -o -i --exclude-standard --directory" }
+
+/// Ends the script here if the copy of an earlier agent can be used as it is: the same packages, which nobody has touched, and
+/// nothing else that the earlier agent left. If there is any doubt, the copy goes, and the next lines make a new one.
+priv fn Trial.reuse_script(t: Trial, id: u64) -> str {
+    let copy = sh_quoted(t.copy_of(id))
+    let made = sh_quoted(joined(t.home, "made/${t.copy_name(id)}"))
+    """
+fits() {
+  [ -e $copy/.git ] && [ -s $made.commit ] && cd $copy || return 1
+  git reset -q --hard && git checkout -q --detach ${t.branch()} || return 1
+  changed=$$(git diff --name-only "$$(cat $made.commit)" HEAD) || return 1
+  if echo "$$changed" | grep -qE ${sh_quoted(PACKAGE_LISTS)}; then return 1; fi
+  # A project can build something from its code as it is installed.
+  if git grep -hE '"(pre|post)?(install|prepare)"[[:space:]]*:' -- package.json '*/package.json' | grep -qvE ':[[:space:]]*"husky( install)?"'; then return 1; fi
+  # Names that Git would read as patterns.
+  if grep -q '[]["*?]' $made.list; then return 1; fi
+  set --
+  while IFS= read -r kept; do
+    [ -e "$$kept" ] || return 1
+    touched=$$(find "./$$kept" -name .cache -prune -o -name '.vite*' -prune -o -name __pycache__ -prune -o -type f -newer $made.list -print | head -n 1)
+    [ -z "$$touched" ] || return 1
+    set -- "$$@" -e "/$$kept"
+  done <$made.list
+  git clean -ffdxq "$$@"
+}
+mkdir -p ${sh_quoted(joined(t.home, "owners"))} ${sh_quoted(joined(t.home, "made"))}
+echo agent-$id >${t.owner_of(id)}
+if fits; then echo 'used again'; exit 0; fi
+cd ${sh_quoted(t.home)}
+if [ -e $copy ]; then git -C ${sh_quoted(t.tree())} worktree remove --force $copy; fi
+"""
+}
+
 pub fn Trial.copy_script(t: Trial, id: u64) -> str {
     let copy = t.copy_of(id)
     let setup = if t.setup.is_empty() { "" } else { "\nsh -c ${sh_quoted(t.box.wrap_setup(t.setup))}" }
+    let before = if t.reuses() { t.reuse_script(id) } else { "" }
+    let made = sh_quoted(joined(t.home, "made/${t.copy_name(id)}"))
+    let after = if t.reuses() { "\ncd ${sh_quoted(copy)}\n${t.list_ignored()} >$made.list\ngit rev-parse HEAD >$made.commit" } else { "" }
     // Git reads every other copy's entry as it adds one, and gives up over one that is just being made or removed.
     """
 set -e
+$before
 tries=0
 until git -C ${sh_quoted(t.tree())} worktree add -q --detach ${sh_quoted(copy)} ${t.branch()}; do
   tries=$$((tries+1))
@@ -220,7 +301,7 @@ until git -C ${sh_quoted(t.tree())} worktree add -q --detach ${sh_quoted(copy)} 
   sleep 0.$$tries
 done
 mkdir -p ${sh_quoted(t.in_part(copy))}
-cd ${sh_quoted(t.in_part(copy))}$setup
+cd ${sh_quoted(t.in_part(copy))}$setup$after
 """
 }
 
@@ -243,12 +324,13 @@ ${t.check_lines(check)}
 /// Puts an agent's work on the branch as one commit.
 priv fn Trial.combine_script(t: Trial, id: u64, name: str) -> str {
     let copy = sh_quoted(t.copy_of(id))
+    let done = if t.reuses() { "echo spare >${t.owner_of(id)}" } else { "git worktree remove --force $copy || :" }
     """
 ${t.save_script()}
 work=$$(git -C $copy rev-parse HEAD)
 if ! git merge --squash "$$work" >/dev/null 2>&1; then git reset -q --hard; exit $CONFLICT; fi
 git diff --cached --quiet || git commit -q -m ${sh_quoted(name)}
-git worktree remove --force $copy || :
+$done
 # The person can look at it already. A copy that waits until the end does no harm.
 ${t.deliver()} 2>/dev/null || :
 """
@@ -322,9 +404,11 @@ pub fn Swarm.begin_work(mut s: Swarm, news: str) needs { std.sys.Host } {
     s.next_in_line()
 }
 
-priv fn Swarm.run_script(mut s: Swarm, agent: u64, call: u64, script: str) {
+/// `quick` says that it is only Git, without a check or a setup.
+priv fn Swarm.run_script(mut s: Swarm, agent: u64, call: u64, script: str, quick: bool) {
     let job = Job.new(agent, call, s.trial.home, s.trial.wrapped(script))
     job.limit_ns = OWN_LIMIT_NS
+    job.quick = quick
     s.jobs.push(move job)
 }
 
@@ -340,7 +424,7 @@ priv fn Swarm.next_in_line(mut s: Swarm) {
     }
     if step is Stage.Finish { s.agents[LEAD].activity = "running the check" }
     s.trial.step = .Some(step.clone())
-    s.run_script(LEAD, IN_TREE, script)
+    s.run_script(LEAD, IN_TREE, script, step is Stage.Save { .. } || step is Stage.Combine { .. })
 }
 
 /// Gives new agents their copies, once what the main agent changed is saved.
@@ -370,7 +454,7 @@ pub fn Swarm.try_out(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
 priv fn Swarm.try_again(mut s: Swarm, i: u64, check: str) {
     s.agents[i].activity = "its check runs"
     let script = s.trial.try_script(s.public_id(i), s.agents[i].name, check)
-    s.run_script(i, TRYING, script)
+    s.run_script(i, TRYING, script, false)
 }
 
 /// Tells an agent what is wrong with its work, unless it has had enough chances.
@@ -436,7 +520,8 @@ priv fn Swarm.on_tree(mut s: Swarm, step: Stage, code: u64, text: str) needs { s
         Stage.Save { agents } => {
             for i in agents {
                 if s.agents[i].is_settled() { continue }
-                if code == 0 { s.run_script(i, COPYING, s.trial.copy_script(s.public_id(i))) } else { s.settle(i, State.Failed, "the main agent's changes could not be saved: ${last_part(text)}") }
+                if code == 0 { if (try s.trial.spare.pop()) is .Ok(place) { s.trial.places.insert(s.public_id(i), place) } }
+                if code == 0 { s.run_script(i, COPYING, s.trial.copy_script(s.public_id(i)), s.trial.setup.is_empty()) } else { s.settle(i, State.Failed, "the main agent's changes could not be saved: ${last_part(text)}") }
             }
         },
         Stage.Combine { agent: i } => {
@@ -444,6 +529,8 @@ priv fn Swarm.on_tree(mut s: Swarm, step: Stage, code: u64, text: str) needs { s
             let attempt = s.trial.attempts.lookup(i) ?? Attempt { check: "" }
             if code == 0 {
                 s.trial.combined += 1
+                let id = s.public_id(i)
+                if s.trial.reuses() { s.trial.spare.push(s.trial.places.lookup(id) ?? id) }
                 s.settle(i, State.Done, attempt.words)
             } else if code == CONFLICT {
                 // Somebody else's work came in between. The next try brings it into the copy.
@@ -503,7 +590,7 @@ pub fn Swarm.wake_lead(mut s: Swarm) needs { std.sys.Host } {
 pub fn Swarm.put_aside(mut s: Swarm, i: u64) {
     let id = s.public_id(i)
     s.agents[i].outcome.push("\n\nNothing of it was combined. What it had changed is kept as the commit ${s.trial.kept_as(id)}.")
-    s.run_script(LEAD, PUTTING_ASIDE, s.trial.put_aside_script(id))
+    s.run_script(LEAD, PUTTING_ASIDE, s.trial.put_aside_script(id), true)
 }
 
 /// Whether a service has not answered for a while.

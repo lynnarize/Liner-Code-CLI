@@ -168,7 +168,7 @@ The result is a branch, `liner/` and the id of the work. Your own branch and fil
 | `--budget` | The most it may spend, in dollars. It adds up the tokens at known prices, so it is an estimate, and replies that are on their way at the end can go a little over it. |
 | `--max-tokens` | The same in tokens, for models whose price is not known. One of the two is needed. |
 | `--hours` | The longest it may take, 8 unless you say otherwise. |
-| `--setup` | A command that makes each new copy ready, since a copy has only what Git knows. For example `npm ci`, or `ln -s "$LINER_PROJECT/node_modules" node_modules` to share the packages that are installed already. |
+| `--setup` | A command that makes each new copy ready, since a copy has only what Git knows. For example `npm ci`, or `ln -s "$LINER_PROJECT/node_modules" node_modules` to share the packages that are installed already. If it only installs packages, as `npm ci`, `pip install -r requirements.txt` and `uv sync` do, the copy of a finished agent goes to the next one without running it again, unless the lists of packages changed, somebody touched the packages, or the project builds something when it is installed. |
 
 Liner Code Cli knows the prices of its Fireworks models. Add others to `settings.json`, in dollars for a million tokens of input, cached input and output: `"prices": {"model-id": [3, 0.3, 15]}`.
 
@@ -368,7 +368,7 @@ What it does not cover: servers with tools, web pages that you allow, commands t
 - **One process, one thread.** A second one starts only behind a proxy, or once an agent uses the web: it passes on the bytes of those connections. An event loop owns every model stream and every running command. An agent that is waiting costs its conversation and a socket, not a process.
 - **Conversations are stored as ready-to-send JSON.** Each turn appends to that text and nothing is encoded twice. A started agent's conversation is freed when it finishes.
 - **Nothing waits for a clock.** A reply is handled when it arrives, every agent keeps its connection for the next request, and a command is looked at again after a twentieth of the time that it has been quiet: half a millisecond at first, and at most 50.
-- **Commands are limited.** `--max-commands` (default 4) shell commands run at once, and the rest wait in a queue. Their memory is not Liner Code Cli's, so this limit protects the computer.
+- **Commands are limited.** `--max-commands` (default 4) shell commands run at once, and the rest wait in a queue. Liner's own short Git steps, such as putting finished work together, don't wait behind them. Their memory is not Liner Code Cli's, so this limit protects the computer.
 - **Requests that fail for a passing reason are tried again,** up to 8 times with growing pauses. When the API answers with a rate limit and says how long to wait, no agent asks before then.
 - **Long conversations are shortened.** Once one reaches `--compact-at` tokens (150,000 unless you say otherwise), its agent writes notes, and goes on from those and the messages it was given. The same happens when the service says that a conversation is too long for it. This also limits how much memory an agent can use. The session file keeps everything.
 - **A reply that reaches the output limit goes on** in the next one, up to 3 times in a row.
@@ -376,7 +376,7 @@ What it does not cover: servers with tools, web pages that you allow, commands t
 - **Edits forgive what can't be seen,** such as a space at the end of a line or a curly quote, if only one place fits. A file that changed after an agent read it is not overwritten: the agent has to read it again.
 - **The same call again and again is stopped.** After 3 with the same answer the agent gets a hint, and after 10 it ends.
 - **Agents try their changes.** One that changed code and ran nothing since is asked once to check its work before it ends. That costs one more request.
-- **A second look, if you want it.** `--review self` has an agent go through the task again before it ends. With `--review agent`, another agent with a conversation of its own tries the change and reports, and the first one repairs it once. The reviewer can run commands but not change files with Liner's tools, and uses the main agent's model. `"review": "agent"` in `settings.json` turns it on for good. Both are off unless you ask for them, and nobody knows yet whether they help: they see only what agents change with Liner's own tools, and in our one test DeepSeek changed most files with commands, so they seldom ran. `liner-code work` and the agents of Fusion have checks of their own instead.
+- **A second look, if you want it.** `--review self` has an agent go through the task again before it ends. With `--review agent`, another agent with a conversation of its own tries the change and reports, and the first one repairs it once. The reviewer can run commands but not change files with Liner's tools, and uses the main agent's model. `"review": "agent"` in `settings.json` turns it on for good. Both are off unless you ask for them, and nobody knows yet whether they help. In a Git repository they also see what agents change with commands, since Git compares the folder before and after, without writing to your repository. Where several agents share a folder, a file counts as an agent's own if its commands or edits name it. Elsewhere, and in a repository with filters such as Git LFS, they see only what agents change with Liner's own tools. `liner-code work` and the agents of Fusion have checks of their own instead.
 - **Sessions are saved as they happen,** one JSON object per line, in `~/.liner-code-cli/sessions/`. Continuing a session continues the main agent only.
 
 | File | Contents |
@@ -442,7 +442,7 @@ A model that writes 400 tokens per turn, 2 ms apart, takes 19% of one core with 
 
 `node bench/plan.mjs` uses undo, plan mode and the to-do list in tmux, and checks the files after each step and what the model hears.
 
-`node bench/break.mjs` tries to break it in 41 ways at once: commands and files that never end, a server left in the background, a full disk, a folder that vanishes, a model that stalls, refuses, sends nonsense, repeats itself or goes away, conversations and replies that are too long, and Liner being killed. The other work must go on, memory must stay low, and a stopped Liner must leave no command running. Only `kill -9` can leave some.
+`node bench/break.mjs` tries to break it in 46 ways at once: commands and files that never end, a server left in the background, a full disk, a folder that vanishes, a model that stalls, refuses, sends nonsense, repeats itself or goes away, conversations and replies that are too long, and Liner being killed. The other work must go on, memory must stay low, and a stopped Liner must leave no command running. Only `kill -9` can leave some.
 
 `node bench/images.mjs` pastes, drops and names images in the chat, goes through copies of a conversation, and sends images as another app would. A chat that was sent 9 images of 2.6 MB each peaked at 18 MB.
 

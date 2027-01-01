@@ -50,6 +50,11 @@ const tooLong = (res) => {
 	res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "prompt is too long: 210000 tokens > 200000 maximum" } }));
 };
 const write = (path, content) => ["write", { path, content }];
+/** Makes the folder of a case a Git repository with one file in it. */
+const repository = (work) => {
+	writeFileSync(join(work, "b.js"), "1\n");
+	for (const args of [["init", "-q"], ["add", "-A"], ["-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "-q", "-m", "first"]]) execFileSync("git", args, { cwd: work });
+};
 /** Starts a good reply and then sends `junk` in place of the rest. */
 const junk = (text) => (res) => {
 	res.writeHead(200, { "content-type": "text/event-stream" });
@@ -145,6 +150,50 @@ const cases = {
 		turns: [[["start_agents", { agents: [{ name: "part", task: "write a.js" }] }], ["wait_agents", {}]], [write("a.js", "1")], "The part is done", "Nothing to change.", "END"],
 		within: 5,
 		check: ({ asked, requests, results }) => requests === 5 && asked[3][0].content.includes("write a.js") && results.at(-1).includes("The part is done") && !results.at(-1).includes("Nothing to change"),
+	},
+	"a review of what a command changed": {
+		args: ["--review", "agent"],
+		setup: repository,
+		turns: [[bash("echo 2 >b.js; echo 3 >new.js; echo 4 >notes.md")], "I am done END", "Nothing to change."],
+		within: 5,
+		check: ({ asked, requests }) => requests === 3 && ["b.js\n@@\n-1\n+2", "new.js (new)\n@@\n+3"].every((words) => asked[2][0].content.includes(words)) && !asked[2][0].content.includes("notes.md"),
+	},
+	"a review of an edit and a command": {
+		args: ["--review", "self"],
+		setup: repository,
+		turns: [[write("a.js", "1"), bash("echo 2 >b.js")], [write("c.js", "3")], "I am done END", "Nothing to change."],
+		within: 5,
+		check: ({ asked, requests }) => requests === 4 && ["a.js", "b.js", "c.js"].every((file) => asked[3].at(-1).content.includes(file)),
+	},
+	"a command that changed nothing": { args: ["--review", "agent"], setup: repository, turns: [[bash("node b.js")], "END"], within: 5, check: ({ requests }) => requests === 2 },
+	"a review beside another agent": {
+		args: ["--review", "agent"],
+		setup: repository,
+		turns: Array(9).fill((res, { asked }) => {
+			const task = asked.at(-1)[0].content;
+			const replies = asked.at(-1).length;
+			if (task.includes("Review a change")) return "Nothing to change.";
+			if (task === "begin") return replies === 1 ? [["start_agents", { agents: ["one", "two"].map((name) => ({ name, task: `make ${name}` })) }], ["wait_agents", {}]] : "END";
+			return replies === 1 ? [bash(`echo 1 >${task.slice(5)}.js; sleep 0.5`)] : "I am done";
+		}),
+		within: 8,
+		check: ({ asked }) => {
+			const reviews = asked.map((messages) => messages[0].content).filter((task) => task.includes("Review a change"));
+			return reviews.length === 2 && reviews.every((task) => task.includes("one.js") !== task.includes("two.js"));
+		},
+	},
+	"a wait for the first agent": {
+		turns: Array(8).fill((res, { asked }) => {
+			const task = asked.at(-1)[0].content;
+			const replies = asked.at(-1).length;
+			if (task !== "begin") return task === "quick" ? "QUICK" : replies === 1 ? [bash("sleep 1")] : "SLOW";
+			return replies === 1 ? [["start_agents", { agents: ["slow", "quick"].map((name) => ({ name, task: name })) }], ["wait_agents", { first: true }]] : replies === 3 ? [["wait_agents", {}]] : "END";
+		}),
+		within: 5,
+		check: ({ results }) => {
+			const [, first, rest] = results.filter((text) => text.trim());
+			return first.includes("QUICK") && !first.includes("SLOW") && first.includes("Still working: 1 (slow)") && rest.includes("SLOW") && !rest.includes("QUICK");
+		},
 	},
 	"a polite stop during a review": { args: ["--review", "agent"], kill: "SIGTERM", turns: [[write("a.js", "1")], "I am done", [bash("sleep 65")], "END"], within: 10, resumes: true },
 	"a question with a review on": { args: ["--review", "agent"], turns: [[bash("echo fine")], "END"], within: 5, check: ({ requests }) => requests === 2 },

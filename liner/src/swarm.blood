@@ -57,6 +57,8 @@ priv struct Nap {
 priv struct Wait {
     call: u64,
     ids: Vec<u64>,
+    /// Whether it ends with the first of them that has ended.
+    first: bool = false,
 }
 
 /// A message that waits for the main agent's next request.
@@ -135,6 +137,8 @@ pub linear struct Swarm {
     /// The sandbox of the agents' commands.
     pub box: Box,
     pub jobs: Vec<Job>,
+    /// Commands that wait until Git has looked at the folder, for a review.
+    pub held: Vec<Job>,
     /// Requests that are not for a model, those of them that were not sent yet, their open responses, and what they found.
     priv visits: Vec<Visit>,
     priv waiting_visits: Vec<Visit>,
@@ -231,7 +235,7 @@ pub fn Swarm.open(move start: Start, endpoint: Endpoint, limits: Limits, rule: R
         owners: Map.new(),
         pool: CommandPool.new(std.num.max(limits.max_commands, 1)),
         box: Box {},
-        jobs: [],
+        jobs: [], held: [],
         visits: [], waiting_visits: [], visit_bodies: Vec.new_linear<Option<http.BodyHandle>>(), visited: [],
         mcp: Connections.open([], folder),
         door: Door.closed(),
@@ -922,34 +926,8 @@ priv fn Swarm.finish_reply(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, 
         Ending.Done => {
             s.agents[i].hear_reply()
             if s.agents[i].reply.message() is .Some(message) { s.record(i, message) }
-            if i == LEAD && !s.pending.is_empty() {
-                let _ = s.agents[i].take_words()
-                s.send_pending()
-                s.ready.push_back(i)
-                return
-            }
-            if s.should_review(i) {
-                s.review_change(i)
-                return
-            }
-            if s.should_check(i) {
-                let _ = s.agents[i].take_words()
-                s.agents[i].reminded = true
-                if i == LEAD { s.tell(Note.Did { text: "checking the change before it ends" }) }
-                s.record(i, user_message(CHECK_FIRST))
-                s.ready.push_back(i)
-                return
-            }
-            if s.trial.on {
-                if i == LEAD { s.lead_ended() } else { s.try_out(i) }
-                return
-            }
-            if s.fusion.on && i != LEAD {
-                s.check_work(i)
-                return
-            }
-            let last = s.last_words(i)
-            s.settle(i, State.Done, last)
+            if s.compares(i) { return }
+            s.end_agent(i)
         },
         Ending.Tools => {
             s.agents[i].hear_reply()
@@ -959,6 +937,38 @@ priv fn Swarm.finish_reply(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, 
             s.act(i)
         },
     }
+}
+
+/// Goes on with an agent that has said its last words: they count, unless something is left to do.
+pub fn Swarm.end_agent(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
+    if i == LEAD && !s.pending.is_empty() {
+        let _ = s.agents[i].take_words()
+        s.send_pending()
+        s.ready.push_back(i)
+        return
+    }
+    if s.should_review(i) {
+        s.review_change(i)
+        return
+    }
+    if s.should_check(i) {
+        let _ = s.agents[i].take_words()
+        s.agents[i].reminded = true
+        if i == LEAD { s.tell(Note.Did { text: "checking the change before it ends" }) }
+        s.record(i, user_message(CHECK_FIRST))
+        s.ready.push_back(i)
+        return
+    }
+    if s.trial.on {
+        if i == LEAD { s.lead_ended() } else { s.try_out(i) }
+        return
+    }
+    if s.fusion.on && i != LEAD {
+        s.check_work(i)
+        return
+    }
+    let last = s.last_words(i)
+    s.settle(i, State.Done, last)
 }
 
 /// A service said that a conversation is too long for it. Its agent shortens it and asks again.
@@ -1092,6 +1102,7 @@ priv fn Swarm.release(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
     s.forget_visits(i)
     s.questions.retain { q => q.agent != i }
     s.jobs.retain { job => job.agent != i }
+    s.held.retain { job => job.agent != i }
     s.searches.retain { search => search.agent != i }
     s.naps.retain { nap => nap.id != i }
     if s.agents[i].reviewer is .Some(other) {
@@ -1183,7 +1194,7 @@ priv fn Swarm.act(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Li
         if s.can_undo { s.undo.ran(tool) }
         let result: ToolResult = match tool {
             Tool.Bash { command } => {
-                s.jobs.push(s.job_of(i, at, folder, command))
+                s.run_command(i, at, folder, command)
                 continue
             },
             Tool.Search { pattern, path, glob, any_case, limit } => {
@@ -1238,8 +1249,8 @@ priv fn Swarm.act(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Li
                 s.mcp.call(i, at, tool, input)
                 continue
             },
-            Tool.WaitAgents { ids } => {
-                let .Some(refused) = s.wait_for(at, ids) else { continue }
+            Tool.WaitAgents { ids, first } => {
+                let .Some(refused) = s.wait_for(at, ids, first) else { continue }
                 refused
             },
         }
@@ -1298,7 +1309,7 @@ priv fn Swarm.carry_out(mut s: Swarm, q: Question) needs { std.sys.Host, std.os.
     let folder = s.folder_of(q.agent)
     let result = match q.tool {
         Tool.Bash { command } => {
-            s.jobs.push(s.job_of(q.agent, q.call, folder, command))
+            s.run_command(q.agent, q.call, folder, command)
             return
         },
         Tool.Remote { tool, input } => {
@@ -1429,7 +1440,7 @@ priv fn Swarm.stop_agents(mut s: Swarm, ids: Vec<u64>) -> ToolResult needs { std
 }
 
 /// Registers a wait. Returns a result only if there is nothing to wait for.
-priv fn Swarm.wait_for(mut s: Swarm, call: u64, ids: Vec<u64>) -> Option<ToolResult> {
+priv fn Swarm.wait_for(mut s: Swarm, call: u64, ids: Vec<u64>, first: bool) -> Option<ToolResult> {
     let indexes: Vec<u64> = []
     for id in ids {
         let .Some(i) = s.index_of(id) else { return .Some(failed("there is no agent $id")) }
@@ -1439,12 +1450,38 @@ priv fn Swarm.wait_for(mut s: Swarm, call: u64, ids: Vec<u64>) -> Option<ToolRes
         for i in 1..s.agents.len() { if !s.agents[i].reported { indexes.push(i) } }
         if indexes.is_empty() { return .Some(ToolResult { text: "No agents are running, and you have seen every reply." }) }
     }
-    s.waits.push(Wait { call, ids: indexes })
+    if first {
+        // A reply that it has seen already is nothing to wait for.
+        let unseen: Vec<u64> = []
+        for i in indexes { if !s.agents[i].reported { unseen.push(i) } }
+        if !unseen.is_empty() { indexes = unseen }
+    }
+    s.waits.push(Wait { call, ids: indexes, first })
     .None
 }
 
-/// Answers each wait whose agents are all settled.
+/// Answers the waits for a first agent while others still work.
+priv fn Swarm.answer_first(mut s: Swarm) needs { std.sys.Host, tls.Tls } {
+    let at: u64 = 0
+    while at < s.waits.len() {
+        let ended: Vec<u64> = []
+        let working: Vec<str> = []
+        for i in s.waits[at].ids { if s.agents[i].is_settled() { ended.push(i) } else { working.push("${s.public_id(i)} (${s.agents[i].name})") } }
+        if !s.waits[at].first || ended.is_empty() || working.is_empty() {
+            at += 1
+            continue
+        }
+        let wait = s.waits.swap_remove(at) catch { NotFound { .. } => return }
+        let later = if s.fusion.on { " What changed in the folder follows once all have ended." } else { "" }
+        let text = "${s.replies(ended)}\n\n[Still working: ${std.text.join(working, ", ")}. Wait again for their replies.$later]"
+        s.give(LEAD, wait.call, ToolResult { text }, "")
+        s.resume(LEAD)
+    }
+}
+
+/// Answers each wait whose agents are all settled, or that is for the first of them.
 pub fn Swarm.answer_waits(mut s: Swarm) needs { std.sys.Host, tls.Tls } {
+    s.answer_first()
     if !s.waits.any({ wait => !wait.ids.any({ i => !s.agents[i].is_settled() }) }) || !s.knows_changes() { return }
     let changed = s.take_changed()
     let at: u64 = 0
