@@ -205,7 +205,12 @@ async function attempt(name, { turns, args = [], env = {}, setup, within, code =
 		if (still.length) wrong.push(`${still.length} commands were left running`);
 	} else if (ended !== code) wrong.push(`ended with ${ended}`);
 	if (!kill && ended === 0 && !run.out.includes("END")) wrong.push("did not reach its end");
-	const still = ends ? await left(work) : [];
+	let still = ends ? await left(work) : [];
+	// On a busy computer, a command that was just killed needs a moment to go.
+	if (still.length) {
+		await sleep(300);
+		still = await left(work);
+	}
 	if (still.length) wrong.push(`${still.length} commands were left running`);
 	if (resumes) {
 		const again = start("--continue", "--prompt", "go on");

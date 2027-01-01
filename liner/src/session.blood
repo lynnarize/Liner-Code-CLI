@@ -245,7 +245,7 @@ pub fn load_session(folder: str, id: str) -> Saved needs { std.sys.Fs } fails { 
             }
             if agent == 0 && root.str_or("type", "")? == "message" {
                 let message = std.bytes.to_str(root.field("message")?.raw()?) ?? ""
-                for part in parts_in(message)? { if part is Part.User { text } { if !text.starts_with(OWN_COMMAND) { said.push(text.clone()) } } }
+                for part in parts_in(message)? { if part is Part.User { text } { if !is_note(text) { said.push(text.clone()) } } }
                 messages.push(message.clone())
                 shown.push(message)
             }

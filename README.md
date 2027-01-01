@@ -29,6 +29,9 @@ Measured on Linux over HTTPS with a fake model, so that every run is the same. T
 - **More tools:** servers that speak MCP, added with `/mcp`. [How it works](liner/README.md#more-tools-with-mcp).
 - **Fusion:** a strong model leads and a fast, cheap one does the work, also from two services. Type `/fusion`. [How it works](liner/README.md#fusion).
 - **Permission:** it asks before it runs a command or changes a file outside your project. One answer can cover many agents, but never a forced push.
+- **Undo:** `/undo` takes back the files that agents wrote and edited after your last message, and `/redo` brings them back. It can't take back what commands did.
+- **Plan mode:** Shift+Tab or `/plan`. Agents look and propose a plan, and change nothing until you say yes.
+- **To-do list:** for longer work, the chat shows the steps and which one is being done.
 - **Conversations:** saved as they happen. Go back to one with `/resume`. Long ones are shortened by themselves.
 - **Your setup:** `AGENTS.md`, which `/init` writes for you, skills, saved prompts, and your own AI service.
 - **AI services:** Anthropic, OpenAI, Gemini, Grok, DeepSeek, Fireworks, Groq, OpenRouter and Ollama, or any other that speaks OpenAI's or Claude's format.

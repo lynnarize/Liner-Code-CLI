@@ -1,0 +1,106 @@
+namespace liner
+
+priv fn agent_writes(mut u: Undo, folder: str, name: str, text: str) needs { std.sys.Host, std.os.Libc } {
+    let disk = Disk {}
+    let before = u.before("$folder/$name")
+    assert !write_file(mut disk, folder, name, text).error
+    u.after("$folder/$name", before)
+}
+
+priv fn now_in(folder: str, name: str) -> str needs { std.sys.Host } { std.sys.Fs.read_text("$folder/$name") ?? "(none)" }
+
+/// Why nothing was moved, or an empty text.
+priv fn why_not(mut u: Undo, back: bool) -> str needs { std.sys.Host, std.os.Libc } {
+    match (try u.move_files(back, false)) {
+        .Ok(_) => "",
+        .Err(e) => e.why,
+    }
+}
+
+test "undo goes back one message at a time, and redo goes forward again, also in a later run" {
+    provide { std.sys.Host, std.os.Libc } {
+        let top = "${std.sys.Fs.resolve("/tmp") ?? "/tmp"}/liner-undo-${std.sys.Clock.now()}"
+        let folder = "$top/work"
+        defer { let _ = try std.sys.Fs.remove_tree(top) }
+        assert (try std.sys.Fs.make_dir_all(folder)) is .Ok(_)
+        // Windows writes the folder in its own way once it exists, and has no permission to run a file.
+        folder = std.sys.Fs.resolve(folder)?
+        assert (try save("$folder/a.txt", "first", 493)) is .Ok(_)
+        let mode = std.sys.Fs.stat("$folder/a.txt")?.mode.to_u32() & 511
+        assert on_windows() || mode == 493
+        let u = undo_in("$top/undo/s")
+        u.hear("one")
+        agent_writes(mut u, folder, "a.txt", "second")
+        agent_writes(mut u, folder, "a.txt", "third")
+        agent_writes(mut u, folder, "new/deep/b.txt", "b")
+        u.ran(Tool.Bash { command: "git status" })
+        u.ran(Tool.Bash { command: "npm install" })
+        u.hear("two")
+        agent_writes(mut u, folder, "a.txt", "fourth")
+        assert u.trouble.is_empty()
+
+        u = undo_in("$top/undo/s")
+        let second = u.move_files(true, false)?
+        assert second.about == "two" && second.files.len() == 1 && now_in(folder, "a.txt") == "third"
+        let first = u.move_files(true, false)?
+        assert first.about == "one" && now_in(folder, "a.txt") == "first" && now_in(folder, "new/deep/b.txt") == "(none)"
+        assert !(std.sys.Fs.exists("$folder/new") ?? true) && (std.sys.Fs.exists(folder) ?? false)
+        assert (std.sys.Fs.stat("$folder/a.txt")?.mode.to_u32() & 511) == mode
+        assert first.text(folder).contains("  ${joined(joined("new", "deep"), "b.txt")} (deleted)") && first.text(folder).contains("npm install") && !first.text(folder).contains("git status")
+        assert why_not(mut u, true).contains("nothing to take back")
+
+        u = undo_in("$top/undo/s")
+        assert u.move_files(false, false)?.about == "one" && now_in(folder, "a.txt") == "third" && now_in(folder, "new/deep/b.txt") == "b"
+        assert u.move_files(false, false)?.about == "two" && now_in(folder, "a.txt") == "fourth"
+        assert why_not(mut u, false).contains("nothing to bring back")
+
+        // A new change ends what could come again, and leaves no copy of it.
+        let _ = u.move_files(true, false)?
+        u.hear("a question")
+        u.ran(Tool.Bash { command: "npm test" })
+        assert u.move_files(false, false)?.about == "two"
+        let _ = u.move_files(true, false)?
+        u.hear("three")
+        u.ran(Tool.Bash { command: "npm test" })
+        agent_writes(mut u, folder, "c.txt", "c")
+        assert why_not(mut u, false).contains("nothing to bring back")
+        assert u.move_files(true, false)?.ran.contains("npm test") && u.move_files(true, false)?.about == "one"
+    }
+}
+
+test "undo does not touch what the person changed since, unless they say so" {
+    provide { std.sys.Host, std.os.Libc } {
+        let top = "${std.sys.Fs.resolve("/tmp") ?? "/tmp"}/liner-undo-${std.sys.Clock.now()}"
+        defer { let _ = try std.sys.Fs.remove_tree(top) }
+        assert (try std.sys.Fs.make_dir_all(top)) is .Ok(_)
+        assert (try save("$top/a.txt", "old")) is .Ok(_) && (try save("$top/b.txt", "old")) is .Ok(_)
+        let u = undo_in("$top/undo/s")
+        u.hear("x")
+        agent_writes(mut u, top, "a.txt", "agent")
+        agent_writes(mut u, top, "b.txt", "agent")
+        assert (try save("$top/b.txt", "mine")) is .Ok(_)
+        let why = why_not(mut u, true)
+        assert why.contains("b.txt") && !why.contains("a.txt") && now_in(top, "a.txt") == "agent" && now_in(top, "b.txt") == "mine"
+        let _ = u.move_files(true, true)?
+        assert now_in(top, "a.txt") == "old" && now_in(top, "b.txt") == "old"
+        let _ = u.move_files(false, false)?
+        assert now_in(top, "a.txt") == "agent" && now_in(top, "b.txt") == "mine"
+    }
+}
+
+test "a message that only ran commands is not passed over in silence" {
+    provide { std.sys.Host, std.os.Libc } {
+        let top = "${std.sys.Fs.resolve("/tmp") ?? "/tmp"}/liner-undo-${std.sys.Clock.now()}"
+        defer { let _ = try std.sys.Fs.remove_tree(top) }
+        assert (try std.sys.Fs.make_dir_all(top)) is .Ok(_)
+        let u = undo_in("$top/undo/s")
+        u.hear("x")
+        agent_writes(mut u, top, "a.txt", "agent")
+        u.hear("clean up")
+        u.ran(Tool.Bash { command: "rm -r build" })
+        let moved = u.move_files(true, false)?
+        assert moved.files.is_empty() && moved.text(top).contains("rm -r build") && now_in(top, "a.txt") == "agent"
+        assert u.move_files(true, false)?.about == "x" && now_in(top, "a.txt") == "(none)"
+        assert u.move_files(false, false)?.about == "x" && now_in(top, "a.txt") == "agent"
+    }
+}

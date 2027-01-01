@@ -86,6 +86,12 @@ pub linear struct Swarm {
     /// Where agents work, with every link resolved.
     pub folder: str,
     pub guard: Guard,
+    /// What agents did to files, for `/undo`, and whether that is kept.
+    pub undo: Undo,
+    pub can_undo: bool,
+    /// The main agent's list for the person, and whether it is of the latest message.
+    pub todo: Vec<Todo>,
+    priv todo_is_new: bool,
     /// Set when nobody watches this work.
     pub trial: Trial,
     /// The part of `usage` that is not the main agent's.
@@ -187,6 +193,10 @@ pub fn Swarm.open(move start: Start, endpoint: Endpoint, limits: Limits, rule: R
         session: start.session.clone(),
         folder: folder.clone(),
         guard: Guard.new(rule, folder),
+        undo: Undo {},
+        can_undo: false,
+        todo: [],
+        todo_is_new: false,
         questions: [],
         asked: 0,
         refused: 0,
@@ -235,6 +245,8 @@ pub fn Swarm.begin(mut s: Swarm, move start: Start, endpoint: Endpoint) needs { 
     s.worker = start.worker
     s.session = start.session
     s.endpoint = endpoint.clone()
+    s.undo = Undo.open(s.session.id)
+    s.todo = todo_of(start.messages)
     s.agents.truncate(1)
     let bodies = std.mem.replace<Vec<Option<http.BodyHandle>>>(mut s.bodies, Vec.new_linear<Option<http.BodyHandle>>())
     Vec.drain_with<Option<http.BodyHandle>>(move bodies) { move held =>
@@ -266,12 +278,16 @@ pub fn Swarm.take_notes(mut s: Swarm) -> Vec<Note> {
         s.session.trouble = ""
     }
     for why in std.mem.replace<Vec<str>>(mut s.mcp.troubles, []) { s.tell(Note.Trouble { text: why.clone() }) }
+    if !s.undo.trouble.is_empty() {
+        s.tell(Note.Trouble { text: s.undo.trouble.clone() })
+        s.undo.trouble = ""
+    }
     std.mem.replace<Vec<Note>>(mut s.notes, [])
 }
 
 /// What Liner itself has read and written for this conversation. Nobody counts what commands do.
 pub fn Swarm.disk_use(s: Swarm) -> str {
-    "${bytes_text(s.disk.read)} read, ${bytes_text(s.disk.written + s.session.written)} written"
+    "${bytes_text(s.disk.read)} read, ${bytes_text(s.disk.written + s.session.written + s.undo.copied)} written"
 }
 
 priv fn bytes_text(n: u64) -> str {
@@ -389,6 +405,9 @@ pub fn Swarm.say(mut s: Swarm, text: str) needs { std.sys.Host } {
     if s.requests == 0 { s.speed = Speed {} }
     s.rests = false
     s.fresh_ns = std.sys.Clock.now()
+    if todo_done(s.todo) == s.todo.len() { s.todo = [] }
+    s.todo_is_new = false
+    s.undo.hear(text)
     s.send_heard()
     s.hear(LEAD, text)
     s.ready.push_back(LEAD)
@@ -468,7 +487,7 @@ priv fn Swarm.add_agent(mut s: Swarm, name: str) -> u64 {
 }
 
 /// Adds `message` to an agent's conversation and to the session file.
-priv fn Swarm.record(mut s: Swarm, i: u64, message: str) needs { std.sys.Host } {
+pub fn Swarm.record(mut s: Swarm, i: u64, message: str) needs { std.sys.Host } {
     s.agents[i].add_message(message)
     s.session.message(s.public_id(i), message)
 }
@@ -826,6 +845,7 @@ priv fn Swarm.finish_reply(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, 
 /// Replaces a conversation by the notes that its agent has just written.
 priv fn Swarm.compact(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
     let notes = s.agents[i].reply.all_text()
+    if i == LEAD && !notes.is_empty() { notes.push(todo_note(s.todo)) }
     if notes.is_empty() {
         s.retry(i, "the model wrote no notes to shorten the conversation with")
         return
@@ -876,6 +896,8 @@ pub fn Swarm.settle(mut s: Swarm, i: u64, state: State, outcome: str) needs { st
     s.agents[i].settle(state, outcome)
     if i == LEAD {
         if state == State.Failed { s.tell(Note.Trouble { text: outcome.clone() }) }
+        // A list that the agent no longer cares for would stay forever.
+        if state == State.Done && !s.todo_is_new { s.todo = [] }
         for other in 1..s.agents.len() { s.stop(other) }
         s.fusion.end_turn()
         s.door.shut()
@@ -969,20 +991,21 @@ priv fn Swarm.act(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Li
         s.agents[i].called += 1
         if s.keeps_steps && i != LEAD { s.agents[i].add_step(at, tool, std.sys.Clock.wall().ns / 1_000_000) }
         if i == LEAD { s.tell(Note.Call { at, call: calls[at].clone(), tool: tool.clone(), change: diff_of(tool) }) }
-        if (s.guard.read_only || s.agents[i].reads_only) && (tool is Tool.Write { .. } || tool is Tool.Edit { .. }) {
-            s.give(i, at, failed(if s.guard.read_only { READ_ONLY } else { READS_ONLY }), "")
+        if (s.guard.read_only || s.guard.plan || s.agents[i].reads_only) && (tool is Tool.Write { .. } || tool is Tool.Edit { .. }) {
+            s.give(i, at, failed(if s.guard.read_only { READ_ONLY } else if s.guard.plan { PLANNING } else { READS_ONLY }), "")
             continue
         }
         if !s.guard.allows(tool) {
             if s.guard.rule == Rule.Refuse || !s.guard.attended {
                 s.refused += 1
                 s.tell(Note.Trouble { text: "refused: ${headline(tool)}" })
-                s.give(i, at, failed(if s.guard.rule == Rule.Alone { NOT_ALONE } else if s.guard.rule == Rule.Allow { NOT_UNSEEN } else { NOT_ALLOWED }), "")
+                s.give(i, at, failed(if s.guard.plan && !looks_only(tool) { PLANNING } else if s.guard.rule == Rule.Alone { NOT_ALONE } else if s.guard.rule == Rule.Allow { NOT_UNSEEN } else { NOT_ALLOWED }), "")
             } else {
                 s.put_question(i, at, tool)
             }
             continue
         }
+        if s.can_undo { s.undo.ran(tool) }
         let result: ToolResult = match tool {
             Tool.Bash { command } => {
                 s.jobs.push(Job.new(i, at, folder, s.trial.wrapped(command)))
@@ -998,8 +1021,7 @@ priv fn Swarm.act(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Li
                 }
             },
             Tool.Read { path, offset, limit } => read_file(mut s.disk, folder, path, offset, limit),
-            Tool.Write { path, content } => write_file(mut s.disk, folder, path, content),
-            Tool.Edit { path, changes } => edit_file(mut s.disk, folder, path, changes),
+            Tool.Write { .. } | Tool.Edit { .. } => s.change_file(folder, tool),
             Tool.Fetch { url, from } => {
                 s.read_page_for(i, at, url, from)
                 continue
@@ -1020,6 +1042,11 @@ priv fn Swarm.act(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Li
                     continue
                 }
                 started
+            },
+            Tool.Todo { items } => {
+                s.todo = items.clone()
+                s.todo_is_new = true
+                ToolResult { text: "The user sees the list." }
             },
             Tool.StopAgents { ids } => s.stop_agents(ids),
             Tool.Subagent { task, reads_only } => {
@@ -1092,6 +1119,7 @@ pub fn Swarm.release_allowed(mut s: Swarm) needs { std.sys.Host, std.os.Libc } {
 
 priv fn Swarm.carry_out(mut s: Swarm, q: Question) needs { std.sys.Host, std.os.Libc } {
     s.agents[q.agent].activity = headline(q.tool)
+    if s.can_undo { s.undo.ran(q.tool) }
     let result = match q.tool {
         Tool.Bash { command } => {
             s.jobs.push(Job.new(q.agent, q.call, s.folder, command))
@@ -1116,9 +1144,8 @@ priv fn Swarm.carry_out(mut s: Swarm, q: Question) needs { std.sys.Host, std.os.
         },
         Tool.Read { path, offset, limit } => read_file(mut s.disk, s.folder, path, offset, limit),
         // The rule may have changed while this waited.
-        Tool.Write { .. } | Tool.Edit { .. } if s.guard.read_only => failed(READ_ONLY),
-        Tool.Write { path, content } => write_file(mut s.disk, s.folder, path, content),
-        Tool.Edit { path, changes } => edit_file(mut s.disk, s.folder, path, changes),
+        Tool.Write { .. } | Tool.Edit { .. } if s.guard.read_only || s.guard.plan => failed(if s.guard.read_only { READ_ONLY } else { PLANNING }),
+        Tool.Write { .. } | Tool.Edit { .. } => s.change_file(s.folder, q.tool),
         _ => return,
     }
     s.note_change(q.agent, q.tool, result)
@@ -1149,6 +1176,7 @@ pub fn headline(tool: Tool) -> str {
         Tool.Find { query } => "search the web: ${one_line(query)}",
         Tool.StartAgents { tasks, .. } => "starting ${agent_count(tasks.len())}",
         Tool.WaitAgents { .. } => "waiting for agents",
+        Tool.Todo { items } => todo_headline(items),
         Tool.StopAgents { ids } => "stopping ${agent_count(ids.len())}",
         Tool.Subagent { task, .. } => "waiting for ${task.name}",
         Tool.Remote { tool, .. } => tool.spec.name.clone(),
