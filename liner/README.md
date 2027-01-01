@@ -43,6 +43,7 @@ In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up 
 | `/show 3`, `/stop 3` | read what agent 3 said, or stop it |
 | `/ask off`, `/ask on` | stop or start the questions before commands |
 | `/new`, `/resume`, `/name` | start a conversation, go back to one, or name this one |
+| `/init` | have the agent write an `AGENTS.md`, which every later conversation in this project starts with, or improve the one that is there |
 | `/compact` | replace a long conversation by notes |
 | `/copy`, `/export`, `/session` | copy the last reply, save the conversation as Markdown, or see what it has used |
 
