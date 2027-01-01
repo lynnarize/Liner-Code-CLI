@@ -50,7 +50,8 @@ const tooLong = (res) => {
 	res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "prompt is too long: 210000 tokens > 200000 maximum" } }));
 };
 const write = (path, content) => ["write", { path, content }];
-/** Makes the folder of a case a Git repository with one file in it. */
+/** Makes the folder of a case a Git repository with one file in it. A review there takes some Git steps after each command, and those
+ * start so slowly on Windows that its cases get 10 seconds. */
 const repository = (work) => {
 	writeFileSync(join(work, "b.js"), "1\n");
 	for (const args of [["init", "-q"], ["add", "-A"], ["-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "-q", "-m", "first"]]) execFileSync("git", args, { cwd: work });
@@ -165,24 +166,24 @@ const cases = {
 		args: ["--review", "agent"],
 		setup: repository,
 		turns: [[bash("echo 2 >b.js; echo 3 >new.js; echo 4 >notes.md")], "I am done END", "Nothing to change."],
-		within: 5,
+		within: 10,
 		check: ({ asked, requests }) => requests === 3 && ["b.js\n@@\n-1\n+2", "new.js (new)\n@@\n+3"].every((words) => asked[2][0].content.includes(words)) && !asked[2][0].content.includes("notes.md"),
 	},
 	"a review of a file that changed in the second of its commit": {
 		args: ["--review", "agent"],
 		setup: inThatSecond,
 		turns: [[bash(`echo 2 >b.js; node -e "require('fs').utimesSync('b.js', ${SECOND}, ${SECOND})"`)], "I am done END", "Nothing to change."],
-		within: 5,
+		within: 10,
 		check: ({ asked, requests }) => requests === 3 && asked[2][0].content.includes("b.js\n@@\n-1\n+2"),
 	},
 	"a review of an edit and a command": {
 		args: ["--review", "self"],
 		setup: repository,
 		turns: [[write("a.js", "1"), bash("echo 2 >b.js")], [write("c.js", "3")], "I am done END", "Nothing to change."],
-		within: 5,
+		within: 10,
 		check: ({ asked, requests }) => requests === 4 && ["a.js", "b.js", "c.js"].every((file) => asked[3].at(-1).content.includes(file)),
 	},
-	"a command that changed nothing": { args: ["--review", "agent"], setup: repository, turns: [[bash("node b.js")], "END"], within: 5, check: ({ requests }) => requests === 2 },
+	"a command that changed nothing": { args: ["--review", "agent"], setup: repository, turns: [[bash("node b.js")], "END"], within: 10, check: ({ requests }) => requests === 2 },
 	"a review beside another agent": {
 		args: ["--review", "agent"],
 		setup: repository,
@@ -217,8 +218,8 @@ const cases = {
 			const task = asked.at(-1)[0].content;
 			const replies = asked.at(-1).length;
 			if (task === "begin") return replies === 1 ? [["start_agents", { agents: Array.from({ length: 14 }, (_, i) => ({ name: `part ${i}`, task: `part ${i}` })) }], ["wait_agents", {}]] : "END";
-			// The others go on meanwhile. Its second request is answered like theirs.
-			return task !== "part 0" ? (replies === 1 ? [bash("echo fine")] : "fine") : asked.filter((messages) => messages[0].content === task).length > 1 ? "answered" : null;
+			// The others go on meanwhile, without a command, since those take long to start on Windows. Its second request is answered like theirs.
+			return task !== "part 0" ? (replies === 1 ? [read("a.js")] : "fine") : asked.filter((messages) => messages[0].content === task).length > 1 ? "answered" : null;
 		}),
 		within: 10,
 		check: ({ asked, results }) => results.at(-1).includes("answered") && asked.filter((messages) => messages[0].content === "part 0").length === 2,
@@ -229,7 +230,7 @@ const cases = {
 			const replies = asked.at(-1).length;
 			if (task === "begin") return replies === 1 ? [["start_agents", { agents: Array.from({ length: 40 }, (_, i) => ({ name: `part ${i}`, task: `part ${i}` })) }], ["wait_agents", {}]] : "END";
 			// Every second agent waits while the others go on, as where new connections have to queue.
-			if (Number(task.slice(5)) % 2) return replies === 1 ? [bash("echo fine")] : "fine";
+			if (Number(task.slice(5)) % 2) return replies === 1 ? [read("a.js")] : "fine";
 			setTimeout(() => say(res, "fine", requests), 4500);
 			return null;
 		}),
@@ -278,8 +279,8 @@ const server = createServer(async (req, res) => {
 });
 await new Promise((done) => server.listen(0, "127.0.0.1", done));
 
-/** The processes that work in `work`, which every command of Liner does. Windows doesn't tell that, so there it is every `sleep` of a case. */
-const left = async (work) => (windows ? (await powershell("(Get-CimInstance Win32_Process -Filter \"Name='sleep.exe'\" | Where-Object CommandLine -match ' 6[12]').ProcessId")).split(/\s+/).filter(Boolean) : linux ? readdirSync("/proc").filter((pid) => { try { return readlinkSync(`/proc/${pid}/cwd`).startsWith(work); } catch { return false; } }) : []);
+/** The processes that work in `work`, which every command of Liner does, and not in the folder of a case whose name goes on. Windows doesn't tell that, so there it is every `sleep` of a case. */
+const left = async (work) => (windows ? (await powershell("(Get-CimInstance Win32_Process -Filter \"Name='sleep.exe'\" | Where-Object CommandLine -match ' 6[12]').ProcessId")).split(/\s+/).filter(Boolean) : linux ? readdirSync("/proc").filter((pid) => { try { return `${readlinkSync(`/proc/${pid}/cwd`)}/`.startsWith(`${work}/`); } catch { return false; } }) : []);
 
 /** How many seconds a program may take to its first request while all the others start too. */
 const START = 20;
