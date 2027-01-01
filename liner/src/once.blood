@@ -4,7 +4,7 @@ namespace liner
 /// How soon Ctrl-C is noticed.
 priv const SIGNAL_TICK_NS: u64 = 200_000_000
 
-pub fn run_once(mut s: Swarm) -> u8 needs { std.sys.Host, tls.Tls, std.os.Libc } fails { std.sys.IoError } {
+pub fn run_once(mut s: Swarm, settings: Settings) -> u8 needs { std.sys.Host, tls.Tls, std.os.Libc } fails { std.sys.IoError } {
     let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
     defer { let _ = try signals.close() }
     let mid_line = false
@@ -18,6 +18,9 @@ pub fn run_once(mut s: Swarm) -> u8 needs { std.sys.Host, tls.Tls, std.os.Libc }
     let u = s.usage
     let speed = s.speed.text(std.sys.Clock.now())
     std.sys.Stdio.eprintln("[session ${s.session.id}] agents: ${s.agents.len() - 1}, requests at once: ${s.peak_requests}, tokens: ${u.input} in, ${u.cached} cached, ${u.output} out${if speed.is_empty() { "" } else { " at $speed" }}, disk: ${s.disk_use()}")
+    // With two models, their sum says little.
+    if s.by_model.len() > 1 { std.sys.Stdio.eprintln(use_text(settings, s.by_model)) }
+    if cost_of_all(settings, s.by_model) is .Some(cost) { std.sys.Stdio.eprintln("Cost: about ${small_dollars(cost)}") }
     if s.guard.rule == Rule.Refuse && s.refused > 0 {
         std.sys.Stdio.eprintln("${s.refused} commands or file changes were refused, since nobody is here to ask. --allow-commands allows them.")
     }

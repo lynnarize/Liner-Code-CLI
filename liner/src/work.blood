@@ -28,6 +28,10 @@ pub struct Plan {
     pub agent_model: str,
     pub effort: str,
     pub base_url: str,
+    /// What the agents use instead, in Fusion. Work that an earlier version began has none of it.
+    pub agent_provider: str = "",
+    pub agent_effort: str = "",
+    pub agent_url: str = "",
     pub ca_file: str,
     /// In dollars, or 0 for no such limit.
     pub budget: f64,
@@ -95,13 +99,18 @@ pub struct WorkArgs {
     pub ca_file: str,
 }
 
-/// From docs.fireworks.ai/serverless/pricing on 2026-12-31. Other prices belong in `settings.json`.
+/// From docs.fireworks.ai/serverless/pricing and Claude's price list on 2027-01-01. Other prices belong in `settings.json`.
+/// For Claude, input counts at the price of writing to its cache, which is a quarter more: Liner has all of it cached.
 pub fn price_of(settings: Settings, model: str) -> Option<Price> {
     for (name, price) in settings.prices { if name == model { return .Some(price) } }
     match model {
         "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast" => .Some(Price { input: 0.375, cached: 0.0075, output: 1.5 }),
         "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast" => .Some(Price { input: 1.2, cached: 0.024, output: 4.8 }),
         "accounts/fireworks/models/deepseek-v4p1-flash-1017" => .Some(Price { input: 0.3, cached: 0.006, output: 1.2 }),
+        "accounts/fireworks/models/glm-5p4" => .Some(Price { input: 1.4, cached: 0.26, output: 4.4 }),
+        "claude-opus-5-6" => .Some(Price { input: 5.0, cached: 0.2, output: 20.0 }),
+        "claude-sonnet-5-6" => .Some(Price { input: 2.5, cached: 0.1, output: 10.0 }),
+        "claude-fable-5-2" => .Some(Price { input: 10.0, cached: 0.2, output: 40.0 }),
         _ => .None,
     }
 }
@@ -264,6 +273,10 @@ pub fn start_work(goal: str, args: WorkArgs, settings: Settings, provider: Provi
     }
     let endpoint = connect(provider)?
     if !endpoint.trouble.is_empty() { fail Stop { why: if endpoint.key.is_empty() && !provider.key_name.is_empty() { "${endpoint.trouble}: open the chat and type /login" } else { endpoint.trouble.clone() } } }
+    if choice.sidekick is .Some(k) {
+        let other = connect(k.provider)?
+        if !other.trouble.is_empty() { fail Stop { why: "Fusion can't use ${k.provider.name}: ${other.trouble}" } }
+    }
     let project = git(folder, ["rev-parse", "--show-toplevel"])?
     let base = git(folder, ["rev-parse", "--verify", "HEAD"]) catch { _ => fail Stop { why: "this repository has no commit yet, and the work begins with the last one" } }
     let part = std.text.strip_prefix(folder, "$project/") ?? ""
@@ -276,6 +289,11 @@ pub fn start_work(goal: str, args: WorkArgs, settings: Settings, provider: Provi
         budget, max_tokens: args.max_tokens, hours: if hours > 0.0 { hours } else { 8.0 }, until_s: now,
         max_agents: limits.max_agents, max_commands: limits.max_commands, max_turns: limits.max_turns, compact_at: limits.compact_at,
         search_path: std.sys.Env.var("PATH") ?? "",
+    }
+    if choice.sidekick is .Some(k) {
+        plan.agent_provider = k.provider.name.clone()
+        plan.agent_effort = k.effort.clone()
+        plan.agent_url = k.provider.url.clone()
     }
     plan.until_s = now + (plan.hours * 3600.0).to_i64()
     let progress = Progress { state: "working", why: "", passes: "", kept: "", session: "", input: 0, cached: 0, output: 0, cost: 0.0, combined: 0, sent_back: 0, starts: 0, started_s: now, updated_s: now, doing: "getting ready", words: "", tasks: [] }
@@ -410,8 +428,13 @@ pub fn status_text(plan: Plan, p: Progress, running: bool, now: i64) -> str {
 
 // The program in the background
 
-priv fn worker_of(lead: Setup, model: str, place: str) -> Setup needs { std.sys.Env, std.sys.Fs } {
-    Setup { model: model.clone(), system: work_prompt(false, place, []), tools: tools_json(file_tools()), ..lead.clone() }
+priv fn worker_of(lead: Setup, plan: Plan, place: str) -> Setup needs { std.sys.Env, std.sys.Fs } {
+    let out = Setup { model: plan.agent_model.clone(), system: work_prompt(false, place, []), tools: tools_json(file_tools()), ..lead.clone() }
+    if !plan.agent_provider.is_empty() {
+        out.provider = plan.agent_provider.clone()
+        out.effort = plan.agent_effort.clone()
+    }
+    out
 }
 
 /// What the main agent hears after a restart. Its agents are gone, and what they had done is kept as commits.
@@ -485,10 +508,10 @@ priv fn pursue(plan: Plan, mut progress: Progress, settings: Settings)
     let folder = trial.lead_folder()
     let saved: Option<Saved> = if progress.session.is_empty() { .None } else { try find_session(progress.session) }
     let start = if saved is .Some(old) {
-        Start { lead: old.setup.clone(), worker: worker_of(old.setup, plan.agent_model, place), session: old.session.clone(), messages: old.messages.clone(), said: old.said.clone(), news: [], first_id: old.next_id }
+        Start { lead: old.setup.clone(), worker: worker_of(old.setup, plan, place), session: old.session.clone(), messages: old.messages.clone(), said: old.said.clone(), news: [], first_id: old.next_id }
     } else {
         let lead = Setup { provider: provider.name.clone(), model: plan.model.clone(), effort: plan.effort.clone(), system: work_prompt(true, place, load_extras(place).skills), tools: tools_json(work_tools()) }
-        Start { worker: worker_of(lead, plan.agent_model, place), session: Session.create(session_folder(folder), lead)?, lead, messages: [], said: [], news: [], first_id: 1 }
+        Start { worker: worker_of(lead, plan, place), session: Session.create(session_folder(folder), lead)?, lead, messages: [], said: [], news: [], first_id: 1 }
     }
     let limits = Limits { max_agents: plan.max_agents, max_commands: plan.max_commands, max_turns: plan.max_turns, compact_at: plan.compact_at }
     let trusted: Result<tls.TrustStore, tls.Error> = try load_roots(if plan.ca_file.is_empty() { .None } else { .Some(plan.ca_file.clone()) })
@@ -496,6 +519,17 @@ priv fn pursue(plan: Plan, mut progress: Progress, settings: Settings)
     let s = Swarm.open(move start, endpoint, limits, Rule.Alone, folder, move roots)?
     defer s.close()
     s.trial = trial.clone()
+    if !plan.agent_provider.is_empty() {
+        let other = provider_named(settings, plan.agent_provider)?
+        other.url = plan.agent_url.clone()
+        s.fusion.endpoint = .Some(unconnected(other))
+        let trouble = s.reach_sidekick()
+        while !trouble.is_empty() {
+            if asked_to_stop(id) || now_s() >= plan.until_s { fail Stop { why: trouble } }
+            std.sys.Clock.sleep(std.time.seconds(5))
+            trouble = s.reach_sidekick()
+        }
+    }
     s.guard.attended = false
     let news = if saved.is_some() { restart_news(id, progress.tasks) } else {
         "The goal:\n\n${plan.goal}${if plan.check.is_empty() { "" } else { "\n\nThe check of the whole work, which has to pass at the end:\n\n${plan.check}" }}"
@@ -522,6 +556,8 @@ priv fn pursue(plan: Plan, mut progress: Progress, settings: Settings)
             looked_ns = now
             let again = connect(provider)?
             if again.trouble.is_empty() { s.endpoint.addrs = again.addrs.clone() }
+            let known = s.fusion.endpoint.clone()
+            if !s.reach_sidekick().is_empty() { s.fusion.endpoint = known }
         }
         if now - saved_ns > SAVE_NS || !why.is_empty() {
             saved_ns = now

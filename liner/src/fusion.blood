@@ -1,0 +1,501 @@
+/// Fusion: a strong model leads, and the agents that it starts use a fast one, also from another service.
+///
+/// The main agent's tokens are the slow and costly ones, so everything here saves them. It hands work over with a check, and
+/// Liner runs that check and sends an agent back by itself. `start_agents` answers once, with the reports and with what
+/// changed, so the main agent neither asks whether they are done nor reads their files again.
+namespace liner
+
+/// The numbers of Liner's own commands in Fusion. See `OWN_CALLS`.
+pub const CHECKING: u64 = 1_000_000_005
+priv const LOOKING: u64 = 1_000_000_006
+priv const COMPARING: u64 = 1_000_000_007
+/// How long Git may take to look at the folder. Agents wait for it.
+priv const LOOK_LIMIT_NS: u64 = 10_000_000_000
+/// The main agent is reminded that it can hand the work over after its first look, and then after every so many rounds of
+/// its own. Without that, a strong model works out the whole solution first, which takes longer than all the rest.
+priv const OWN_ROUNDS: u64 = 3
+/// How much of the user's message an agent gets.
+priv const SHOWN_WORDS: u64 = 20_000
+/// How often an agent may repair its work before the main agent hears that it can't.
+priv const MOST_REPAIRS: u64 = 3
+/// How much of what an agent changed the main agent sees, in all and for one change.
+priv const SHOWN_CHANGES: u64 = 12_000
+priv const SHOWN_CHANGE: u64 = 3_000
+
+/// The model that does the work.
+pub struct Sidekick {
+    pub provider: Provider,
+    pub model: str,
+    pub effort: str,
+}
+
+pub struct Fusion {
+    /// Whether the main agent works in this way. `liner-code work` has its own, and only uses `endpoint`.
+    pub on: bool = false,
+    pub sidekick: Option<Sidekick> = .None,
+    /// Where the started agents send their requests, when it is not where the main agent does.
+    pub endpoint: Option<Endpoint> = .None,
+    /// Like `Swarm.hold_ns`, for the service of the started agents.
+    pub hold_ns: u64 = 0,
+    /// By the position of their agent.
+    priv briefs: Map<u64, Brief> = Map.new(),
+    /// New agents that wait until Git has looked at the folder.
+    priv next: Vec<u64> = [],
+    /// What was in the folder before the agents began, as a tree of Git, or empty when Git can't tell.
+    priv before: str = "",
+    priv comparing: bool = false,
+    /// How often the main agent has used tools since it last heard from the user or handed something over.
+    priv rounds: u64 = 0,
+    priv reminds: bool = false,
+    /// What changed since, once it is known.
+    priv changed: Option<str> = .None,
+}
+
+/// What is known about the work of one agent.
+priv struct Brief {
+    check: str = "",
+    repairs: u64 = 0,
+    words: str = "",
+    /// What its edits and writes did, in order.
+    changes: Vec<str> = [],
+}
+
+// What the person chooses
+
+/// Reads `SERVICE:MODEL`, a model of `usual`, or the name of a service for its first model. `off` and nothing mean no Fusion.
+pub fn sidekick_from(settings: Settings, usual: Provider, text: str, effort: str) -> Option<Sidekick> fails { Stop } {
+    let wanted = text.trim().clone()
+    if wanted.is_empty() || wanted == "off" { return .None }
+    let provider = usual.clone()
+    let model = wanted.clone()
+    // The ids of some models have a colon of their own, so only the name of a service counts before it.
+    let colon = wanted.find(":") ?? wanted.len()
+    for p in providers(settings) {
+        if p.name != wanted[0..colon] { continue }
+        provider = if p.name == usual.name { usual.clone() } else { p.clone() }
+        model = if colon < wanted.len() { wanted[colon + 1..wanted.len()].trim().clone() } else { "" }
+        if model.is_empty() { model = p.models[0].0.clone() }
+        break
+    }
+    // An effort that was saved for another service may not exist here.
+    if !effort.is_empty() && !provider.efforts.contains(effort) { fail Stop { why: "${provider.name} has no effort $effort, only ${std.text.join(provider.efforts, ", ")}" } }
+    .Some(Sidekick { model, effort: if effort.is_empty() { provider.effort.clone() } else { effort.clone() }, provider })
+}
+
+/// The same, as `settings.json` and the menu have it.
+pub fn Sidekick.text(k: Sidekick) -> str { "${k.provider.name}:${k.model}" }
+
+// What the main agent is told
+
+/// How much a model has to be told.
+@derive(Copy, Eq)
+pub enum Depth { Exact, Goal, Open }
+
+pub fn depth_for(model: str) -> Depth {
+    let name = std.text.ascii_lower_str(std.path.file_name(model) ?? model)
+    for word in ["haiku", "lite", "luna", "oss", "mini", "nano", "27b", "coder"] { if name.contains(word) { return Depth.Exact } }
+    for word in ["opus", "fable", "astra"] { if name.contains(word) { return Depth.Open } }
+    Depth.Goal
+}
+
+priv fn brief_note(depth: Depth) -> str {
+    match depth {
+        Depth.Exact => "Your agents are quick but need exact instructions. Find the places first, then name every file, function and behavior, the order of the steps, and what must stay as it is. Leave them nothing to decide",
+        Depth.Goal => "Your agents find their own way in the code quickly, so a task is usually two or three sentences: the goal, the limits and the files you already know of. Don't explore for them, and don't write out the steps or the code",
+        Depth.Open => "Your agents are as able as you are. Give them the goal and the reason for it in a few sentences, and leave the way to them",
+    }
+}
+
+pub fn fusion_note(depth: Depth) -> str {
+    """
+You lead a fast, cheap model that does the work. Your own thinking, reading and typing are slow and costly, so spend them on decisions and judgment.
+
+Answer questions, and make changes of a few lines in a file that you know, yourself. For everything else the first thing you do is start_agents: features, the same change in many places, tests, and the search for a bug's cause. Before that, look at the project with one command at most, and don't work out the solution. One agent is the usual number. Start several, in one call, only for parts that are independent and touch different files. Never split work for its own sake, and don't do a part of it yourself first.
+
+${brief_note(depth)}. Liner puts the user's latest message, word for word, before each task, so don't repeat it: say which part is theirs, and add what the user said earlier and what you have decided. Give each a check: one quick command that passes only once its task is done, such as the project's tests. Liner runs it when the agent ends, and sends the agent back to repair what fails.
+
+start_agents returns when they have ended, with their reports, whether the checks passed, and what changed. Judge that against what the user asked for. Don't read those files again, look at the changes again or repeat a check that passed. When something is wrong, repair a few lines yourself, or start an agent that is told what to correct. Take work over when an agent has failed at it. Then end with a short answer that says what changed and anything that failed.
+"""
+}
+
+/// What a started agent is told in Fusion.
+pub const SIDEKICK_NOTE: str = "Another agent gave you this task and sees only your final reply, so say in a few lines what you found or decided, what you are unsure of, and plainly what did not work. That agent is shown your changes, so don't repeat them. Other agents may be working in the same folder: touch only the files your task is about. Work quickly: read what you need, make the change, and end. When you end, Liner runs the check of your task, if it has one, and tells you if it fails. Never make it pass by weakening, skipping or deleting tests. If the check itself is wrong or can't pass, begin your reply with CHECK IS WRONG and say why."
+
+/// `system` with what a main agent is told for this sidekick, or for none. The system prompt of an earlier version may have
+/// neither text.
+pub fn with_lead_note(system: str, depth: Option<Depth>) -> str {
+    let wanted = if depth is .Some(d) { fusion_note(d) } else { LEAD_NOTE }
+    if system.contains(wanted) { return system.clone() }
+    for old in [LEAD_NOTE, fusion_note(Depth.Exact), fusion_note(Depth.Goal), fusion_note(Depth.Open)] {
+        if system.contains(old) { return system.replace(old, wanted) }
+    }
+    if depth is .Some(_) { "$system\n\n$wanted" } else { system.clone() }
+}
+
+/// The tools of the main agent in Fusion.
+pub fn fusion_tools() -> Vec<ToolSpec> {
+    let out: Vec<ToolSpec> = []
+    for tool in lead_tools() {
+        out.push(if tool.name != "start_agents" { tool.clone() } else {
+            ToolSpec {
+                name: "start_agents",
+                description: "Hand work to one agent or more, each with your tools except the ones for agents. They share your working folder but see only their task, so put everything they need in it. Returns once all of them have ended: their reports, whether their checks passed, and what they changed.",
+                schema: r#"{"type":"object","properties":{"agents":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","description":"A few words"},"task":{"type":"string"},"check":{"type":"string","description":"A shell command that passes only once this task is done, as narrow and quick as possible. Leave it out only if no command can tell."}},"required":["name","task"]}},"background":{"type":"boolean","description":"Return their ids at once, to do something else meanwhile. wait_agents then gives their reports."}},"required":["agents"]}"#,
+            }
+        })
+    }
+    out
+}
+
+// In the loop
+
+/// Starts Fusion with `sidekick`, or ends it. Only between two messages, since it changes what the main agent was told.
+pub fn Swarm.fuse(mut s: Swarm, sidekick: Option<Sidekick>, endpoint: Option<Endpoint>) needs { std.sys.Host } {
+    s.fusion = Fusion { on: sidekick.is_some(), sidekick: sidekick.clone(), endpoint: endpoint.clone() }
+    if sidekick is .None {
+        s.worker.provider = s.lead.provider.clone()
+        s.worker.model = s.lead.model.clone()
+        s.worker.effort = s.lead.effort.clone()
+    }
+    s.apply_fusion()
+}
+
+/// Tells both models how they work together, or that they no longer do.
+pub fn Swarm.apply_fusion(mut s: Swarm) needs { std.sys.Host } {
+    if s.talks_only { return }
+    let depth: Option<Depth> = .None
+    if s.fusion.sidekick is .Some(k) {
+        depth = .Some(depth_for(k.model))
+        s.worker.provider = k.provider.name.clone()
+        s.worker.model = k.model.clone()
+        s.worker.effort = k.effort.clone()
+    }
+    s.worker.system = if s.fusion.on { s.worker.system.replace(WORKER_NOTE, SIDEKICK_NOTE) } else { s.worker.system.replace(SIDEKICK_NOTE, WORKER_NOTE) }
+    let system = with_lead_note(s.lead.system, depth)
+    s.set_system(system)
+    s.offer_tools()
+}
+
+/// The service that agent `i` uses.
+pub fn Swarm.endpoint_of(s: Swarm, i: u64) -> Endpoint {
+    if i != LEAD && s.fusion.endpoint is .Some(endpoint) { endpoint.clone() } else { s.endpoint.clone() }
+}
+
+/// Whether the agents' service is another than the main agent's, with limits of its own.
+pub fn Swarm.has_two_services(s: Swarm) -> bool {
+    if s.fusion.endpoint is .Some(endpoint) { endpoint.provider.name != s.endpoint.provider.name } else { false }
+}
+
+/// Finds the agents' service again. Returns why it can't be used, or nothing.
+pub fn Swarm.reach_sidekick(mut s: Swarm) -> str needs { http.HostLookup, std.sys.Env, std.sys.Fs } {
+    let .Some(endpoint) = s.fusion.endpoint.clone() else { return "" }
+    match (try connect(endpoint.provider)) {
+        .Ok(fresh) => {
+            s.fusion.endpoint = .Some(fresh.clone())
+            fresh.trouble.clone()
+        },
+        .Err(e) => e.why,
+    }
+}
+
+/// Remembers the check of an agent that starts, and returns what the agent is told.
+pub fn Swarm.brief(mut s: Swarm, i: u64, task: Task) -> str {
+    let check = task.check.trim().clone()
+    s.fusion.briefs.insert(i, Brief { check: check.clone() })
+    let said = s.agents[LEAD].said.clone()
+    // The main agent would otherwise have to type it again, slowly and never quite the same.
+    let words = if said.is_empty() { "" } else { said[said.len() - 1].clone() }
+    if words.len() > SHOWN_WORDS { words = "${words[0..words.floor_char_boundary(SHOWN_WORDS)]}\n[cut]" }
+    let out = if words.is_empty() { task.task.clone() } else { "What the user asked for, word for word:\n\n<user>\n$words\n</user>\n\nYour task, which may be only a part of it:\n\n${task.task}" }
+    if !check.is_empty() { out.push("\n\nThe check of your task, which Liner runs when you end:\n\n$check") }
+    out
+}
+
+// What changed in the folder. Agents change files with commands too, so Git compares the folder before and after. It keeps
+// what it needs for that outside the repository, and changes nothing in there.
+
+/// Where Git keeps it.
+priv fn Swarm.look_folder(s: Swarm) -> str needs { std.sys.Env } { joined(home_folder(), "looks/${s.session.id}") }
+
+/// Prints the name of a tree with all that is in the current folder but what Git ignores. Filters are programs that
+/// nobody has allowed, and the one of Git LFS writes to the repository, so Liner leaves a folder that uses any alone. It
+/// runs no hooks either.
+priv fn look_script(place: str) -> str {
+    """
+at=${sh_quoted(place)}
+quiet_git() { git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.safecrlf=false "$$@"; }
+if git config --get-regexp '^filter[.]' >/dev/null 2>&1; then
+    quiet_git ls-files -co --exclude-standard | git check-attr --stdin filter | grep -qv ': filter: un[a-z]*$$' && exit 1
+fi
+objects=$$(cd "$$(git rev-parse --git-path objects)" && pwd) || exit 1
+index=$$(git rev-parse --git-path index) || exit 1
+mkdir -p "$$at/objects" || exit 1
+cp "$$index" "$$at/index" 2>/dev/null || rm -f "$$at/index"
+export GIT_INDEX_FILE="$$at/index" GIT_OBJECT_DIRECTORY="$$at/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$$objects"
+quiet_git add -A . >/dev/null 2>&1 || exit 1
+now=$$(quiet_git write-tree) || exit 1
+"""
+}
+
+/// Gets new agents to work, once Git has seen the folder as it is now.
+pub fn Swarm.start_after_look(mut s: Swarm, agents: Vec<u64>) needs { std.sys.Env, std.sys.Fs } {
+    let others = false
+    for i in 1..s.agents.len() { if !s.agents[i].is_settled() && !agents.contains(i) { others = true } }
+    if others || (on_windows() && git_bash().is_none()) {
+        for i in agents { s.ready.push_back(i) }
+        return
+    }
+    s.fusion.before = ""
+    s.fusion.changed = .None
+    for i in agents { s.fusion.next.push(i) }
+    // One that was cut off left its files.
+    s.look(LOOKING, "${look_script(s.look_folder())}\necho \"$$now\"\nfind \"$$at/..\" -mindepth 1 -maxdepth 1 -mtime +1 -exec rm -rf {} + 2>/dev/null || :")
+}
+
+priv fn Swarm.look(mut s: Swarm, call: u64, script: str) {
+    let job = Job.new(LEAD, call, s.folder, script)
+    job.limit_ns = LOOK_LIMIT_NS
+    s.jobs.push(move job)
+}
+
+/// Whether the main agent can hear of its agents now. When it can't, Git compares the folder first.
+pub fn Swarm.knows_changes(mut s: Swarm) -> bool needs { std.sys.Env } {
+    if !s.fusion.on || s.fusion.before.is_empty() || s.fusion.changed.is_some() { return true }
+    if !s.fusion.comparing {
+        s.fusion.comparing = true
+        s.look(COMPARING, "${look_script(s.look_folder())}\ngit diff --no-ext-diff --no-textconv --no-color --no-renames -U1 ${s.fusion.before} \"$$now\"; rm -rf \"$$at\"")
+    }
+    false
+}
+
+/// Counts a round of the main agent's own work.
+pub fn Fusion.count_round(mut f: Fusion, hands_over: bool) {
+    f.rounds = if hands_over { 0 } else { f.rounds + 1 }
+    f.reminds = f.on && (f.rounds == 1 || (f.rounds > 0 && f.rounds % OWN_ROUNDS == 0))
+}
+
+/// What goes behind the first result of such a round, if anything.
+pub fn Fusion.take_reminder(mut f: Fusion) -> str {
+    if !f.reminds { return "" }
+    f.reminds = false
+    if f.rounds == 1 { return "\n\n[Liner: that was your look. If this takes more than a few lines, or its cause is not clear yet, hand it over now with start_agents, before you think it through. Your agents find out the rest.]" }
+    "\n\n[Liner: you have worked on this yourself for ${f.rounds} rounds. If more than a few lines are left to do, or the cause is not clear yet, hand it over now with start_agents, together with what you have found.]"
+}
+
+/// Forgets all agents, after the main agent has ended.
+pub fn Fusion.end_turn(mut f: Fusion) {
+    f.briefs = Map.new()
+    f.rounds = 0
+    f.next = []
+    f.before = ""
+    f.comparing = false
+    f.changed = .None
+}
+
+/// What to add to the replies of agents. It is asked for once.
+pub fn Swarm.take_changed(mut s: Swarm) -> str {
+    let changed = std.mem.replace<Option<str>>(mut s.fusion.changed, .None) ?? return ""
+    s.fusion.before = ""
+    changed
+}
+
+/// One of Liner's own commands in Fusion has ended.
+pub fn Swarm.on_own(mut s: Swarm, done: Finished) needs { std.sys.Host, tls.Tls } {
+    match done.call {
+        CHECKING => s.on_check(done),
+        LOOKING => {
+            s.fusion.before = if done.result.error { "" } else { done.result.text.trim().clone() }
+            for i in std.mem.replace<Vec<u64>>(mut s.fusion.next, []) { if !s.agents[i].is_settled() { s.ready.push_back(i) } }
+        },
+        _ => {
+            s.fusion.comparing = false
+            s.fusion.changed = .Some(if done.result.error { "" } else { folder_changes(done.result.text) })
+            s.answer_waits()
+        },
+    }
+}
+
+/// What the main agent gets to see of a diff of Git.
+pub fn folder_changes(diff: str) -> str {
+    if diff.trim().is_empty() { return "\n\n## No file in the folder changed" }
+    let files: Vec<str> = []
+    for part in "\n$diff".split("\ndiff --git ") {
+        if part.trim().is_empty() { continue }
+        let kept: Vec<str> = []
+        let name = ""
+        let how = ""
+        let inside = false
+        for line in part.split("\n") {
+            if line.starts_with("@@") { inside = true }
+            if inside {
+                // The numbers in a hunk's first line are of no use to a model.
+                kept.push(if line.starts_with("@@") { "@@" } else { line.clone() })
+            } else if line.starts_with("new file") { how = " (new)" } else if line.starts_with("deleted file") { how = " (deleted)" } else if line.starts_with("Binary files") { how = "$how (not text)" } else if line.starts_with("+++ b/") { name = line[6..line.len()].clone() } else if line.starts_with("--- a/") { name = line[6..line.len()].clone() }
+        }
+        if name.is_empty() {
+            let first = part[0..part.find("\n") ?? part.len()]
+            name = first[first.len() / 2 + 3..first.len()].clone()
+        }
+        files.push("$name$how\n${if how.contains("deleted") { "" } else { shown_change(std.text.join(kept, "\n").trim_end()) }}")
+    }
+    shown_changes("## What changed in the folder", files)
+}
+
+/// Remembers what a write or an edit of an agent did.
+pub fn Swarm.note_change(mut s: Swarm, i: u64, tool: Tool, result: ToolResult) {
+    if !s.fusion.on || i == LEAD || result.error { return }
+    let path = match tool {
+        Tool.Write { path, .. } => "$path (written whole)",
+        Tool.Edit { path, .. } => path.clone(),
+        _ => return,
+    }
+    let brief = s.fusion.briefs.lookup(i) ?? Brief {}
+    brief.changes.push("$path\n${shown_change(diff_of(tool))}")
+    s.fusion.briefs.insert(i, move brief)
+}
+
+/// A change, cut at a line when it is long.
+pub fn shown_change(change: str) -> str {
+    if change.len() <= SHOWN_CHANGE { return change.clone() }
+    let out = ""
+    let lines = change.split("\n")
+    let at: u64 = 0
+    while at < lines.len() && out.len() + lines[at].len() < SHOWN_CHANGE {
+        out.push("${lines[at]}\n")
+        at += 1
+    }
+    "$out[${lines.len() - at} more lines; read the file to see them]"
+}
+
+/// Changes under a title, each with its file on the first line. Those that don't fit are only named.
+pub fn shown_changes(title: str, changes: Vec<str>) -> str {
+    if changes.is_empty() { return "" }
+    let out = "\n\n$title"
+    for at in 0..changes.len() {
+        if out.len() + changes[at].len() > SHOWN_CHANGES {
+            let names: Vec<str> = []
+            for change in changes.slice(at, changes.len()) {
+                let name = change[0..change.find("\n") ?? change.len()].clone()
+                if !names.contains(name) { names.push(name) }
+            }
+            out.push("\n\nAnd ${changes.len() - at} more: ${std.text.join(names, ", ")}")
+            return out
+        }
+        out.push("\n\n${changes[at]}")
+    }
+    out
+}
+
+/// What belongs behind an agent's last words when Git can't tell what changed: its writes and edits.
+pub fn Swarm.take_changes(mut s: Swarm, i: u64) -> str {
+    let .Some(brief) = s.fusion.briefs.lookup(i) else { return "" }
+    let _ = s.fusion.briefs.remove(i)
+    if s.fusion.before.is_empty() { shown_changes("What it changed with write and edit, in order:", brief.changes) } else { "" }
+}
+
+/// An agent has said its last words. Its check says whether it is done.
+pub fn Swarm.check_work(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
+    s.agents[i].tries = 0
+    let words = s.agents[i].reply.text.clone()
+    let brief = s.fusion.briefs.lookup(i) ?? Brief {}
+    if brief.check.is_empty() {
+        s.settle(i, State.Done, words)
+        return
+    }
+    if words.trim().starts_with(CHECK_IS_WRONG) {
+        s.settle(i, State.Failed, words)
+        return
+    }
+    let tool = Tool.Bash { command: brief.check.clone() }
+    brief.words = words
+    s.fusion.briefs.insert(i, move brief)
+    s.agents[i].activity = "its check runs"
+    if s.guard.allows(tool) {
+        s.run_check(i, tool)
+    } else if s.guard.rule == Rule.Refuse || !s.guard.attended {
+        s.refused += 1
+        s.skip_check(i)
+    } else { s.put_question(i, CHECKING, tool) }
+}
+
+priv fn Swarm.run_check(mut s: Swarm, i: u64, tool: Tool) { if tool is Tool.Bash { command } { s.jobs.push(Job.new(i, CHECKING, s.folder, command)) } }
+
+/// An agent's check was not allowed to run.
+pub fn Swarm.skip_check(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
+    let brief = s.fusion.briefs.lookup(i) ?? Brief {}
+    s.settle(i, State.Done, "${brief.words}\n\nIts check was not allowed to run, so nobody knows whether it passes: ${brief.check}")
+}
+
+/// A check has ended. The agent repairs what failed, at no cost to the main agent.
+pub fn Swarm.on_check(mut s: Swarm, done: Finished) needs { std.sys.Host, tls.Tls } {
+    let i = done.agent
+    if s.agents[i].is_settled() { return }
+    let brief = s.fusion.briefs.lookup(i) ?? Brief {}
+    if !done.result.error {
+        s.settle(i, State.Done, "${brief.words}\n\nIts check passed.")
+        return
+    }
+    brief.repairs += 1
+    let repairs = brief.repairs
+    let check = brief.check.clone()
+    let words = brief.words.clone()
+    s.fusion.briefs.insert(i, move brief)
+    if repairs > MOST_REPAIRS {
+        s.settle(i, State.Failed, "$words\n\nIts check still fails after $MOST_REPAIRS repairs: $check\n\nIt printed:\n\n${last_part(done.result.text)}")
+        return
+    }
+    s.tell(Note.Agent { text: "agent ${s.public_id(i)} (${s.agents[i].name}): its check failed, repair $repairs" })
+    s.hear(i, "The check of your task failed. Find the cause and repair it, then end again. If the cause is in files that another agent is changing, say so after CHECK IS WRONG.\n\n$check\n\nIt printed:\n\n${last_part(done.result.text)}")
+    s.ready.push_back(i)
+}
+
+// What it costs
+
+/// What one model has used.
+pub struct ModelUse {
+    pub model: str,
+    pub requests: u64 = 0,
+    pub usage: Usage = Usage {},
+}
+
+/// Adds the use of one reply.
+pub fn add_use(mut all: Vec<ModelUse>, model: str, used: Usage) {
+    for one in mut all {
+        if one.model != model { continue }
+        one.requests += 1
+        one.usage.input += used.input
+        one.usage.cached += used.cached
+        one.usage.output += used.output
+        return
+    }
+    all.push(ModelUse { model: model.clone(), requests: 1, usage: used })
+}
+
+/// Dollars for all of it, unless a price is not known.
+pub fn cost_of_all(settings: Settings, all: Vec<ModelUse>) -> Option<f64> {
+    let sum = 0.0
+    for one in all {
+        let .Some(price) = price_of(settings, one.model) else { return .None }
+        sum += cost_of(one.usage, price)
+    }
+    .Some(sum)
+}
+
+/// A line for each model, for the person.
+pub fn use_text(settings: Settings, all: Vec<ModelUse>) -> str {
+    let lines: Vec<str> = []
+    for one in all {
+        let cost = if price_of(settings, one.model) is .Some(price) { ", about ${small_dollars(cost_of(one.usage, price))}" } else { "" }
+        lines.push("${short_name(one.model)}: ${one.requests} ${if one.requests == 1 { "request" } else { "requests" }}, ${count_text(one.usage.input)} in, ${count_text(one.usage.cached)} cached, ${count_text(one.usage.output)} out$cost")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// An amount that may be less than a cent.
+pub fn small_dollars(amount: f64) -> str {
+    if amount >= 1.0 { return dollars(amount) }
+    let parts = (amount * 10000.0 + 0.5).to_u64()
+    let digits = "$parts"
+    if parts >= 10000 { return "$$1.00" }
+    "$$0.${"0".repeat(4 - digits.len())}$digits"
+}

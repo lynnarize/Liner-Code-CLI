@@ -297,7 +297,7 @@ priv fn ending_of(text: str) -> (u64, str) {
 }
 
 /// The end of what a check printed, where it says what went wrong.
-priv fn last_part(text: str) -> str {
+pub fn last_part(text: str) -> str {
     let all = text.trim()
     if all.len() <= SHOWN { return all.clone() }
     let from = all.len() - SHOWN
@@ -504,5 +504,5 @@ pub fn Swarm.put_aside(mut s: Swarm, i: u64) {
     s.run_script(LEAD, PUTTING_ASIDE, s.trial.put_aside_script(id))
 }
 
-/// Whether the service has not answered for a while.
+/// Whether a service has not answered for a while.
 pub fn Swarm.is_cut_off(s: Swarm) -> bool { s.agents.any { a => a.tries >= 3 && a.status != 200 && !a.is_settled() } }
