@@ -2,7 +2,7 @@
 // killed process. Each case is one Liner process against a small scripted model, and all of them run at once.
 // Usage: node bench/break.mjs [CASE...]
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -54,6 +54,15 @@ const write = (path, content) => ["write", { path, content }];
 const repository = (work) => {
 	writeFileSync(join(work, "b.js"), "1\n");
 	for (const args of [["init", "-q"], ["add", "-A"], ["-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "-q", "-m", "first"]]) execFileSync("git", args, { cwd: work });
+};
+// Git goes by a file's size and the second it changed in, and looks inside only when that is not before the second of its index.
+const SECOND = Math.floor(Date.now() / 1000) - 60;
+const inThatSecond = (work) => {
+	repository(work);
+	execFileSync("git", ["config", "core.trustctime", "false"], { cwd: work });
+	utimesSync(join(work, "b.js"), SECOND, SECOND);
+	execFileSync("git", ["update-index", "--refresh"], { cwd: work });
+	utimesSync(join(work, ".git", "index"), SECOND, SECOND);
 };
 /** Starts a good reply and then sends `junk` in place of the rest. */
 const junk = (text) => (res) => {
@@ -129,6 +138,7 @@ const cases = {
 	},
 	"a change that nobody tried": { turns: [[write("a.js", "1")], "I am done", [bash("node --version")], "END"], within: 5, check: ({ asked, requests }) => requests === 4 && asked[2].at(-1).content.includes("have run nothing since") },
 	"a change that was only looked at": { turns: [[write("a.js", "1")], [bash("cat a.js && ls")], "I am done", "END"], within: 5, check: ({ asked, requests }) => requests === 4 && asked[3].at(-1).content.includes("have run nothing since") },
+	"a first change": { turns: [[write("a.md", "1")], [write("a.js", "1")], [write("b.js", "1")], [bash("node a.js")], "END"], within: 5, check: ({ results }) => results.slice(0, 3).map((r) => r.includes("the project's real parts")).join() === "false,true,false" },
 	"a change that was tried": { turns: [[write("a.js", "1")], [bash("node a.js")], "END"], within: 5, check: ({ requests }) => requests === 3 },
 	"a second look that finds nothing": {
 		args: ["--review", "self"],
@@ -157,6 +167,13 @@ const cases = {
 		turns: [[bash("echo 2 >b.js; echo 3 >new.js; echo 4 >notes.md")], "I am done END", "Nothing to change."],
 		within: 5,
 		check: ({ asked, requests }) => requests === 3 && ["b.js\n@@\n-1\n+2", "new.js (new)\n@@\n+3"].every((words) => asked[2][0].content.includes(words)) && !asked[2][0].content.includes("notes.md"),
+	},
+	"a review of a file that changed in the second of its commit": {
+		args: ["--review", "agent"],
+		setup: inThatSecond,
+		turns: [[bash(`echo 2 >b.js; node -e "require('fs').utimesSync('b.js', ${SECOND}, ${SECOND})"`)], "I am done END", "Nothing to change."],
+		within: 5,
+		check: ({ asked, requests }) => requests === 3 && asked[2][0].content.includes("b.js\n@@\n-1\n+2"),
 	},
 	"a review of an edit and a command": {
 		args: ["--review", "self"],
@@ -194,6 +211,17 @@ const cases = {
 			const [, first, rest] = results.filter((text) => text.trim());
 			return first.includes("QUICK") && !first.includes("SLOW") && first.includes("Still working: 1 (slow)") && rest.includes("SLOW") && !rest.includes("QUICK");
 		},
+	},
+	"an answer that never begins": {
+		turns: Array(60).fill((res, { asked }) => {
+			const task = asked.at(-1)[0].content;
+			const replies = asked.at(-1).length;
+			if (task === "begin") return replies === 1 ? [["start_agents", { agents: Array.from({ length: 14 }, (_, i) => ({ name: `part ${i}`, task: `part ${i}` })) }], ["wait_agents", {}]] : "END";
+			// The others go on meanwhile. Its second request is answered like theirs.
+			return task !== "part 0" ? (replies === 1 ? [bash("echo fine")] : "fine") : asked.filter((messages) => messages[0].content === task).length > 1 ? "answered" : null;
+		}),
+		within: 10,
+		check: ({ asked, results }) => results.at(-1).includes("answered") && asked.filter((messages) => messages[0].content === "part 0").length === 2,
 	},
 	"a polite stop during a review": { args: ["--review", "agent"], kill: "SIGTERM", turns: [[write("a.js", "1")], "I am done", [bash("sleep 65")], "END"], within: 10, resumes: true },
 	"a question with a review on": { args: ["--review", "agent"], turns: [[bash("echo fine")], "END"], within: 5, check: ({ requests }) => requests === 2 },

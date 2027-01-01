@@ -432,44 +432,73 @@ priv fn Reply.on_item_event(mut r: Reply, data: str, mut added: str) fails { std
 }
 
 /// A piece of a reply in Chat Completions. Services differ in what they leave out, so little is taken for granted.
+///
+/// A piece has a word of text in some hundred bytes of JSON, and a hundred agents get thousands of them. So each object is
+/// walked through once, and not once for every name that could be in it.
 priv fn Reply.on_chunk(mut r: Reply, data: str, mut added: str) fails { std.json.Bad } {
     let root = std.json.Cursor.new(data)
-    if root.opt_field("error")? is .Some(error) {
-        r.fail_with(error)
-        return
+    let found: Option<std.json.Cursor> = .None
+    while root.next_field()? is .Some(field) {
+        if field.value.kind()? is .Null { continue }
+        if field.key_eq("choices") {
+            found = .Some(field.value)
+        } else if field.key_eq("usage") {
+            r.count_openai(field.value)?
+        } else if field.key_eq("error") {
+            r.fail_with(field.value)
+            return
+        }
     }
-    if root.opt_field("usage")? is .Some(usage) { r.count_openai(usage)? }
-    let .Some(choices) = root.opt_field("choices")? else { return }
+    let .Some(choices) = found else { return }
     let .Some(choice) = choices.next_elem()? else { return }
-    if choice.opt_field("delta")? is .Some(delta) {
-        // Services that use this name want the thinking back. `reasoning` is only to be looked at.
-        let thought = text_at(delta, "reasoning_content")
-        r.thinking.push(thought)
-        r.written += thought.len() + text_at(delta, "reasoning").len()
-        if delta.opt_field("content")? is .Some(content) {
-            let text = ""
-            let pieces = content
-            if content.kind()? is .Str { text = content.as_str()? } else { while pieces.next_elem()? is .Some(piece) { text.push(text_at(piece, "text")) } }
-            r.text.push(text)
-            r.written += text.len()
-            added.push(text)
-        }
-        if delta.opt_field("tool_calls")? is .Some(calls) {
-            let rest = calls
-            while rest.next_elem()? is .Some(call) { r.on_call(call)? }
-        }
+    let reason = ""
+    while choice.next_field()? is .Some(field) {
+        if field.value.kind()? is .Null { continue }
+        if field.key_eq("delta") { r.on_delta(field.value, mut added)? } else if field.key_eq("finish_reason") { reason = text_in(field.value) }
     }
-    let reason = text_at(choice, "finish_reason")
     if reason.is_empty() { return }
     for i in 0..r.calls.len() { if r.calls[i].input.trim().is_empty() { r.calls[i].input = "{}" } }
     r.stop = stop_of(reason, !r.calls.is_empty())
     r.ended = true
 }
 
+/// What a piece adds to the reply.
+priv fn Reply.on_delta(mut r: Reply, delta: std.json.Cursor, mut added: str) fails { std.json.Bad } {
+    let rest = delta
+    while rest.next_field()? is .Some(field) {
+        if field.value.kind()? is .Null { continue }
+        if field.key_eq("content") {
+            let text = ""
+            let pieces = field.value
+            if pieces.kind()? is .Str { text = pieces.as_str()? } else { while pieces.next_elem()? is .Some(piece) { text.push(text_at(piece, "text")) } }
+            r.text.push(text)
+            r.written += text.len()
+            added.push(text)
+        } else if field.key_eq("reasoning_content") {
+            // Services that use this name want the thinking back. `reasoning` is only to be looked at.
+            let thought = text_in(field.value)
+            r.thinking.push(thought)
+            r.written += thought.len()
+        } else if field.key_eq("reasoning") {
+            r.written += text_in(field.value).len()
+        } else if field.key_eq("tool_calls") {
+            let calls = field.value
+            while calls.next_elem()? is .Some(call) { r.on_call(call)? }
+        }
+    }
+}
+
 /// A piece of a tool call. Some services give every call the same index, and some give none.
 priv fn Reply.on_call(mut r: Reply, piece: std.json.Cursor) fails { std.json.Bad } {
-    let id = text_at(piece, "id")
-    let place = piece.opt_u64("index")?
+    let id = ""
+    let place: Option<u64> = .None
+    let extra: Option<std.json.Cursor> = .None
+    let called: Option<std.json.Cursor> = .None
+    let rest = piece
+    while rest.next_field()? is .Some(field) {
+        if field.value.kind()? is .Null { continue }
+        if field.key_eq("index") { place = .Some(field.value.as_u64()?) } else if field.key_eq("id") { id = text_in(field.value) } else if field.key_eq("extra_content") { extra = .Some(field.value) } else if field.key_eq("function") { called = .Some(field.value) }
+    }
     let at = r.calls.len()
     for i in 0..r.calls.len() {
         let same = if place is .Some(p) { r.places[i] == p } else { i + 1 == r.calls.len() && id.is_empty() }
@@ -480,8 +509,8 @@ priv fn Reply.on_call(mut r: Reply, piece: std.json.Cursor) fails { std.json.Bad
         r.places.push(place ?? at)
         r.extras.push("")
     }
-    if piece.opt_field("extra_content")? is .Some(extra) { r.extras[at] = raw_text(extra)? }
-    let .Some(function) = piece.opt_field("function")? else { return }
+    if extra is .Some(found) { r.extras[at] = raw_text(found)? }
+    let .Some(function) = called else { return }
     if r.calls[at].name.is_empty() { r.calls[at].name = text_at(function, "name") }
     if function.opt_field("arguments")? is .Some(input) {
         let text = if input.kind()? is .Str { input.as_str()? } else { raw_text(input)? }

@@ -1,0 +1,89 @@
+/// Tells when one answer is far later than the others, so that its agent asks again.
+///
+/// Of some hundred requests, one is now and then answered ten seconds after the rest, and the main agent waits for every
+/// agent. Asked again, it is answered like the others. A request that no answer has begun to for two minutes fails anyway.
+namespace liner
+
+/// No answer is late before this.
+pub const LEAST_LATE_NS: u64 = 3_000_000_000
+/// How many requests that were sent after it must have been answered. A service that is slow for everybody never gets
+/// there, and neither does one that answers in turn, such as a model on this computer.
+priv const OVERTAKERS: u64 = 12
+/// How many of the latest answers count.
+priv const LATEST: u64 = 32
+/// How soon to look again at a request that waits for long and was not overtaken by enough others.
+priv const LOOK_AGAIN_NS: u64 = 250_000_000
+
+/// How long a request waited until its answer began.
+@derive(Copy)
+priv struct Waited {
+    asked_ns: u64,
+    waited_ms: u64,
+    /// How long the request was, in bytes. A model takes longer to read a long conversation.
+    size: u64,
+}
+
+pub struct Arrivals {
+    priv latest: Vec<Waited> = [],
+    /// The oldest of them, once there are `LATEST`.
+    priv oldest: u64 = 0,
+}
+
+/// An answer began to a request of `size` bytes that was sent at `asked_ns`.
+pub fn Arrivals.answered(mut p: Arrivals, asked_ns: u64, size: u64, now: u64) {
+    let waited = Waited { asked_ns, waited_ms: (now - asked_ns) / 1_000_000, size: std.num.max(size, 1) }
+    if p.latest.len() < LATEST {
+        p.latest.push(waited)
+        return
+    }
+    p.latest[p.oldest] = waited
+    p.oldest = (p.oldest + 1) % LATEST
+}
+
+/// When a request without an answer counts as late: once it has waited twice as long as any of the latest that overtook it.
+/// `None` while too few have.
+pub fn Arrivals.late_at(p: Arrivals, asked_ns: u64, size: u64) -> Option<u64> {
+    let overtakers: u64 = 0
+    let longest: u64 = 0
+    for other in p.latest {
+        if other.asked_ns <= asked_ns { continue }
+        overtakers += 1
+        longest = std.num.max(longest, other.waited_ms * std.num.max(size, other.size) / other.size)
+    }
+    if overtakers < OVERTAKERS { .None } else { .Some(asked_ns + std.num.max(LEAST_LATE_NS, 2_000_000 * longest)) }
+}
+
+/// Whether an agent's answers are compared with others. The main agent and reviewers can have another model.
+priv fn Swarm.keeps_pace(s: Swarm, i: u64) -> bool { i != LEAD && s.agents[i].reviews.is_none() }
+
+priv fn Swarm.request_size(s: Swarm, i: u64) -> u64 { s.worker.system.len() + s.worker.tools.len() + s.agents[i].history.len() }
+
+/// An agent's request was sent.
+pub fn Swarm.time_request(mut s: Swarm, i: u64, now: u64) {
+    s.agents[i].read_ns = now
+    if s.keeps_pace(i) { s.late_ns = std.num.min(s.late_ns, now + LEAST_LATE_NS) }
+}
+
+/// The answer to an agent's request begins.
+pub fn Swarm.time_answer(mut s: Swarm, i: u64, now: u64) {
+    // A refusal is quick, and says nothing on how long an answer takes.
+    if s.agents[i].status == 200 && s.keeps_pace(i) { s.arrivals.answered(s.agents[i].read_ns, s.request_size(i), now) }
+}
+
+/// Asks again for answers that are far later than the others, once in each turn.
+pub fn Swarm.ask_late_again(mut s: Swarm, now: u64) needs { std.sys.Host, tls.Tls } {
+    if now < s.late_ns { return }
+    s.late_ns = std.u64.MAX
+    for i in 1..s.agents.len() {
+        if s.agents[i].ticket.is_none() || s.agents[i].status != 0 || s.agents[i].tries > 0 || !s.keeps_pace(i) { continue }
+        let asked = s.agents[i].read_ns
+        let late = s.arrivals.late_at(asked, s.request_size(i))
+        if (late ?? std.u64.MAX) <= now {
+            s.drop_request(i, .Abort)
+            s.agents[i].tries += 1
+            s.ready.push_back(i)
+            continue
+        }
+        s.late_ns = std.num.min(s.late_ns, std.num.max(late ?? asked + LEAST_LATE_NS, now + LOOK_AGAIN_NS))
+    }
+}

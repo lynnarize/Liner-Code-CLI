@@ -10,14 +10,15 @@ MINGW64_NT-*x86_64 | MSYS_NT-*x86_64) system=windows-x64 ;;
 *) echo "package.sh: Liner Code Cli is packed on Apple Silicon Macs, x86-64 Linux and x86-64 Windows only" >&2; exit 1 ;;
 esac
 
-# Without this, Blood builds for processors with AVX2 only.
+# Without BLOOD_CPU, Blood builds for processors with AVX2 only. Built for size, the program is a seventh smaller and takes
+# half a megabyte less memory, and it is as quick: nearly all of its time is waiting.
 program=liner-code
 if [ "$system" = windows-x64 ]; then
 	program=liner-code.exe
 	# Blood unpacks its HTTPS library, a zip, with the first tar it finds. Git's shell puts its own first, which can't read one.
-	(PATH="$(cygpath -u "$SYSTEMROOT")/System32:$PATH" BLOOD_CPU=generic blood build -o "$program")
+	(PATH="$(cygpath -u "$SYSTEMROOT")/System32:$PATH" BLOOD_CPU=generic blood build --opt s -o "$program")
 else
-	BLOOD_CPU=generic blood build -o "$program"
+	BLOOD_CPU=generic blood build --opt s -o "$program"
 fi
 version=$("./$program" --version | cut -d' ' -f4)
 name="liner-code-cli-$version-$system"

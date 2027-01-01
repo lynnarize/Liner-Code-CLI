@@ -219,7 +219,8 @@ pub fn Swarm.look_folder(s: Swarm, whose: str) -> str needs { std.sys.Env } { jo
 
 /// Prints the name of a tree with all that is in the current folder but what Git ignores. Filters are programs that
 /// nobody has allowed, and the one of Git LFS writes to the repository, so Liner leaves a folder that uses any alone. It
-/// runs no hooks either.
+/// runs no hooks either. The copy of the index keeps its time: by that Git knows which files may have changed in the second
+/// that it last looked at them, and would otherwise miss a change that leaves a file as long as it was.
 priv fn look_script(place: str) -> str {
     """
 at=${sh_quoted(place)}
@@ -230,7 +231,7 @@ fi
 objects=$$(cd "$$(git rev-parse --git-path objects)" && pwd) || exit 1
 index=$$(git rev-parse --git-path index) || exit 1
 mkdir -p "$$at/objects" || exit 1
-cp "$$index" "$$at/index" 2>/dev/null || rm -f "$$at/index"
+cp -p "$$index" "$$at/index" 2>/dev/null || rm -f "$$at/index"
 export GIT_INDEX_FILE="$$at/index" GIT_OBJECT_DIRECTORY="$$at/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$$objects"
 quiet_git add -A . >/dev/null 2>&1 || exit 1
 now=$$(quiet_git write-tree) || exit 1

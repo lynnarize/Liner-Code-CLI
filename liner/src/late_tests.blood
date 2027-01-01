@@ -1,0 +1,40 @@
+namespace liner
+
+priv const MS: u64 = 1_000_000
+
+/// Answers to `n` requests of 10 KB that were sent one after another from `from_ms` on, 10 ms apart, and waited `waited_ms` each.
+priv fn heard_of(mut a: Arrivals, n: u64, from_ms: u64, waited_ms: u64) {
+    for i in 0..n { a.answered((from_ms + i * 10) * MS, 10_000, (from_ms + i * 10 + waited_ms) * MS) }
+}
+
+test "an answer is late once it has waited twice as long as all that overtook it" {
+    let a = Arrivals {}
+    heard_of(mut a, 11, 1000, 1800)
+    assert a.late_at(500 * MS, 10_000).is_none()
+    heard_of(mut a, 1, 1200, 1800)
+    assert a.late_at(500 * MS, 10_000) is .Some(at) && at == 4100 * MS
+    // Quick answers make nobody hurry.
+    let b = Arrivals {}
+    heard_of(mut b, 40, 1000, 300)
+    assert b.late_at(500 * MS, 10_000) is .Some(at) && at == 3500 * MS
+}
+
+test "an answer is not late where everybody waits, or where each has its turn" {
+    let a = Arrivals {}
+    // It is the last of a queue: all that were answered were sent before it.
+    heard_of(mut a, 40, 1000, 300)
+    assert a.late_at(60_000 * MS, 10_000).is_none()
+    // The service became slow, for those that came later too.
+    heard_of(mut a, 40, 60_010, 9000)
+    assert a.late_at(60_000 * MS, 10_000) is .Some(at) && at == 78_000 * MS
+    // And quick again, which counts after as many answers as it remembers.
+    heard_of(mut a, 32, 70_000, 400)
+    assert a.late_at(60_000 * MS, 10_000) is .Some(at) && at == 63_000 * MS
+}
+
+test "a long conversation gets more time" {
+    let a = Arrivals {}
+    heard_of(mut a, 20, 1000, 1000)
+    assert a.late_at(500 * MS, 100_000) is .Some(at) && at == 20_500 * MS
+    assert a.late_at(500 * MS, 1000) is .Some(at) && at == 3500 * MS
+}
