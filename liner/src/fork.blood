@@ -5,7 +5,7 @@
 namespace liner
 
 /// A message of the person in a session file.
-pub struct Turn {
+pub struct PersonTurn {
     /// Which line of the file it is, from 0.
     line: u64,
     pub text: str,
@@ -13,17 +13,17 @@ pub struct Turn {
 }
 
 /// What the person said in a session, oldest first.
-pub fn turns_of(folder: str, id: str) -> Vec<Turn> needs { std.sys.Fs } fails { SessionError } { turns_in(text_of_session(folder, id)?.lines()) }
+pub fn turns_of(folder: str, id: str) -> Vec<PersonTurn> needs { std.sys.Fs } fails { SessionError } { turns_in(text_of_session(folder, id)?.lines()) }
 
-pub fn turns_in(lines: Vec<str>) -> Vec<Turn> {
-    let out: Vec<Turn> = []
+pub fn turns_in(lines: Vec<str>) -> Vec<PersonTurn> {
+    let out: Vec<PersonTurn> = []
     for i in 1..lines.len() {
         if !lines[i].starts_with(FROM_LEAD) { continue }
         // A tool's results are a message too, and so is what Liner tells the model.
         try {
             for part in parts_in(raw_text(std.json.Cursor.new(lines[i]).field("message")?)?)? {
                 match part {
-                    Part.User { text } => if !text.starts_with(OWN_COMMAND) && !text.starts_with(MOVED) { out.push(Turn { line: i, text: text.clone(), pictures: [] }) },
+                    Part.User { text } => if !text.starts_with(OWN_COMMAND) && !text.starts_with(MOVED) { out.push(PersonTurn { line: i, text: text.clone(), pictures: [] }) },
                     Part.Picture { picture } => if !out.is_empty() && out[out.len() - 1].line == i { out[out.len() - 1].pictures.push(picture.clone()) },
                     _ => (),
                 }
