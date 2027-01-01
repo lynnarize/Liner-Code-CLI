@@ -22,7 +22,7 @@ priv fn item(value: str, note: str) -> Item { Item { value: value.clone(), label
 
 /// What the menu chooses, when it does not follow the editor.
 @derive(Copy, Eq)
-priv enum Picking { Nothing, LeadModel, AgentModel, Fusion, Effort, Service, Login, Session }
+priv enum Picking { Nothing, LeadModel, AgentModel, Fusion, Effort, Service, Login, Session, Fork, Tree }
 
 @derive(Copy, Eq)
 priv enum After { GoOn, Quit }
@@ -58,6 +58,8 @@ pub struct App {
     /// What the person sent, and which of it the editor shows. At the end, it shows something new.
     priv history: Vec<str> = [],
     priv recalled: u64 = 0,
+    /// The images that the person pasted. Messages name them by their mark.
+    priv pictures: Vec<Picture> = [],
     /// The files to complete `@` with, once needed.
     priv files: Option<Vec<str>> = .None,
     /// The service whose key is being typed, and the key so far.
@@ -78,6 +80,8 @@ priv fn commands() -> Vec<Item> {
         item("/ask", "ask before commands, or stop asking: /ask on, /ask off"),
         item("/new", "start a new conversation"),
         item("/resume", "go on with an earlier conversation"),
+        item("/fork", "go on from an earlier message in a copy: /fork, /fork 3"),
+        item("/tree", "show the copies of this conversation, and go to one"),
         item("/name", "name this conversation: /name fix the login"),
         item("/compact", "shorten this conversation now"),
         item("/copy", "copy the last answer"),
@@ -95,6 +99,7 @@ priv const HELP: str = "Enter sends, Alt+Enter or Ctrl+J starts a new line.
 Up and Down recall your messages. Page Up and Page Down scroll the chat.
 Ctrl+O shows all of every output and change, or only a few lines.
 Esc stops the agents. Ctrl+C clears the message, then stops the agents, then quits.
+Ctrl+V pastes an image, or Alt+V where the terminal keeps Ctrl+V. An image file can also be dropped here, or named with @.
 @ finds a file to mention. !command runs a command of yours and tells the agent what it printed. !!command only runs it.
 A message sent while the main agent works reaches it with its next request.
 / lists the commands, your skills and your saved prompts.
@@ -111,14 +116,20 @@ pub fn App.new(settings: Settings, extras: Extras) -> App { App { settings: sett
 pub fn App.replay(mut a: App, saved: Saved) {
     let entries: Map<str, u64> = Map.new()
     for message in saved.shown {
+        let pictures = person_pictures(message)
+        for p in pictures {
+            a.pictures.retain { other => other.name != p.name }
+            a.pictures.push(p.clone())
+        }
         for part in parts_in(message) ?? [] {
             match part {
                 Part.User { text } => {
                     if text.starts_with(OWN_COMMAND) {
                         let entry = a.transcript.add_call("you ran a command")
                         a.transcript.attach(entry, text[OWN_COMMAND.len()..text.len()].trim(), false)
-                    } else { a.transcript.add(Kind.User, short_form(text)) }
+                    } else { a.transcript.add(Kind.User, with_marks(short_form(text), pictures)) }
                 },
+                Part.Picture { .. } => (),
                 Part.Model { text } => a.transcript.add(Kind.Model, text),
                 Part.Call { call } => {
                     let tool = tool_of(call)
@@ -134,7 +145,10 @@ pub fn App.replay(mut a: App, saved: Saved) {
             }
         }
     }
-    for text in saved.said { a.history.push(short_form(text)) }
+    let said = saved.said.map { text => short_form(text) }
+    // A branch has much of what was said before.
+    a.history.retain { text => !said.contains(text) }
+    for text in said { a.history.push(text.clone()) }
     a.recalled = a.history.len()
 }
 
@@ -273,7 +287,7 @@ priv fn App.on_event(mut a: App, mut s: Swarm, event: terminal.Event, received: 
         .Paste { span, .. } => {
             let from = span.off.to_u64()
             let pasted = std.sys.decode_utf8_lossy(received[from..from + span.len.to_u64()].to_vec())
-            if a.key_for.is_some() { a.key.push(pasted.trim()) } else { let _ = a.editor.paste(pasted) }
+            if a.key_for.is_some() { a.key.push(pasted.trim()) } else if pasted.is_empty() { a.paste_picture() } else { a.paste(s.folder, pasted) }
             After.GoOn
         },
         .Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { After.GoOn } else { a.on_key(mut s, event, code, mods, kind) },
@@ -288,6 +302,12 @@ priv fn App.on_key(mut a: App, mut s: Swarm, event: terminal.Event, code: u32, m
         a.on_key_letter(mut s, event, code)
         return After.GoOn
     }
+    // Windows Terminal keeps Ctrl+V for text.
+    if tui.matches_chord(tui.chord('v', terminal.MOD_CTRL), event) || tui.matches_chord(tui.chord('v', terminal.MOD_ALT), event) {
+        a.paste_picture()
+        return After.GoOn
+    }
+    if code == terminal.KEY_BACKSPACE && a.take_mark() { return After.GoOn }
     if tui.matches_chord(tui.chord('o', terminal.MOD_CTRL), event) {
         a.transcript.toggle_fold()
         return After.GoOn
@@ -351,7 +371,7 @@ priv fn App.on_key(mut a: App, mut s: Swarm, event: terminal.Event, code: u32, m
             if a.mention() is .Some(from) {
                 // A folder stays open, to go on inside it.
                 let end = if value.ends_with("/") { "" } else { " " }
-                let _ = a.editor.replace_range(from, a.editor.caret(), "@$value$end")
+                let _ = a.editor.replace_range(from, a.editor.caret(), if is_picture_path(value) { mention_of(s.folder, value) } else { "@$value$end" })
                 return After.GoOn
             }
             if code == terminal.KEY_TAB {
@@ -412,7 +432,7 @@ priv fn App.recall(mut a: App, back: bool) {
 }
 
 /// Gives the main agent a message of the person.
-pub fn App.send(mut a: App, mut s: Swarm, text: str) needs { std.sys.Host, tls.Tls, http.HostLookup } {
+pub fn App.send(mut a: App, mut s: Swarm, text: str) needs { std.sys.Host, tls.Tls, http.HostLookup, std.os.Libc } {
     if !s.endpoint.trouble.is_empty() {
         // The key or the network may have come since.
         match (try connect(s.endpoint.provider)) {
@@ -433,8 +453,65 @@ pub fn App.send(mut a: App, mut s: Swarm, text: str) needs { std.sys.Host, tls.T
         a.editor.set_text(text.clone())
         return
     }
-    a.transcript.add(Kind.User, short_form(text))
-    s.say(text)
+    let sight = s.sight(LEAD)
+    let pictures: Vec<Picture> = []
+    for p in a.pictures { if text.contains(mark_of(p.name)) { pictures.push(p.clone()) } }
+    if sight == Sight.Blind && !pictures.is_empty() {
+        let others: Vec<str> = []
+        for (id, _) in s.endpoint.provider.models { if sight_of(id) == Sight.Sees { others.push(short_name(id)) } }
+        a.transcript.add(Kind.Trouble, "${short_name(s.lead_model())} can't see images. ${if others.is_empty() { "Choose another model with /model" } else { "With /model you can choose one that does: ${std.text.join(others, ", ")}" }}, or take the image out of your message.")
+        a.editor.set_text(text.clone())
+        return
+    }
+    let (named, news) = shown_to(s.folder, text, sight, s.lead_model())
+    for p in named { pictures.push(p.clone()) }
+    if !fits(s.endpoint.provider, pictures) {
+        a.transcript.add(Kind.Trouble, "These images are too many or too large for one message to ${s.endpoint.provider.name}. Send some of them first.")
+        a.editor.set_text(text.clone())
+        return
+    }
+    a.transcript.add(Kind.User, with_marks(short_form(text), pictures))
+    for line in news { a.transcript.add(Kind.Info, line) }
+    s.say_with(text, pictures)
+}
+
+// Images
+
+/// Takes the image on the clipboard into the message.
+priv fn App.paste_picture(mut a: App) needs { std.sys.Host, std.os.Libc } {
+    if a.picking != Picking.Nothing { return }
+    let picture = clipboard_picture() catch {
+        Stop { why } => {
+            a.transcript.add(Kind.Trouble, why)
+            return
+        },
+    }
+    a.pictures.retain { p => p.name != picture.name }
+    a.pictures.push(picture.clone())
+    let _ = a.editor.paste("${mark_of(picture.name)} ")
+}
+
+/// Takes pasted text into the message. An image file that was dropped on the terminal arrives as its path.
+priv fn App.paste(mut a: App, folder: str, text: str) needs { std.sys.Fs } {
+    let paths = if a.picking != Picking.Nothing || a.editor.text().starts_with("!") { [] } else { dropped_pictures(folder, text) }
+    if paths.is_empty() {
+        let _ = a.editor.paste(text)
+        return
+    }
+    for path in paths { let _ = a.editor.paste(mention_of(folder, path)) }
+}
+
+/// Takes out the mark of an image that the cursor is right behind. Returns whether there was one.
+priv fn App.take_mark(mut a: App) -> bool {
+    let caret = std.num.min(a.editor.caret(), a.editor.text().len())
+    let before = a.editor.text()[0..caret].clone()
+    for p in a.pictures {
+        let mark = mark_of(p.name)
+        if !before.ends_with(mark) { continue }
+        let _ = a.editor.replace_range(caret - mark.len(), caret, "")
+        return true
+    }
+    false
 }
 
 /// Keys while an API key is typed. It is never shown, and never part of the conversation.
@@ -528,11 +605,11 @@ priv fn App.begin(mut a: App, mut s: Swarm, choice: Choice) needs { std.sys.Host
     }
 }
 
-priv fn App.resume(mut a: App, mut s: Swarm, id: str) needs { std.sys.Host, tls.Tls, http.HostLookup } {
+priv fn App.resume(mut a: App, mut s: Swarm, folder: str, id: str) needs { std.sys.Host, tls.Tls, http.HostLookup } {
     try {
-        let saved = load_session(session_folder(s.folder), id)?
-        let provider = provider_named(a.settings, saved.setup.provider)?
-        let endpoint = connect(provider)?
+        let saved = load_session(folder, id)?
+        // `--base-url` may have given the service another address for this run.
+        let endpoint = if saved.setup.provider == s.endpoint.provider.name && s.endpoint.trouble.is_empty() { s.endpoint.clone() } else { connect(provider_named(a.settings, saved.setup.provider)?)? }
         s.begin(saved_start(s.folder, saved, .None), endpoint)
         a.transcript.clear()
         a.calls.clear()
@@ -541,6 +618,100 @@ priv fn App.resume(mut a: App, mut s: Swarm, id: str) needs { std.sys.Host, tls.
         Stop { why } => a.transcript.add(Kind.Trouble, why),
         SessionError { why } => a.transcript.add(Kind.Trouble, why),
     }
+}
+
+// Branches
+
+/// Says why the conversation can't change now, if so.
+priv fn App.is_held(mut a: App, s: Swarm) -> bool {
+    if s.is_active() { a.transcript.add(Kind.Trouble, "stop the agents first, with Esc") }
+    s.is_active()
+}
+
+/// The session to copy: the open one, or what it is a copy of while nothing new is said in it.
+priv fn to_fork(s: Swarm) -> str { if s.session.is_empty() { s.session.fork_of.clone() } else { s.session.id.clone() } }
+
+/// Offers the messages to go on from.
+priv fn App.offer_fork(mut a: App, mut s: Swarm, rest: str) needs { std.sys.Host, tls.Tls, std.os.Libc, http.HostLookup } {
+    if a.is_held(s) { return }
+    if to_fork(s).is_empty() {
+        a.transcript.add(Kind.Trouble, "there is nothing to go on from yet")
+        return
+    }
+    let turns = turns_of(parent_of(s.session.path) ?? ".", to_fork(s)) catch {
+        SessionError { why } => {
+            a.transcript.add(Kind.Trouble, why)
+            return
+        },
+    }
+    let options: Vec<Item> = [Item { value: "${turns.len() + 1}", label: "go on from here", note: "in a copy of all of it" }]
+    for i in 0..turns.len() {
+        let n = turns.len() - i
+        options.push(Item { value: "$n", label: "$n. ${first_words(one_line(short_form(turns[n - 1].text)))}", note: if i == 0 { "say it differently" } else { "" } })
+    }
+    a.offer(mut s, Picking.Fork, options, rest)
+}
+
+/// Goes on in a copy of the conversation as it was before the person's message `value`.
+priv fn App.fork(mut a: App, mut s: Swarm, value: str) needs { std.sys.Host, tls.Tls } {
+    if a.is_held(s) { return }
+    try {
+        let folder = parent_of(s.session.path) ?? "."
+        let id = to_fork(s)
+        let turns = turns_of(folder, id)?
+        let number = std.num.parse_u64(value) ?? 0
+        if number == 0 || number > turns.len() + 1 { fail Stop { why: "say which of your messages, from 1 to ${turns.len()}, such as /fork 1" } }
+        let saved = fork_session(folder, id, number - 1)?
+        let choice = choice_of(s)
+        let endpoint = s.endpoint.clone()
+        s.begin(saved_start(s.folder, saved, .Some(choice.agent_model.clone())), endpoint)
+        // The copy goes on with what is chosen now, and not with what was chosen then.
+        s.use_service(endpoint, choice.model, choice.agent_model, choice.effort)
+        a.transcript.clear()
+        a.calls.clear()
+        a.replay(saved)
+        a.transcript.add(Kind.Info, "You are in a copy now. The conversation it came from stays as it is, and /tree goes back to it. Files stay as they are now.")
+        if number > turns.len() { return }
+        let turn = turns[number - 1]
+        let missing: Vec<Picture> = []
+        for p in turn.pictures {
+            if turn.text.contains(p.name) { continue }
+            a.pictures.retain { other => other.name != p.name }
+            a.pictures.push(p.clone())
+            missing.push(p.clone())
+        }
+        for p in turn.pictures { if !a.pictures.any({ other => other.name == p.name }) { a.pictures.push(p.clone()) } }
+        a.editor.set_text(with_marks(short_form(turn.text), missing))
+    } catch {
+        Stop { why } => a.transcript.add(Kind.Trouble, why),
+        SessionError { why } => a.transcript.add(Kind.Trouble, why),
+    }
+}
+
+/// Offers the copies of the conversation, as a tree.
+priv fn App.offer_tree(mut a: App, mut s: Swarm) needs { std.sys.Host } {
+    if a.is_held(s) { return }
+    let folder = parent_of(s.session.path) ?? "."
+    let branches = branches_of(folder, s.session)
+    if branches.len() < 2 {
+        a.transcript.add(Kind.Info, "This conversation has no copies yet. /fork makes one, to go on from an earlier message.")
+        return
+    }
+    let options: Vec<Item> = []
+    let here: u64 = 0
+    for b in branches {
+        let notes: Vec<str> = []
+        if b.at is .Some(at) { notes.push(if at == 0 { "from the start" } else { "after message $at" }) }
+        let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(joined(folder, "${b.id}.jsonl"))
+        if stat is .Some(found) { notes.push(age(found.modified.ns)) }
+        if b.id == s.session.id {
+            here = options.len()
+            notes.push("you are here")
+        }
+        options.push(Item { value: b.id.clone(), label: "${b.lead}${if stat.is_none() { "(nothing said yet)" } else { first_words(title_of(folder, b.id)) }}", note: std.text.join(notes, ", ") })
+    }
+    a.start_picking(Picking.Tree, move options)
+    a.chosen = here
 }
 
 priv fn App.pick(mut a: App, mut s: Swarm, value: str) needs { std.sys.Host, tls.Tls, std.os.Libc, http.HostLookup } {
@@ -575,7 +746,9 @@ priv fn App.pick(mut a: App, mut s: Swarm, value: str) needs { std.sys.Host, tls
             }
             if picking == Picking.Login { a.key_for = .Some(provider) } else { a.use_provider(mut s, provider) }
         },
-        Picking.Session => a.resume(mut s, value),
+        Picking.Session => a.resume(mut s, session_folder(s.folder), value),
+        Picking.Fork => a.fork(mut s, value),
+        Picking.Tree => if value != s.session.id { a.resume(mut s, parent_of(s.session.path) ?? ".", value) },
         Picking.Nothing => (),
     }
 }
@@ -670,6 +843,8 @@ priv fn App.run_command(mut a: App, mut s: Swarm, text: str) -> After needs { st
             }
             if options.is_empty() && rest.is_empty() { a.transcript.add(Kind.Info, "There is no other conversation in this folder.") } else { a.offer(mut s, Picking.Session, options, rest) }
         },
+        "/fork" => a.offer_fork(mut s, rest),
+        "/tree" => a.offer_tree(mut s),
         "/name" => {
             if rest.is_empty() {
                 a.transcript.add(Kind.Trouble, "say the name, such as /name fix the login")
@@ -745,7 +920,7 @@ priv fn App.offer(mut a: App, mut s: Swarm, picking: Picking, move options: Vec<
 }
 
 /// Sends a skill or a saved prompt.
-priv fn App.use_extra(mut a: App, mut s: Swarm, name: str, words: str) needs { std.sys.Host, tls.Tls, http.HostLookup } {
+priv fn App.use_extra(mut a: App, mut s: Swarm, name: str, words: str) needs { std.sys.Host, tls.Tls, http.HostLookup, std.os.Libc } {
     for k in a.extras.skills {
         if name != "/skill:${k.name}" { continue }
         let found: Option<str> = try std.sys.Fs.read_text(k.path)
@@ -788,7 +963,8 @@ pub fn as_markdown(messages: Vec<str>) -> str {
     for message in messages {
         for part in parts_in(message) ?? [] {
             match part {
-                Part.User { text } => out.push("\n## You\n\n$text\n"),
+                Part.User { text } => out.push("\n## You\n\n${with_marks(text, person_pictures(message))}\n"),
+                Part.Picture { .. } => (),
                 Part.Model { text } => out.push("\n$text\n"),
                 Part.Call { call } => out.push("\n- ${headline(tool_of(call))}\n"),
                 Part.Result { result, .. } => if !result.text.trim().is_empty() {
@@ -882,6 +1058,8 @@ priv fn App.hint(a: App, s: Swarm) -> str {
         Picking.Service => "Choose the service: Up, Down, Enter",
         Picking.Login => "Whose key do you want to save? Up, Down, Enter",
         Picking.Session => "Choose the conversation: Up, Down, Enter, or type to search",
+        Picking.Fork => "Go on from before which message? Up, Down, Enter, or type to search",
+        Picking.Tree => "Choose the copy to go to: Up, Down, Enter, or type to search",
         Picking.Nothing => if !a.is_asking(s) {
             "Say what to do, or / for commands"
         } else if more == 0 { "Up, Down and Enter answer. You can also type a message" } else { "Up, Down and Enter answer. $more more waiting. You can also type a message" },

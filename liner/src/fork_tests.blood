@@ -1,0 +1,62 @@
+namespace liner
+
+const SESSION: str = r#"{"type":"session","version":1,"id":"old","provider":"anthropic","model":"m1","effort":"low","system":"s","tools":[]}
+{"type":"message","agent":0,"message":{"role":"user","content":"one"}}
+{"type":"message","agent":0,"message":{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"start_agents","input":{}}]}}
+{"type":"agent","agent":1,"name":"helper"}
+{"type":"message","agent":1,"message":{"role":"user","content":"secret task"}}
+{"type":"message","agent":0,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"started"}]}}
+{"type":"message","agent":0,"message":{"role":"assistant","content":[{"type":"text","text":"did one"}]}}
+{"type":"model","model":"m2"}
+{"type":"message","agent":0,"message":{"role":"user","content":"I ran this command myself, for you to know:\n\nls"}}
+{"type":"message","agent":0,"message":{"role":"user","content":"two"}}
+{"type":"message","agent":0,"message":{"role":"assistant","content":[{"type":"text","text":"did two"}]}}
+"#
+
+test "a copy has what was said before a message, and says where it came from" {
+    assert turns_in(SESSION.lines()).map { t => t.text.clone() } == ["one", "two"]
+    let text = forked(SESSION, "old", "new", 1)?
+    let saved = saved_from(text, Session { id: "new", path: "/x/new.jsonl" })?
+    assert saved.said == ["one"] && saved.messages.len() == 5 && saved.setup.model == "m2"
+    // The number of an agent is not given again, and nothing of the agent itself is left.
+    assert saved.next_id == 2 && !text.contains("secret task")
+    let origin = origin_in(text[0..200]) ?? Origin { of: "", at: 9, common: 0 }
+    assert origin.of == "old" && origin.at == 1 && origin_in(SESSION).is_none()
+    // What comes behind the common part is new.
+    let first = text.lines()[0].len()
+    assert text.len() == first + origin.common
+    // A copy of the copy names the copy.
+    let again = forked("$text\n", "new", "newer", 9)?
+    assert (origin_in(again) ?? origin).of == "new" && again.lines()[0].contains("\"system\":\"s\"") && !again.lines()[0].contains("\"old\"")
+    assert saved_from(again, Session { id: "newer", path: "" })?.messages == saved.messages
+    assert saved_from(forked(SESSION, "old", "new", 0)?, Session { id: "new", path: "" })?.messages.is_empty()
+}
+
+test "a copy is known by what is new in it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = joined(std.sys.temp_dir(), "liner-fork-${(std.Uuid.v7() ?? std.Uuid.nil()).text()}")
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        std.sys.Fs.make_dir_all(folder)?
+        save(joined(folder, "old.jsonl"), SESSION)?
+        let copy = fork_session(folder, "old", 1)?
+        // Nothing is on disk before something is said, and the tree has it all the same.
+        assert list_sessions(folder, 9).len() == 1
+        assert branches_of(folder, copy.session).map { b => "${b.lead}${b.id == copy.session.id}" } == ["false", "└─ true"]
+        let session = copy.session.clone()
+        session.message(0, user_message("another two"))
+        assert title_of(folder, session.id) == "another two" && title_of(folder, "old") == "one"
+        let saved = load_session(folder, session.id)?
+        assert saved.said == ["one", "another two"] && saved.session.fork_of == "old" && saved.session.fork_at == 1
+        assert std.sys.Fs.read_text(joined(folder, "old.jsonl"))? == SESSION
+    }
+}
+
+test "the tree shows every copy below what it was copied from" {
+    let all: Map<str, Origin> = Map.new()
+    let list: Vec<(str, str, u64)> = [("a", "", 0), ("b", "a", 2), ("c", "a", 1), ("d", "c", 3), ("z", "", 0), ("lost", "gone", 1)]
+    for (id, of, at) in list { all.insert(id.clone(), Origin { of: of.clone(), at, common: 0 }) }
+    assert tree_of(all, "d").map { b => "${b.lead}${b.id}" } == ["a", "├─ c", "│  └─ d", "└─ b"]
+    assert tree_of(all, "z").len() == 1 && tree_of(all, "lost").len() == 1
+    all.insert("a", Origin { of: "d", at: 1, common: 0 })
+    assert tree_of(all, "b").len() <= 5
+}

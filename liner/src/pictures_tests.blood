@@ -1,0 +1,133 @@
+namespace liner
+
+/// A PNG of one color, or of noise, which doesn't get smaller.
+priv fn png(w: u32, h: u32, noise: bool) -> Vec<u8> {
+    let rgba: Vec<u8> = []
+    let state: u32 = 7
+    for i in 0..(w.to_u64() * h.to_u64() * 4) {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+        rgba.push(if i % 4 == 3 { 255 } else if noise { (state >> 24).to_u8() } else { 90 })
+    }
+    image.png_encode(image.Image { w, h, pixels: rgba }) ?? []
+}
+
+priv fn encoded(bytes: Vec<u8>) -> str {
+    let out = Vec.filled<u8>(std.enc.base64_encoded_len(bytes.len(), .Standard), 0)
+    let n = std.enc.base64_encode_into(bytes.view_of(), .Standard, mut out)
+    std.bytes.to_str(out.view_of()[0..n]) ?? ""
+}
+
+priv fn test_provider(name: str) -> Provider { provider_named(Settings {}, name) ?? providers(Settings {})[0].clone() }
+
+priv fn new_home() -> str needs { std.sys.Host } { joined(std.sys.temp_dir(), "liner-pictures-${(std.Uuid.v7() ?? std.Uuid.nil()).text()}") }
+
+test "a conversation holds the name of an image, and a request the image in the service's format" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = new_home()
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("LINER_CODE_CLI_HOME", home.clone())])?) } {
+            let bytes = png(40, 20, false)
+            let p = keep_picture(bytes.view_of(), "a [b].png")?
+            assert p.name == "a (b).png" && p.id.ends_with(".png") && p.size == bytes.len()
+            assert (std.sys.Fs.list(picture_folder())?).len() == 1 && keep_picture(bytes.view_of(), "again")?.id == p.id
+            let message = message_with("what is it?", [p.clone()])
+            assert message.len() < 250 && size_of_pictures(message) == p.size && person_pictures(message).len() == 1
+            let history = std.bytes.Bytes.from_vec(std.bytes.of_str(message))
+            let setup = Setup { provider: "", model: "m", effort: "none", system: "s", tools: "[]" }
+            let data = encoded(bytes)
+            let claude = with_pictures(request_body(test_provider("anthropic"), setup, history, "c"), test_provider("anthropic"), true)
+            assert claude.contains("[{\"type\":\"text\",\"text\":\"what is it?\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"$data\"}}]")
+            let chat = with_pictures(request_body(test_provider("gemini"), setup, history, "c"), test_provider("gemini"), true)
+            assert chat.contains("[{\"type\":\"text\",\"text\":\"what is it?\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,$data\"}}]")
+            let responses = with_pictures(request_body(test_provider("openai"), setup, history, "c"), test_provider("openai"), true)
+            assert responses.contains("[{\"type\":\"input_text\",\"text\":\"what is it?\"},{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,$data\"}]")
+            // Without eyes, or without the file, it is a few words.
+            let blind = with_pictures(request_body(test_provider("openai"), setup, history, "c"), test_provider("openai"), false)
+            assert blind.contains("{\"type\":\"input_text\",\"text\":\"(The image a (b).png: you can't see images.)\"}") && !blind.contains(data)
+            std.sys.Fs.remove(joined(picture_folder(), p.id))?
+            let lost = with_pictures(request_body(test_provider("anthropic"), setup, history, "c"), test_provider("anthropic"), true)
+            assert lost.contains("no longer on this computer")
+            for body in [claude, chat, responses, blind, lost] { assert std.json.decode_value_bytes(std.bytes.of_str(body).view_of(), 64)? is std.json.Value.Object { .. } }
+        }
+    }
+}
+
+test "a large image is made smaller, and what is no image is refused" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = new_home()
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("LINER_CODE_CLI_HOME", home.clone())])?) } {
+            let noise = png(900, 700, true)
+            assert noise.len() > 1_500_000
+            let p = keep_picture(noise.view_of(), "noise")?
+            assert p.size <= 1_000_000
+            let long = keep_picture(png(3000, 10, false).view_of(), "long")?
+            let kept = std.sys.Fs.read_regular_bounded(joined(picture_folder(), long.id), 1_000_000)?
+            assert (image.inspect(kept.view_of(), image.Caps.default())?).w == 2576
+            let why = try { keep_picture(std.bytes.of_str("<svg/>").view_of(), "a.svg")?.id } catch { Stop { why } => why }
+            assert why == "a.svg is not a PNG, JPEG, GIF or WebP image"
+        }
+    }
+}
+
+test "the oldest images are left out when a request would hold too many" {
+    let body = ""
+    for i in 0..5 { body.push(Picture { id: "${"0".repeat(63)}$i.png", name: "n$i", size: 10 }.block()) }
+    provide { std.sys.Host } {
+        // Groq takes three. These files don't exist, which is another reason.
+        let out = with_pictures(body, test_provider("groq"), true)
+        assert out.contains("n1: left out") && out.contains("n2: no longer")
+    }
+}
+
+test "what a tool showed comes behind all results in OpenAI's formats" {
+    let p = Picture { id: "${"0".repeat(64)}.png", name: "s.png", size: 10 }
+    let calls: Vec<ToolCall> = [ToolCall { id: "a", name: "read", input: "{}" }, ToolCall { id: "b", name: "read", input: "{}" }]
+    let message = results_message(calls, [ToolResult { text: "The image s.png:", pictures: [p.clone()] }, ToolResult { text: "two" }])
+    let setup = Setup { provider: "", model: "m", effort: "none", system: "s", tools: "[]" }
+    let body = request_body(test_provider("gemini"), setup, std.bytes.Bytes.from_vec(std.bytes.of_str(message)), "c")
+    assert body.ends_with("{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"The image s.png:\"},{\"role\":\"tool\",\"tool_call_id\":\"b\",\"content\":\"two\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"(What the tools above showed.)\"},${p.block()}]}]}")
+    let parts = parts_in(portable(message) ?? "")?
+    assert parts[0] is Part.Result { result, .. } && result.pictures.len() == 1 && result.text == "The image s.png:"
+    assert person_pictures(message).is_empty() && pictures_in(message).len() == 1
+}
+
+test "an object that looks like an image but names a path is left alone" {
+    let body = "{\"input\":{\"type\":\"liner_image\",\"id\":\"../../auth.json\",\"name\":\"x\",\"size\":1}}"
+    provide { std.sys.Host } { assert with_pictures(body.clone(), test_provider("anthropic"), true) == body }
+}
+
+test "models that see are told from those that don't" {
+    for model in ["claude-opus-5-6", "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast", "accounts/fireworks/models/glm-5p4", "accounts/fireworks/models/glm-5p3-flash"] { assert sight_of(model) == Sight.Sees }
+    for model in ["openai/gpt-oss-120b", "accounts/fireworks/models/glm-5p3", "accounts/fireworks/models/minimax-m3"] { assert sight_of(model) == Sight.Blind }
+    assert sight_of("llama-9") == Sight.Unknown
+}
+
+@target(os: "linux", os: "macos")
+test "a dropped file is known by its path, and a sentence is not" {
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = new_home()
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        std.sys.Fs.make_dir_all(folder)?
+        for name in ["a b.png", "c.jpg", "notes.txt"] { save(joined(folder, name), "x")? }
+        assert dropped_pictures(folder, "$folder/a\\ b.png ") == ["$folder/a b.png"]
+        assert dropped_pictures(folder, "'$folder/a b.png' $folder/c.jpg") == ["$folder/a b.png", "$folder/c.jpg"]
+        assert dropped_pictures(folder, "file://$folder/a%20b.png") == ["$folder/a b.png"]
+        for other in ["look at c.jpg", "$folder/notes.txt", "$folder/gone.png", "", "it's"] { assert dropped_pictures(folder, other).is_empty() }
+        assert mention_of(folder, "$folder/a b.png") == "@\"a b.png\" " && mention_of(folder, "/x/c.jpg") == "@/x/c.jpg "
+        assert mentioned_pictures(folder, "see @\"a b.png\", (@c.jpg). me@c.jpg @notes.txt @gone.png") == ["a b.png", "c.jpg"]
+    }
+}
+
+test "a conversation that is shortened keeps the images that nobody has answered to" {
+    let old = Picture { id: "${"0".repeat(64)}.png", name: "old", size: 10 }
+    let new = Picture { id: "${"1".repeat(64)}.png", name: "new", size: 20 }
+    let a = Agent { id: 0, name: "main" }
+    a.add_message(message_with("one", [old]))
+    a.add_message("{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"seen\"}]}")
+    assert a.pictures == 10 && a.unanswered().is_empty()
+    a.add_message(message_with("two", [new]))
+    assert a.pictures == 30 && pictures_in(a.unanswered()).map { p => p.name.clone() } == ["new"]
+    a.forget()
+    assert a.pictures == 0 && a.unanswered().is_empty()
+}

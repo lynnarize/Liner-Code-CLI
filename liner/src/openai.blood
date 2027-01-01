@@ -32,6 +32,12 @@ pub fn responses_body(setup: Setup, history: std.bytes.Bytes, conversation: str)
             out.push_bytes(message.raw()?)
             continue
         }
+        if is_from_person(message)? {
+            comma(mut out, mut first)
+            push_shown(mut out, content, "input_text")?
+            continue
+        }
+        let shown: Vec<str> = []
         while content.next_elem()? is .Some(block) {
             match block.str_or("type", "")? {
                 "item" => {
@@ -59,11 +65,15 @@ pub fn responses_body(setup: Setup, history: std.bytes.Bytes, conversation: str)
                     out.push_str("{\"type\":\"function_call_output\",\"call_id\":")
                     out.push_bytes(block.field("tool_use_id")?.raw()?)
                     out.push_str(",\"output\":")
-                    out.push_bytes(block.field("content")?.raw()?)
+                    push_result(mut out, block.field("content")?, mut shown)?
                     out.push_str("}")
                 },
                 _ => (),
             }
+        }
+        if !shown.is_empty() {
+            comma(mut out, mut first)
+            out.push_str(message_of_shown(shown, "input_text"))
         }
     }
     out.push_str("]}")
@@ -92,19 +102,62 @@ pub fn chat_body(provider: Provider, setup: Setup, history: std.bytes.Bytes) -> 
             out.push_bytes(message.raw()?)
         } else if message.str_or("role", "")? == "assistant" {
             push_said(mut out, content, provider.signs_calls)?
+        } else if is_from_person(message)? {
+            out.push_str(",")
+            push_shown(mut out, content, "text")?
         } else {
+            let shown: Vec<str> = []
             while content.next_elem()? is .Some(result) {
                 out.push_str(",{\"role\":\"tool\",\"tool_call_id\":")
                 out.push_bytes(result.field("tool_use_id")?.raw()?)
                 out.push_str(",\"content\":")
-                out.push_bytes(result.field("content")?.raw()?)
+                push_result(mut out, result.field("content")?, mut shown)?
                 out.push_str("}")
             }
+            if !shown.is_empty() { out.push_str(",${message_of_shown(shown, "text")}") }
         }
     }
     out.push_str("]}")
     out.to_str() ?? ""
 }
+
+/// Whether a message whose content is a list is what the person wrote, with images, and not the results of tools.
+priv fn is_from_person(message: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if message.str_or("role", "")? == "assistant" { return false }
+    let content = message.field("content")?
+    if content.next_elem()? is .Some(block) { block.str_or("type", "")? != "tool_result" } else { false }
+}
+
+/// A message of the person with images, which `with_pictures` fills in later.
+priv fn push_shown(mut out: std.bytes.Bytes, content: std.json.Cursor, kind: str) fails { std.json.Bad } {
+    out.push_str("{\"role\":\"user\",\"content\":[")
+    let all = content
+    let first = true
+    while all.next_elem()? is .Some(block) {
+        comma(mut out, mut first)
+        if block.str_or("type", "")? == "text" {
+            out.push_str("{\"type\":\"$kind\",\"text\":")
+            out.push_bytes(block.field("text")?.raw()?)
+            out.push_str("}")
+        } else { out.push_bytes(block.raw()?) }
+    }
+    out.push_str("]}")
+}
+
+/// What a tool answered, as text. Its images go to `shown`: these formats have no safe place for them in a result.
+priv fn push_result(mut out: std.bytes.Bytes, content: std.json.Cursor, mut shown: Vec<str>) fails { std.json.Bad } {
+    if content.kind()? is .Str {
+        out.push_bytes(content.raw()?)
+        return
+    }
+    let all = content
+    let text = ""
+    while all.next_elem()? is .Some(block) { if block.str_or("type", "")? == "text" { text.push(text_at(block, "text")) } else { shown.push(raw_text(block)?) } }
+    std.json.push_str(mut out, text)
+}
+
+/// The images of a reply's tools, in a message behind all of their results.
+priv fn message_of_shown(shown: Vec<str>, kind: str) -> str { "{\"role\":\"user\",\"content\":[{\"type\":\"$kind\",\"text\":\"(What the tools above showed.)\"},${std.text.join(shown, ",")}]}" }
 
 /// One message of the model, for Chat Completions.
 priv fn push_said(mut out: std.bytes.Bytes, blocks: std.json.Cursor, signs: bool) fails { std.json.Bad } {

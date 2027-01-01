@@ -55,6 +55,8 @@ priv struct Acp {
     prompt: str = "",
     /// The text of that prompt while it waits for the servers' tools.
     text: Option<str> = .None,
+    /// Its images.
+    pictures: Vec<Picture> = [],
     /// Whether that prompt only shortens the conversation.
     shortening: bool = false,
     cancelled: bool = false,
@@ -96,6 +98,8 @@ pub fn run_acp(mut s: Swarm, settings: Settings) -> u8 needs { std.sys.Host, htt
                     let lines: Vec<str> = []
                     add_lines(mut rest, chunk.view_of(), mut lines)
                     for line in lines { if !line.trim().is_empty() { a.on_line(mut s, line) } }
+                    // A message with images leaves room for 20 MB behind.
+                    if rest.is_empty() && !lines.is_empty() { rest = std.bytes.Bytes.new() }
                     continue
                 },
                 .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => (),
@@ -185,7 +189,7 @@ priv fn Acp.on_line(mut a: Acp, mut s: Swarm, line: str) needs { std.sys.Host, t
     }
 }
 
-priv const HELLO: str = r#"{"protocolVersion":1,"agentInfo":{"name":"liner-code","title":"Liner Code Cli","version":"VERSION"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}},"promptCapabilities":{"image":false,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":false,"sse":false},"_meta":{"liner-code":{"pipe":1}}},"authMethods":[]}"#
+priv const HELLO: str = r#"{"protocolVersion":1,"agentInfo":{"name":"liner-code","title":"Liner Code Cli","version":"VERSION"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}},"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":false,"sse":false},"_meta":{"liner-code":{"pipe":1}}},"authMethods":[]}"#
 
 /// By this the app knows that it started a process that only talks.
 priv const CHAT_MARK: str = r#""pipe":1,"chat":1"#
@@ -368,10 +372,11 @@ priv fn Acp.stop_one(mut a: Acp, mut s: Swarm, params: std.json.Cursor) -> str n
     "{\"stopped\":$works}"
 }
 
-priv fn Acp.on_prompt(mut a: Acp, id: str, params: std.json.Cursor) fails { Refusal, std.json.Bad } {
+priv fn Acp.on_prompt(mut a: Acp, id: str, params: std.json.Cursor) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Refusal, std.json.Bad } {
     a.check_session(params)?
     if !a.prompt.is_empty() { fail Refusal { code: -32600, why: "the last prompt is not finished" } }
     let parts: Vec<str> = []
+    let pictures: Vec<Picture> = []
     let blocks = params.field("prompt")?
     while blocks.next_elem()? is .Some(block) {
         match block.str_or("type", "")? {
@@ -384,17 +389,26 @@ priv fn Acp.on_prompt(mut a: Acp, id: str, params: std.json.Cursor) fails { Refu
                 let held = block.field("resource")?
                 parts.push("<file path=\"${held.str_or("uri", "")?}\">\n${held.str_or("text", "")?}\n</file>")
             },
+            "image" => pictures.push(picture_of(block, pictures.len() + 1)?),
             other => fail cant("Liner Code Cli can't take $other in a message"),
         }
     }
     a.prompt = id.clone()
     a.text = .Some(std.text.join(parts, "\n"))
+    a.pictures = pictures
     a.cancelled = false
+}
+
+/// An image that the app sent along.
+priv fn picture_of(block: std.json.Cursor, number: u64) -> Picture needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Refusal, std.json.Bad } {
+    let bytes = std.enc.base64_decode_vec(block.field("data")?.as_str()?, .Standard) catch { _ => fail cant("image $number is not valid base64") }
+    keep_picture(bytes.view_of(), "image-$number") catch { Stop { why } => fail cant(why) }
 }
 
 /// Gives the prompt to the main agent.
 priv fn Acp.begin(mut a: Acp, mut s: Swarm) needs { std.sys.Host, http.HostLookup, std.os.Libc } {
     let text = std.mem.replace<Option<str>>(mut a.text, .None) ?? ""
+    let pictures = std.mem.replace<Vec<Picture>>(mut a.pictures, [])
     a.before = s.usage
     let provider = s.endpoint.provider.clone()
     // Each time, since the key may be new and the computer may have moved to another network.
@@ -412,6 +426,7 @@ priv fn Acp.begin(mut a: Acp, mut s: Swarm) needs { std.sys.Host, http.HostLooku
         trouble = s.reach_sidekick()
         if !trouble.is_empty() { trouble = "Fusion can't use its second service: $trouble" }
     }
+    if trouble.is_empty() && !fits(provider, pictures) { trouble = "These images are too many or too large for one message to ${capital(provider.name)}." }
     if !trouble.is_empty() {
         a.refuse(std.mem.replace<str>(mut a.prompt, ""), -32603, trouble)
         return
@@ -422,7 +437,9 @@ priv fn Acp.begin(mut a: Acp, mut s: Swarm) needs { std.sys.Host, http.HostLooku
         if !a.shortening { a.say("There is nothing to shorten yet.") }
         return
     }
-    s.say(expand(a.extras, text))
+    // The conversation keeps them, for a model that the person may choose later.
+    if !pictures.is_empty() && s.sight(LEAD) == Sight.Blind { a.say("(${short_name(s.lead_model())} can't see images, so it only gets your words. Choose another model to have it look at them.)\n\n") }
+    s.say_with(expand(a.extras, text), pictures)
 }
 
 /// The message that `/name words` stands for, or `text` itself.

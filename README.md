@@ -27,7 +27,8 @@ Measured on Linux over HTTPS with a fake model, so that every run is the same. T
 - **Work on its own:** `liner-code work "Fix every failing test" --check "npm test" --budget 2` works in the background, for example on a server, until the check passes. [How it works](liner/README.md#work-on-its-own).
 - **Fusion:** a strong model leads and a fast, cheap one does the work, also from two services. Type `/fusion`. [How it works](liner/README.md#fusion).
 - **Permission:** it asks before it runs a command or changes a file outside your project. One answer can cover many agents, but never a forced push.
-- **Conversations:** saved as they happen. Go back to one with `/resume`. Long ones are shortened by themselves.
+- **Conversations:** saved as they happen. Go back to one with `/resume`, or go on from an earlier message in a copy with `/fork`. `/tree` shows the copies. Long ones are shortened by themselves.
+- **Images:** paste a screenshot, drop an image file on the terminal, or name one with `@`. It works with models that can see, and Liner tells you when yours can't.
 - **Your setup:** `AGENTS.md`, skills, saved prompts, and your own AI service.
 - **AI services:** Anthropic, OpenAI, Gemini, Grok, DeepSeek, Fireworks, Groq, OpenRouter and Ollama, or any other that speaks OpenAI's or Claude's format.
 - **Disk use:** the chat shows live what it has read and written.
@@ -72,7 +73,7 @@ This is an early version, and Blood itself is an early pre-alpha language.
 - The Windows build is experimental, as Blood's own support for Windows is. It is tested on GitHub with a fake model, and has not been tried with a real one yet.
 - Only Fireworks has been tried with a real key. The other AI services follow their documentation.
 - It is not a sandbox: a command that you allow runs with your permissions.
-- Pi's images, themes, conversation branches and TypeScript extensions are [not in it](liner/README.md#not-in-it).
+- Pi's themes and TypeScript extensions are [not in it](liner/README.md#not-in-it).
 
 ## License
 

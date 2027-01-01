@@ -120,7 +120,10 @@ priv fn run(args: Args) -> u8
     if choice.sidekick.is_some() { swarm.fuse(choice.sidekick, agents_at) }
     if !chat {
         swarm.guard.attended = false
-        swarm.say(prompt)
+        let (pictures, news) = shown_to(folder, prompt, swarm.sight(LEAD), swarm.lead_model())
+        for line in news { std.sys.Stdio.eprintln(line) }
+        if !fits(provider, pictures) { fail Stop { why: "the images are too many or too large for one message to ${provider.name}" } }
+        swarm.say_with(prompt, pictures)
         return run_once(mut swarm, settings)?
     }
     let app = App.new(settings, extras)
