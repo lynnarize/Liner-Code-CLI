@@ -111,8 +111,9 @@ priv fn run(args: Args) -> u8
         if args.effort is .Some(effort) { if effort != swarm.effort() { swarm.set_effort(effort) } }
     }
     if !chat {
+        prompt = expand(extras, prompt, folder)
         swarm.guard.attended = false
-        swarm.say(expand(extras, prompt, folder))
+        swarm.say(prompt)
         return run_once(mut swarm)?
     }
     let app = App.new(settings, extras)
