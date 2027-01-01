@@ -43,6 +43,8 @@ test "a sandbox has one of three names" {
     assert (try boxing_named("yes")) is .Err(_)
 }
 
+// There is no sandbox on Windows.
+@target(os: "linux", os: "macos")
 test "with a sandbox, the tools of Liner reach no keys and write in no other place either" {
     provide { std.sys.Host } {
         let base = std.sys.Fs.resolve(std.sys.temp_dir()) ?? "/tmp"
