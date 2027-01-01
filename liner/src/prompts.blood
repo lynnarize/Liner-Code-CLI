@@ -51,6 +51,8 @@ pub fn notes_message(said: Vec<str>, notes: str) -> str {
 /// `folder` is where the agent works.
 pub fn system_prompt(lead: bool, folder: str, skills: Vec<Skill>) -> str needs { std.sys.Env, std.sys.Fs } {
     let out = "$CODER\n\n${if lead { LEAD_NOTE } else { WORKER_NOTE }}"
+    let shell = shell_note()
+    if !shell.is_empty() { out.push("\n\n$shell") }
     out.push("\n\nWorking folder: $folder")
     if lead && !skills.is_empty() {
         out.push("\n\nSkills are instructions for certain tasks. When a task fits one, read its file first:")

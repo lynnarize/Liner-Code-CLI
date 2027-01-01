@@ -36,7 +36,8 @@ jobs:
           sha256sum -c ./*.sha256
           version=$(ls liner-code-cli-*-linux-x64.tar.gz | sed 's/^liner-code-cli-//; s/-linux-x64.tar.gz$//')
           test -f "liner-code-cli-$version-macos-arm64.tar.gz"
-          gh release create "v$version" --target "$GITHUB_SHA" --title "Liner Code Cli $version" --generate-notes ./*.tar.gz ./*.sha256
+          test -f "liner-code-cli-$version-windows-x64.zip"
+          gh release create "v$version" --target "$GITHUB_SHA" --title "Liner Code Cli $version" --generate-notes ./*.tar.gz ./*.zip ./*.sha256
 
   # The way a person installs it, from the release itself.
   install:
@@ -50,3 +51,13 @@ jobs:
     steps:
       - run: curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/install.sh" | sh
       - run: ~/.local/bin/liner-code --version
+
+  install-windows:
+    needs: publish
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - shell: powershell
+        run: |
+          irm "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_SHA/install.ps1" | iex
+          liner-code --version

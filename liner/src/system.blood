@@ -1,0 +1,139 @@
+/// What differs between Windows and the systems that Liner began on: paths, the shell, and waiting for standard input.
+namespace liner
+
+pub fn on_windows() -> bool { std.os.target() is .Windows }
+
+// Paths. Those of `std.path` without a flavor are Unix paths on every system.
+
+pub fn joined(base: str, child: str) -> str { std.path.join_in(std.path.host_flavor(), base, child) }
+
+pub fn parent_of(path: str) -> str fails { NotFound } { std.path.parent_in(std.path.host_flavor(), path)? }
+
+/// The last part of a path.
+pub fn leaf_of(path: str) -> str fails { NotFound } { std.path.file_name_in(std.path.host_flavor(), path)? }
+
+/// The names that a path is made of.
+pub fn names_of(path: str, windows: bool) -> Vec<str> { if windows { path.replace("\\", "/").split("/") } else { path.split("/") } }
+
+/// The person's own folder.
+pub fn person_folder() -> str needs { std.sys.Env } { std.sys.Env.var(if on_windows() { "USERPROFILE" } else { "HOME" }) ?? "." }
+
+/// `path` as Windows writes it. In Git's shell, `/c/work` is `C:\work`, and models take that over into their paths.
+pub fn native_path(path: str, windows: bool) -> str {
+    let bytes = std.bytes.of_str(path)
+    let b = bytes.view_of()
+    if !windows || b.len() < 2 || b[0] != '/' || !((b[1] >= 'a' && b[1] <= 'z') || (b[1] >= 'A' && b[1] <= 'Z')) { return path.clone() }
+    if b.len() > 2 && b[2] != '/' { return path.clone() }
+    "${path[1..2]}:/${if b.len() > 3 { path[3..path.len()].clone() } else { "" }}"
+}
+
+/// Whether Windows could take a name in a path for another one: a short name such as `GIT~1`, a name with a stream behind
+/// it, or one with a dot or a space at its end.
+pub fn is_disguised(name: str) -> bool {
+    if name.contains(":") || (name != "." && name != ".." && name.ends_with(".")) || name.ends_with(" ") { return true }
+    let bytes = std.bytes.of_str(name)
+    let b = bytes.view_of()
+    for i in 1..std.num.max(b.len(), 1) { if b[i - 1] == '~' && b[i] >= '0' && b[i] <= '9' { return true } }
+    false
+}
+
+// Programs
+
+/// Git's shell on Windows, which every command goes to when it is there. The `bash.exe` in Windows' own folder is not it: that
+/// one starts Linux.
+pub fn git_bash() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !on_windows() { return .None }
+    if std.sys.Env.var("LINER_CODE_BASH") is .Some(path) { if std.sys.Fs.exists(path) ?? false { return .Some(path) } }
+    let places: Vec<str> = []
+    if std.sys.which("git", std.sys.WhichMode.BinaryOnly) is .Some(git) {
+        // Git is `cmd\git.exe`, `bin\git.exe` or `mingw64\bin\git.exe`.
+        let up = parent_of(parent_of(git) ?? "") ?? ""
+        places.push(up.clone())
+        places.push(parent_of(up) ?? "")
+    }
+    for name in ["ProgramFiles", "ProgramW6432"] { if std.sys.Env.var(name) is .Some(base) { places.push(joined(base, "Git")) } }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(base) { places.push(joined(base, "Programs\\Git")) }
+    for place in places {
+        if place.is_empty() { continue }
+        let path = joined(place, "bin\\bash.exe")
+        if std.sys.Fs.exists(path) ?? false { return .Some(path) }
+    }
+    .None
+}
+
+/// The shell that runs `script`: `sh`, on Windows Git's `bash`, or `cmd.exe` without Git.
+pub fn shell_for(script: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    let .Some(bash) = git_bash() else { return std.sys.shell_command(script) }
+    let command = std.sys.command(bash)
+    command.args = ["-c", script.clone()]
+    command
+}
+
+/// What a model has to know about the computer to write commands that work, or nothing.
+pub fn shell_note() -> str needs { std.sys.Env, std.sys.Fs } {
+    if !on_windows() { return "" }
+    if git_bash().is_some() { return "This computer runs Windows. The bash tool runs Git's Bash, so write commands for Bash and paths with forward slashes, such as C:/work/a.txt." }
+    "This computer runs Windows without Git's Bash. The bash tool runs cmd.exe, so write commands for cmd.exe, one line each."
+}
+
+/// What can't be passed through `cmd.exe` as it is.
+priv const NOT_FOR_CMD: [str; 9] = ["&", "|", "<", ">", "^", "%", "!", "\"", "\n"]
+
+/// The command that starts `program`. On Windows, programs of Node.js such as `npx` are scripts that only `cmd.exe` can run.
+pub fn program_for(program: str, args: Vec<str>) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let plain = std.sys.command(program)
+    plain.args = args.clone()
+    if !on_windows() { return plain }
+    let .Some(found) = std.sys.which(program, std.sys.WhichMode.AllowScripts) else { return plain }
+    let name = std.text.ascii_lower_str(found)
+    if !name.ends_with(".cmd") && !name.ends_with(".bat") { return plain }
+    let line = in_quotes(found)
+    for arg in args {
+        for sign in NOT_FOR_CMD { if arg.contains(sign) { fail Stop { why: "$program is a script, and Windows can't pass it $arg safely" } } }
+        line.push(" ")
+        line.push(in_quotes(arg))
+    }
+    std.sys.shell_command(line)
+}
+
+/// `text` as one word for `cmd.exe` and for the program that it starts. A backslash at the end would hide the quote.
+priv fn in_quotes(text: str) -> str { if text.ends_with("\\") { "\"$text\\\"" } else { "\"$text\"" } }
+
+// Standard input
+
+@derive(Copy)
+@repr(transparent)
+priv struct Handle { priv addr: u64 }
+
+pub extern service Pipes {
+    @target(os: "windows")
+    fn get_std_handle(which: i32) -> Option<Handle> = "GetStdHandle";
+    @target(os: "windows")
+    fn get_file_type(handle: u64) -> u32 = "GetFileType";
+    @target(os: "windows")
+    fn peek(handle: u64, into: Option<Handle>, size: u32, got: Option<Handle>, mut waiting: u32, left: Option<Handle>) -> i32 = "PeekNamedPipe";
+}
+
+priv const STANDARD_INPUT: i32 = -10
+priv const IS_PIPE: u32 = 3
+/// How often to look for something in the pipe. Windows can't wait for that.
+priv const PIPE_LOOK_NS: u64 = 5_000_000
+
+/// Waits up to `wait_ns` for standard input and reads what is there. Zero bytes mean that it was closed.
+pub fn read_input(mut into: std.bytes.Bytes, wait_ns: u64) -> u64 needs { std.sys.Stdio, std.sys.Clock, std.os.Libc, Pipes } fails { std.sys.IoError } {
+    // Written out, since only this way does Blood leave the rest out of the other builds.
+    if !(std.os.target() is .Windows) { return std.sys.read_fd_within(0, "standard input", mut into, wait_ns, false)? }
+    let .Some(handle) = Pipes.get_std_handle(STANDARD_INPUT) else { return 0 }
+    // Anything but a pipe is there at once, or is a person who types.
+    if Pipes.get_file_type(handle.addr) != IS_PIPE { return std.sys.Stdio.read_in_max(mut into, 65_536)? }
+    let until = std.sys.Clock.now() + wait_ns
+    loop {
+        let waiting: u32 = 0
+        // It fails once the other end is closed and everything was read.
+        if Pipes.peek(handle.addr, .None, 0, .None, mut waiting, .None) == 0 { return 0 }
+        if waiting > 0 { return std.sys.Stdio.read_in_max(mut into, waiting.to_u64())? }
+        let now = std.sys.Clock.now()
+        if now >= until { fail std.sys.io(.TimedOut, "standard input") }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, PIPE_LOOK_NS)))
+    }
+}

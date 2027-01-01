@@ -72,7 +72,7 @@ pub linear struct Connections {
 }
 
 /// Starts every server in `folder`. Their tools are known once `is_settled`.
-pub fn Connections.open(specs: Vec<ServerSpec>, folder: str) -> Connections needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+pub fn Connections.open(specs: Vec<ServerSpec>, folder: str) -> Connections needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let c = Connections {
         troubles: [], replaces: false, to_app: [], from_app: [], servers: [], children: Vec.new_linear<Option<std.sys.IoChild>>(), tools: [], calls: [], last_id: 0, opened_ns: std.sys.Clock.now(),
     }
@@ -87,13 +87,17 @@ pub fn Connections.open(specs: Vec<ServerSpec>, folder: str) -> Connections need
         }
         let options = std.sys.SpawnOptions.piped()
         options.stderr = std.sys.Stream.Null
-        let command = std.sys.command(spec.command)
-        command.args = spec.args.clone()
+        let command = program_for(spec.command, spec.args) catch { Stop { why } => {
+            c.children.push_linear(.None)
+            c.servers[at].phase = Phase.Gone
+            c.troubles.push("could not start the tools of ${spec.name}: $why")
+            continue
+        } }
         command.cwd = folder.clone()
         let env: Vec<str> = []
         for old in std.sys.Env.vars() {
             let (name, value) = old
-            if !spec.env.any({ pair => pair.0 == name }) { env.push("$name=$value") }
+            if !spec.env.any({ pair => pair.0 == name || (on_windows() && pair.0.eq_ignore_ascii_case(name)) }) { env.push("$name=$value") }
         }
         for (name, value) in spec.env { env.push("$name=$value") }
         command.env = .Some(env)

@@ -17,6 +17,7 @@ test "only these words are for the agents of another Liner" {
     assert !is_agents_command(["agents", "are", "slow"]) && !is_agents_command(["stop", "agents"]) && !is_agents_command([])
 }
 
+@target(os: "linux", os: "macos")
 test "the door answers one caller after another, and leaves nothing behind" {
     provide { std.sys.Host } {
         let d = Door.closed()

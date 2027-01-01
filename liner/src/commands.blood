@@ -84,7 +84,7 @@ priv fn put_child(mut slot: Option<std.sys.IoChild>, move child: std.sys.IoChild
 
 /// Starts queued commands while there are free slots.
 pub fn CommandPool.start_waiting(mut p: CommandPool, mut waiting: Vec<Job>)
-    needs { std.sys.Process, std.sys.Env, std.sys.Clock }
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
 {
     for slot in 0..p.limit {
         if p.jobs[slot] is .Some(_) { continue }
@@ -93,7 +93,7 @@ pub fn CommandPool.start_waiting(mut p: CommandPool, mut waiting: Vec<Job>)
         let options = std.sys.SpawnOptions.piped()
         options.stdin = std.sys.StdinMode.Null
         options.stderr = std.sys.Stream.MergeStdout
-        let command = std.sys.shell_command(job.command)
+        let command = shell_for(job.command)
         command.cwd = job.folder.clone()
         match (try std.sys.spawn_io(command, options)) {
             .Ok(child) => {
@@ -164,7 +164,7 @@ pub fn CommandPool.collect(mut p: CommandPool) -> Vec<Finished> needs { std.sys.
         let error = true
         if leaves {
             if job.exit is .Some(exit) { error = add_exit(mut text, exit) }
-            text.push("\n[something it started still runs, as process group ${job.group}. It ends when Liner does, or with kill -TERM -${job.group}]")
+            text.push("\n[something it started still runs${if on_windows() { "" } else { ", as process group ${job.group}" }}. It ends when Liner does${if on_windows() { "" } else { ", or with kill -TERM -${job.group}" }}]")
             p.left.push_linear(move child)
         } else if heard != Heard.Ended {
             child.abort()

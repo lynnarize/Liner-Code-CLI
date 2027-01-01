@@ -6,13 +6,18 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { usageOf } from "./usage.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const linux = process.platform === "linux";
+const windows = process.platform === "win32";
 const scratch = mkdtempSync(join(tmpdir(), "liner-break-"));
 process.on("exit", () => rmSync(scratch, { recursive: true, force: true }));
+// Without waiting for it, since this process is also the model.
+const powershell = async (command) => (await promisify(execFile)("powershell.exe", ["-NoProfile", "-Command", command])).stdout.trim();
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const bash = (command) => ["bash", { command }];
 const read = (path) => ["read", { path }];
@@ -50,7 +55,8 @@ const junk = (text) => (res) => {
 const cases = {
 	"endless output": {
 		turns: [[bash("yes"), bash("echo fine")], "END"],
-		within: 15,
+		// Liner ends it after 1 GB, which the `yes` of Git for Windows takes longer to print.
+		within: windows ? 60 : 15,
 		check: ({ results }) => results[1]?.includes("fine") && results[0]?.includes("stopped after it printed") && results[0].length < 60_000,
 	},
 	"a server left in the background": { turns: [[bash("sleep 61 & echo started")], "END"], within: 5, check: ({ results }) => results[0]?.startsWith("started") && results[0].includes("still runs"), ends: true },
@@ -83,6 +89,19 @@ const cases = {
 	"a polite stop": { kill: "SIGTERM", turns: [[bash("echo one")], [bash("sleep 64")], "END"], within: 10, resumes: true },
 };
 
+// Windows has no named pipes and devices among its files, no signals, and keeps a folder that somebody works in.
+if (windows) {
+	const nowhere = join(scratch, "nowhere");
+	const system = join(process.env.SystemRoot, "System32");
+	cases["commands without Git's Bash"] = {
+		env: { PATH: system, Path: system, ProgramFiles: nowhere, ProgramW6432: nowhere, LOCALAPPDATA: nowhere },
+		turns: [[bash("echo %OS%& cd"), bash('echo "a b"')], "END"],
+		within: 5,
+		check: ({ results }) => /^Windows_NT\r?\n.*commands-without/.test(results[0]) && results[1].startsWith('"a b"'),
+	};
+}
+if (windows) for (const name of ["a named pipe", "an endless file", "a folder that is gone", "a full disk", "a closed terminal", "a polite stop"]) delete cases[name];
+
 const states = new Map();
 const server = createServer(async (req, res) => {
 	const state = states.get(decodeURIComponent(req.url.split("/")[1]));
@@ -100,8 +119,8 @@ const server = createServer(async (req, res) => {
 });
 await new Promise((done) => server.listen(0, "127.0.0.1", done));
 
-/** The processes that work in `work`, which every command of Liner does. */
-const left = (work) => (linux ? readdirSync("/proc").filter((pid) => { try { return readlinkSync(`/proc/${pid}/cwd`).startsWith(work); } catch { return false; } }) : []);
+/** The processes that work in `work`, which every command of Liner does. Windows doesn't tell that, so there it is every `sleep` of a case. */
+const left = async (work) => (windows ? (await powershell("(Get-CimInstance Win32_Process -Filter \"Name='sleep.exe'\" | Where-Object CommandLine -match ' 6[12]').ProcessId")).split(/\s+/).filter(Boolean) : linux ? readdirSync("/proc").filter((pid) => { try { return readlinkSync(`/proc/${pid}/cwd`).startsWith(work); } catch { return false; } }) : []);
 
 /** How many seconds a program may take to its first request while all the others start too. */
 const START = 20;
@@ -115,6 +134,12 @@ function look() {
 		for (const pid of pids) try { seen(pid, usageOf(pid).rssMb); } catch {}
 		return setTimeout(look, 50);
 	}
+	if (windows) {
+		// Windows remembers the most that each has used. PowerShell takes long to start, so one tells it again and again.
+		const teller = spawn("powershell.exe", ["-NoProfile", "-Command", "while ($true) { Get-Process liner-code -ErrorAction SilentlyContinue | ForEach-Object { \"$($_.Id) $($_.PeakWorkingSet64 / 1MB)\" }; Start-Sleep -Milliseconds 100 }"], { stdio: ["ignore", "pipe", "ignore"] });
+		process.on("exit", () => teller.kill());
+		return createInterface({ input: teller.stdout }).on("line", (line) => seen(...line.split(" ").map(Number)));
+	}
 	// One `ps` for all, and without waiting for it: this process is also the model, and has to answer meanwhile.
 	execFile("ps", ["-o", "pid=,rss=", "-p", pids.join() || "1"], (_, out) => {
 		for (const line of out.trim().split("\n")) seen(...line.trim().split(/\s+/).map((part, i) => (i ? part / 1024 : Number(part))));
@@ -123,7 +148,7 @@ function look() {
 }
 look();
 
-async function attempt(name, { turns, args = [], setup, within, code = 0, check, away, full, kill, resumes, ends }) {
+async function attempt(name, { turns, args = [], env = {}, setup, within, code = 0, check, away, full, kill, resumes, ends }) {
 	const work = join(scratch, name.replaceAll(" ", "-"));
 	const home = join(work, "..", `${name.replaceAll(" ", "-")}-home`);
 	mkdirSync(work);
@@ -147,7 +172,7 @@ async function attempt(name, { turns, args = [], setup, within, code = 0, check,
 		const command = [join(root, "liner-code"), "--allow-commands", "--base-url", `http://127.0.0.1:${port}/${encodeURIComponent(name)}`, ...args, ...more];
 		// No file may grow, as on a full disk.
 		const [program, ...rest] = full ? ["bash", "-c", 'trap "" XFSZ; ulimit -f 0; exec "$@"', "bash", ...command] : command;
-		const child = spawn(program, rest, { cwd: work, env: { ...process.env, ANTHROPIC_API_KEY: "test-key", LINER_CODE_CLI_HOME: home }, stdio: ["ignore", "pipe", "pipe"] });
+		const child = spawn(program, rest, { cwd: work, env: { ...process.env, ANTHROPIC_API_KEY: "test-key", LINER_CODE_CLI_HOME: home, ...env }, stdio: ["ignore", "pipe", "pipe"] });
 		const run = { child, out: "", err: "" };
 		child.stdout.on("data", (data) => (run.out += data));
 		child.stderr.on("data", (data) => (run.err += data));
@@ -176,16 +201,19 @@ async function attempt(name, { turns, args = [], setup, within, code = 0, check,
 	} else if (kill) {
 		await sleep(300);
 		// Nothing can clean up after itself when it is killed outright.
-		if (kill !== "SIGKILL" && left(work).length) wrong.push(`${left(work).length} commands were left running`);
+		const still = kill === "SIGKILL" ? [] : await left(work);
+		if (still.length) wrong.push(`${still.length} commands were left running`);
 	} else if (ended !== code) wrong.push(`ended with ${ended}`);
 	if (!kill && ended === 0 && !run.out.includes("END")) wrong.push("did not reach its end");
-	if (ends && left(work).length) wrong.push(`${left(work).length} commands were left running`);
+	const still = ends ? await left(work) : [];
+	if (still.length) wrong.push(`${still.length} commands were left running`);
 	if (resumes) {
 		const again = start("--continue", "--prompt", "go on");
 		if ((await again.done) !== 0 || !again.out.includes("RESUMED")) wrong.push(`did not continue: ${again.err.slice(-200)}`);
 	}
 	if (ended !== "too slow" && check && !check({ ...state, ...run, rssMb, seconds })) wrong.push("the outcome was wrong");
-	for (const pid of left(work)) try { process.kill(Number(pid), "SIGKILL"); } catch {}
+	// On Windows, a command ends with Liner, and this would find those of other cases.
+	if (!windows) for (const pid of await left(work)) try { process.kill(Number(pid), "SIGKILL"); } catch {}
 	late?.close();
 	console.log(`${wrong.length ? "FAIL" : "PASS"} ${name}: ${seconds.toFixed(1)} s after a start of ${((began - spawned) / 1000).toFixed(1)} s, ${rssMb.toFixed(0)} MB${wrong.length ? `\n  ${wrong.join("; ")}\n  results: ${JSON.stringify(state.results.map((text) => text.slice(0, 120))).slice(0, 900)}\n  err: ${run.err.slice(-300)}` : ""}`);
 	return wrong.length;

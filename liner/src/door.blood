@@ -31,7 +31,7 @@ pub struct AgentInfo {
     pub activity: str,
 }
 
-priv fn door_folder() -> str needs { std.sys.Env } { std.path.join(home_folder(), "run") }
+priv fn door_folder() -> str needs { std.sys.Env } { joined(home_folder(), "run") }
 
 pub fn Door.closed() -> Door {
     Door { path: "", listener: .None, caller: .None, since_ns: 0, looked_ns: 0, request: std.bytes.Bytes.new(), answer: std.bytes.Bytes.new(), sent: 0 }
@@ -39,11 +39,12 @@ pub fn Door.closed() -> Door {
 
 /// Opens the door, unless it is open. Without one everything else works, so nobody is told when it can't be opened.
 pub fn Door.open(mut d: Door) needs { std.sys.Host } {
-    if !d.path.is_empty() { return }
+    // Windows has no sockets that only the person can open, or Blood does not know them yet.
+    if !d.path.is_empty() || on_windows() { return }
     let folder = door_folder()
     let _ = try std.sys.Fs.make_dir_all(home_folder())
     let _ = try std.sys.Fs.create_dir_mode(folder, 448)
-    let path = std.path.join(folder, "${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000}.sock")
+    let path = joined(folder, "${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000}.sock")
     let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.listen_with_mode(path, 8, 384)
     let .Ok(fd) = move opened else { return }
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
@@ -187,7 +188,7 @@ priv fn running() -> Vec<Running> needs { std.sys.Host } {
     let folder = door_folder()
     for entry in std.sys.Fs.list(folder) ?? [] {
         if !entry.name.ends_with(".sock") { continue }
-        let path = std.path.join(folder, entry.name)
+        let path = joined(folder, entry.name)
         match (try call_door(path, "list")) {
             .Ok(text) => {
                 let (where, agents) = agents_in(text)
@@ -234,6 +235,7 @@ pub fn is_agents_command(words: Vec<str>) -> bool {
 
 /// `liner-code agents`, with `watch` or `stop` and numbers after it.
 pub fn run_agents(words: Vec<str>, folder: str) -> u8 needs { std.sys.Host } fails { Stop } {
+    if on_windows() { fail Stop { why: "a second terminal can't see the agents on Windows yet" } }
     let what = if words.len() > 1 { words[1].clone() } else { "" }
     let shown = false
     loop {

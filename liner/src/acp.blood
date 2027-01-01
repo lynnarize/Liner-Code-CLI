@@ -76,7 +76,7 @@ priv struct Acp {
 }
 
 /// Works for the app until it closes standard input.
-pub fn run_acp(mut s: Swarm, settings: Settings) -> u8 needs { std.sys.Host, http.HostLookup, tls.Tls, std.os.Libc } fails { std.sys.IoError } {
+pub fn run_acp(mut s: Swarm, settings: Settings) -> u8 needs { std.sys.Host, http.HostLookup, tls.Tls, std.os.Libc, Pipes } fails { std.sys.IoError } {
     let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
     defer { let _ = try signals.close() }
     let a = Acp { settings: settings.clone() }
@@ -88,7 +88,7 @@ pub fn run_acp(mut s: Swarm, settings: Settings) -> u8 needs { std.sys.Host, htt
         let wait = if working { 0 } else if a.has_open_rows() { BUSY_NS } else { IDLE_NS }
         loop {
             chunk.clear()
-            let got: Result<u64, std.sys.IoError> = try std.sys.read_fd_within(0, "standard input", mut chunk, wait, false)
+            let got: Result<u64, std.sys.IoError> = try read_input(mut chunk, wait)
             wait = 0
             match got {
                 .Ok(0) => a.closed = true,

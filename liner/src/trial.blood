@@ -85,12 +85,12 @@ priv enum Stage {
 pub fn sh_quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
 
 pub fn Trial.branch(t: Trial) -> str { "liner/${t.id}" }
-pub fn Trial.tree(t: Trial) -> str { std.path.join(t.home, "tree") }
-priv fn Trial.repo(t: Trial) -> str { std.path.join(t.home, "repo.git") }
-priv fn Trial.copies(t: Trial) -> str { std.path.join(t.home, "copies") }
-priv fn Trial.copy_of(t: Trial, id: u64) -> str { std.path.join(t.copies(), "agent-$id") }
+pub fn Trial.tree(t: Trial) -> str { joined(t.home, "tree") }
+priv fn Trial.repo(t: Trial) -> str { joined(t.home, "repo.git") }
+priv fn Trial.copies(t: Trial) -> str { joined(t.home, "copies") }
+priv fn Trial.copy_of(t: Trial, id: u64) -> str { joined(t.copies(), "agent-$id") }
 priv fn Trial.kept_as(t: Trial, id: u64) -> str { "refs/liner/${t.id}/agent-$id" }
-priv fn Trial.in_part(t: Trial, folder: str) -> str { if t.part.is_empty() { folder.clone() } else { std.path.join(folder, t.part) } }
+priv fn Trial.in_part(t: Trial, folder: str) -> str { if t.part.is_empty() { folder.clone() } else { joined(folder, t.part) } }
 /// Where the main agent works.
 pub fn Trial.lead_folder(t: Trial) -> str { t.in_part(t.tree()) }
 /// Where the person started the work.
@@ -102,26 +102,26 @@ pub fn Trial.last_words(t: Trial) -> str { t.words.clone() }
 /// Git's settings for work that nobody watches: commits need no name or signature, and none of the person's hooks run. The
 /// only hook refuses to push.
 pub fn Trial.git_settings(t: Trial) -> str {
-    let hooks = std.path.join(t.home, "hooks").replace("\\", "\\\\").replace("\"", "\\\"")
+    let hooks = joined(t.home, "hooks").replace("\\", "\\\\").replace("\"", "\\\"")
     "[core]\n\thooksPath = \"$hooks\"\n[user]\n\tname = Liner Code Cli\n\temail = liner-code-cli@localhost\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n"
 }
 
 /// `script` for the shell, with those settings after any that the environment has already.
 pub fn Trial.wrapped(t: Trial, script: str) -> str {
     if !t.on { return script.clone() }
-    let out = "export LINER_PROJECT=${sh_quoted(t.place())} LINER_GIT=${sh_quoted(std.path.join(t.home, "gitconfig"))}\n"
+    let out = "export LINER_PROJECT=${sh_quoted(t.place())} LINER_GIT=${sh_quoted(joined(t.home, "gitconfig"))}\n"
     out.push(r#"liner_n=${GIT_CONFIG_COUNT:-0}
 eval "export GIT_CONFIG_KEY_$liner_n=include.path GIT_CONFIG_VALUE_$liner_n=\"\$LINER_GIT\""
 export GIT_CONFIG_COUNT=$((liner_n+1))"#)
     // A command says that it runs, so that a Liner that comes after a crash finds it.
-    let mark = "${sh_quoted(std.path.join(t.home, "running"))}/$$$$"
+    let mark = "${sh_quoted(joined(t.home, "running"))}/$$$$"
     "$out\n{ true >$mark; } 2>/dev/null; trap ${sh_quoted("rm -f $mark")} EXIT\n$script"
 }
 
 /// Ends the commands that a crash left running. Its process number may have passed to something else since, so its words count.
 pub fn Trial.sweep_script(t: Trial) -> str {
     """
-cd ${sh_quoted(std.path.join(t.home, "running"))} || exit 0
+cd ${sh_quoted(joined(t.home, "running"))} || exit 0
 for pid in *; do
   ps -ww -o command= -p "$$pid" 2>/dev/null | grep -q LINER_PROJECT && kill -KILL "-$$pid"
   rm -f "$$pid"
@@ -129,7 +129,7 @@ done
 """
 }
 
-priv fn Trial.add_all(t: Trial) -> str { "git -c core.excludesFile=${sh_quoted(std.path.join(t.home, "ignored"))} add -A" }
+priv fn Trial.add_all(t: Trial) -> str { "git -c core.excludesFile=${sh_quoted(joined(t.home, "ignored"))} add -A" }
 
 /// Commits what changed in the current folder's worktree, if anything did.
 priv fn Trial.commit(t: Trial, message: str) -> str { "${t.add_all()}\ngit diff --cached --quiet || git commit -q -m ${sh_quoted(message)}" }
@@ -178,8 +178,8 @@ priv fn Trial.tidy_tree(t: Trial) -> str { "if [ -n \"$$(git ls-files -u)\" ]; t
 pub fn Trial.begin_script(t: Trial) -> str {
     let repo = sh_quoted(t.repo())
     let tree = sh_quoted(t.tree())
-    let ready = sh_quoted(std.path.join(t.home, "ready"))
-    let ignored = sh_quoted(std.path.join(t.home, "ignored"))
+    let ready = sh_quoted(joined(t.home, "ready"))
+    let ignored = sh_quoted(joined(t.home, "ignored"))
     let setup = if t.setup.is_empty() { ":" } else { "sh -c ${sh_quoted(t.setup)}" }
     """
 ${t.clone_script(t.branch())}
@@ -278,7 +278,7 @@ code=$$?
 cd ${sh_quoted(t.repo())}
 git worktree remove --force $tree
 if ${t.deliver()}; then cd ..; rm -rf repo.git; fi
-rm -f ${sh_quoted(std.path.join(t.home, "ready"))}
+rm -f ${sh_quoted(joined(t.home, "ready"))}
 exit $$code
 """
 }

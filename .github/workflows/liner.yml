@@ -1,14 +1,18 @@
 name: Liner Code Cli
 
-# Tests Liner Code Cli on Linux and macOS and keeps the packed programs with the run. It publishes nothing.
+# Tests Liner Code Cli on Linux, macOS and Windows and keeps the packed programs with the run. It publishes nothing.
 on:
   push:
     branches: [main]
-    paths: ['liner/**', 'install.sh', '.github/workflows/*.yml']
+    paths: ['liner/**', 'install.sh', 'install.ps1', '.github/workflows/*.yml']
   pull_request:
     branches: [main]
-    paths: ['liner/**', 'install.sh', '.github/workflows/*.yml']
+    paths: ['liner/**', 'install.sh', 'install.ps1', '.github/workflows/*.yml']
   workflow_dispatch:
+    inputs:
+      windows_only:
+        description: Test on Windows only
+        type: boolean
   # For release.yml, which tests what it publishes.
   workflow_call:
 
@@ -22,6 +26,7 @@ concurrency:
 
 jobs:
   build:
+    if: ${{ !inputs.windows_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -66,5 +71,65 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: liner-code-cli-${{ matrix.os }}
+          path: liner/dist/
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        # Git's shell, as Liner itself uses it.
+        shell: bash
+        working-directory: liner
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '22'
+      # Blood's own action knows only Linux and macOS.
+      - name: Install Blood
+        shell: pwsh
+        env:
+          BLOOD_VERSION: 0.0.29
+          BLOOD_COMMIT: e81cbcb1b714fe58b5f7105029795fb684385674
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/$env:BLOOD_COMMIT/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install-blood.ps1"
+          & "$env:RUNNER_TEMP\install-blood.ps1" -Version $env:BLOOD_VERSION
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+          "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+      - name: Build and pack
+        run: ./package.sh
+      # Each of these runs even if one before it failed.
+      - name: Unit tests
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: blood test
+      - name: What the program needs from Windows
+        if: ${{ !cancelled() }}
+        run: |
+          llvm-readobj --coff-imports liner-code.exe | sed -n 's/^  Name: //p' | sort -u | tee needs.txt
+          # A new Windows does not have the C++ runtime of Visual Studio.
+          ! grep -qi '^vcruntime\|^msvcp' needs.txt
+      - name: Another app
+        if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        run: node bench/acp.mjs 20
+      - name: Trying to break it
+        if: ${{ !cancelled() }}
+        timeout-minutes: 8
+        run: node bench/break.mjs
+      - name: The installer, in Windows PowerShell and in PowerShell 7
+        if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File bench/install.ps1
+          pwsh -NoProfile -File bench/install.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: liner-code-cli-windows
           path: liner/dist/
           if-no-files-found: error

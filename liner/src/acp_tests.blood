@@ -32,8 +32,9 @@ test "questions about the same program wait for each other" {
 }
 
 test "the app gets whole paths, commands and changes" {
+    let at = quoted(joined("/work", "a.txt"))
     let edit = call_fields("/work", Tool.Edit { path: "a.txt", changes: [Change { old: "x", new: "\"y\"" }] }, "")
-    assert edit == r#""title":"Edit a.txt","kind":"edit","locations":[{"path":"/work/a.txt"}],"content":[{"type":"diff","path":"/work/a.txt","oldText":"x","newText":"\"y\""}],"rawInput":{"path":"a.txt"}"#
+    assert edit == r#""title":"Edit a.txt","kind":"edit","locations":[{"path":AT}],"content":[{"type":"diff","path":AT,"oldText":"x","newText":"\"y\""}],"rawInput":{"path":"a.txt"}"#.replace("AT", at)
     let bash = call_fields("/work", Tool.Bash { command: "ls\npwd" }, "Agent one")
     assert bash == r#""title":"ls\npwd","kind":"execute","rawInput":{"command":"ls\npwd","description":"Agent one"}"#
 }

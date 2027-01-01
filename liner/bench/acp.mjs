@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { usageOf } from "./usage.mjs";
+import { powershell, usageOf } from "./usage.mjs";
 
 // The same file is the server whose tools the app hands over: `node acp.mjs serve NAME`. The app also answers for one itself.
 function answerAs(server, { id, method, params }) {
@@ -44,7 +44,8 @@ const expect = (ok, what) => {
 const PIPE = "_liner-code/mcp";
 const text = (row) => (row.content ?? []).map((c) => c.content?.text ?? "").join("");
 
-const childrenOf = (pid) => execFileSync("ps", ["-A", "-o", "ppid="], { encoding: "utf8" }).split("\n").filter((line) => Number(line) === pid).length;
+const windows = process.platform === "win32";
+const childrenOf = (pid) => windows ? Number(powershell(`@(Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" | Where-Object Name -ne conhost.exe).Count`)) : execFileSync("ps", ["-A", "-o", "ppid="], { encoding: "utf8" }).split("\n").filter((line) => Number(line) === pid).length;
 
 function open(...more) {
 	const args = ["acp", ...more, "--provider", "fireworks", "--base-url", `http://127.0.0.1:${port}/inference`, "--max-agents", agents + 2, "--max-commands", 8].map(String);
@@ -144,7 +145,7 @@ try {
 	expect(app.asked.length >= agents * 5 && !app.clash, `every command and change is asked about, one at a time (${app.asked.length})`);
 	expect(app.context.used > 0 && app.context.size > 0, "the length of the conversation is known");
 
-	// The words that the app teaches, with a second terminal beside it.
+	// The words that the app teaches, with a second terminal beside it, which Windows does not have yet.
 	const home = join(work, "home");
 	const terminal = async (...words) => (await promisify(execFile)(join(root, "liner-code"), ["agents", ...words], { cwd: work, env: { ...process.env, LINER_CODE_CLI_HOME: home } }).catch((error) => error)).stdout;
 	const few = Math.min(agents, 20);
@@ -152,18 +153,32 @@ try {
 	app.rows.clear();
 	app.text = "";
 	const delegated = app.ask("session/prompt", prompt(third.sessionId, `delegate ${few}`));
+	const sleeping = async () => {
+		for (let tries = 0; tries < 50; tries++) {
+			await new Promise((done) => setTimeout(done, 200));
+			const found = [...app.agents.values()].find((agent) => agent.now === "Run sleep 47" && agent.state === "working");
+			if (found) return found;
+		}
+	};
 	let list = "";
-	for (let tries = 0; tries < 50 && !/runaway: bash: sleep 47/.test(list); tries++) {
-		await new Promise((done) => setTimeout(done, 200));
-		list = await terminal();
+	let socket = "";
+	if (windows) {
+		const { id } = await sleeping();
+		await new Promise((done) => setTimeout(done, 1200));
+		await app.ask("_liner-code/stop_agent", { sessionId: third.sessionId, agent: id });
+	} else {
+		for (let tries = 0; tries < 50 && !/runaway: bash: sleep 47/.test(list); tries++) {
+			await new Promise((done) => setTimeout(done, 200));
+			list = await terminal();
+		}
+		const id = /^ {2}(\d+) {2}runaway: bash: sleep 47/m.exec(list)?.[1];
+		expect(id && list.includes("agent 1: "), "a second terminal lists the agents");
+		socket = join(home, "run", readdirSync(join(home, "run")).find((name) => name.endsWith(".sock")));
+		expect((statSync(socket).mode & 0o777) === 0o600 && (statSync(join(home, "run")).mode & 0o777) === 0o700, "only the person can open the socket");
+		await new Promise((done) => setTimeout(done, 1200)); // a row says once a second what its agent does
+		const stopped = await terminal("stop", id);
+		expect(stopped === `Stopped agent ${id} (runaway).\n`, `a second terminal stops one agent (${stopped.trim()})`);
 	}
-	const id = /^ {2}(\d+) {2}runaway: bash: sleep 47/m.exec(list)?.[1];
-	expect(id && list.includes("agent 1: "), "a second terminal lists the agents");
-	const socket = join(home, "run", readdirSync(join(home, "run")).find((name) => name.endsWith(".sock")));
-	expect((statSync(socket).mode & 0o777) === 0o600 && (statSync(join(home, "run")).mode & 0o777) === 0o700, "only the person can open the socket");
-	await new Promise((done) => setTimeout(done, 1200)); // a row says once a second what its agent does
-	const stopped = await terminal("stop", id);
-	expect(stopped === `Stopped agent ${id} (runaway).\n`, `a second terminal stops one agent (${stopped.trim()})`);
 	await delegated;
 	const made = [...app.rows.values()].filter((row) => row.title.startsWith("delegate_task: "));
 	expect(app.text.includes(`DELEGATED ${few}`) && made.length === few + 2, `the app's own words start Liner's agents (${made.length} rows)`);
@@ -172,17 +187,13 @@ try {
 	expect(steps.includes("runaway 1 · bash: sleep 47 (runaway)") && steps.some((step) => /^agent \d+: do the work · \w/.test(step)), `rows say what their agent does (${steps.length} updates)`);
 	const last = made.filter((row) => row.steps.length > 1 && !row.title.includes("runaway")).every((row) => !row.steps.at(-1).step.includes(" · ") && row.over - row.steps.at(-1).at >= 290);
 	expect(last, "each row goes back to its task 300 ms before it ends");
-	expect((await terminal()) === "No agents work in this folder.\n" && !existsSync(socket), "the socket goes when the agents end");
+	if (!windows) expect((await terminal()) === "No agents work in this folder.\n" && !existsSync(socket), "the socket goes when the agents end");
 
 	// The app's own Stop button on one agent.
 	const fourth = await app.ask("session/new", { cwd: work, mcpServers });
 	app.agents.clear();
 	const cutting = app.ask("session/prompt", prompt(fourth.sessionId, "delegate 2"));
-	let sleeper;
-	for (let tries = 0; tries < 50 && !sleeper; tries++) {
-		await new Promise((done) => setTimeout(done, 200));
-		sleeper = [...app.agents.values()].find((agent) => agent.now === "Run sleep 47");
-	}
+	const sleeper = await sleeping();
 	const stop = (sessionId, agent) => app.ask("_liner-code/stop_agent", { sessionId, agent });
 	expect((await stop(fourth.sessionId, 999)).stopped === false && (await stop(fourth.sessionId, 0)).stopped === false && (await stop("other", sleeper.id)).error, "only an agent of this conversation can be stopped");
 	expect((await stop(fourth.sessionId, sleeper.id)).stopped === true && (await stop(fourth.sessionId, sleeper.id)).stopped === false, "the app stops one agent, once");
@@ -229,8 +240,7 @@ try {
 	later.child.stdin.end();
 	expect(readdirSync(join(home, "sessions")).every((folder) => !readdirSync(join(home, "sessions", folder)).some((file) => file.includes(chat.sessionId))), "chats are kept apart");
 
-	model.kill("SIGUSR2");
-	const stats = JSON.parse(await new Promise((done) => model.stdout.once("data", done)));
+	const stats = await (await fetch(`http://127.0.0.1:${port}/stats`)).json();
 	expect(stats.bad.length === 0, `no request was refused ${stats.bad.slice(0, 3).join("; ")}`);
 	console.log(`agents=${agents} sent_kb=${Math.round(sent / 1024)} seconds=${seconds.toFixed(1)} peak_rss_mb=${rssMb.toFixed(1)} cpu_percent_of_one_core=${((cpuMs - cpu) / seconds / 10).toFixed(1)}`);
 } catch (error) {

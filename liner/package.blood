@@ -3,7 +3,11 @@ Package {
     name: "liner-code"
     src: "src"
     entry: "liner.main"
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["GetStdHandle", "GetFileType", "PeekNamedPipe"]
+        // A new Windows doesn't have vcruntime140.dll, so what Liner needs of it goes into the program.
+        windows: Link { libs: ["libvcruntime"] }
+    }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

@@ -26,10 +26,10 @@ priv const PROJECT: str = ".liner-code"
 /// Finds the skills and prompts for work in `folder`. The first of a name wins, and the project's come first.
 pub fn load_extras(folder: str) -> Extras needs { std.sys.Env, std.sys.Fs } {
     let out = Extras {}
-    let home = std.sys.Env.var("HOME") ?? "."
-    for base in [std.path.join(folder, "$PROJECT/skills"), std.path.join(folder, ".agents/skills"), std.path.join(home_folder(), "skills"), std.path.join(home, ".agents/skills")] {
+    let home = person_folder()
+    for base in [joined(folder, "$PROJECT/skills"), joined(folder, ".agents/skills"), joined(home_folder(), "skills"), joined(home, ".agents/skills")] {
         for name in names_in(base) {
-            let path = std.path.join(std.path.join(base, name), "SKILL.md")
+            let path = joined(joined(base, name), "SKILL.md")
             let found: Option<str> = try std.sys.Fs.read_text(path)
             let .Some(text) = found else { continue }
             let title = header_of(text, "name") ?? name.clone()
@@ -37,11 +37,11 @@ pub fn load_extras(folder: str) -> Extras needs { std.sys.Env, std.sys.Fs } {
             if !out.skills.any({ s => s.name == title }) { out.skills.push(Skill { name: title, description, path }) }
         }
     }
-    for base in [std.path.join(folder, "$PROJECT/prompts"), std.path.join(home_folder(), "prompts")] {
+    for base in [joined(folder, "$PROJECT/prompts"), joined(home_folder(), "prompts")] {
         for file in names_in(base) {
             if !file.ends_with(".md") { continue }
             let name = file[0..file.len() - 3].clone()
-            let path = std.path.join(base, file)
+            let path = joined(base, file)
             let found: Option<str> = try std.sys.Fs.read_text(path)
             let .Some(text) = found else { continue }
             let first = body_of(text).trim().split("\n")[0].clone()
@@ -134,7 +134,7 @@ pub fn short_form(text: str) -> str {
 
 /// The message that `/skill:name words` stands for.
 pub fn skill_message(skill: Skill, text: str, words: str) -> str {
-    let out = "$SKILL_NOTE Its files are in ${std.path.parent(skill.path) ?? "."}.\n\n<skill name=\"${skill.name}\">\n${body_of(text).trim()}\n</skill>"
+    let out = "$SKILL_NOTE Its files are in ${parent_of(skill.path) ?? "."}.\n\n<skill name=\"${skill.name}\">\n${body_of(text).trim()}\n</skill>"
     if !words.is_empty() { out.push("\n\n$words") }
     out
 }
@@ -145,7 +145,7 @@ pub fn instructions(folder: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let at = folder.clone()
     loop {
         folders.push(at.clone())
-        let up = std.path.parent(at) ?? ""
+        let up = parent_of(at) ?? ""
         if up.is_empty() || up == at { break }
         at = up
     }
@@ -154,7 +154,7 @@ pub fn instructions(folder: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let out = ""
     for place in folders {
         for name in ["AGENTS.md", "CLAUDE.md"] {
-            let path = std.path.join(place, name)
+            let path = joined(place, name)
             let found: Option<str> = try std.sys.Fs.read_text(path)
             let .Some(text) = found else { continue }
             out.push("\n\nInstructions from $path:\n\n${text.trim()}")
