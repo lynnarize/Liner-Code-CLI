@@ -21,6 +21,8 @@ pub struct Settings {
     pub own: Vec<Provider> = [],
     /// What models cost that Liner has no price for.
     pub prices: Vec<(str, Price)> = [],
+    /// The company's proxy, `none` to use none, or empty for what the environment says.
+    pub proxy: str = "",
 }
 
 /// `~/.liner-code-cli`, or `LINER_CODE_CLI_HOME`.
@@ -106,6 +108,7 @@ pub fn settings_from(text: str) -> Settings fails { std.json.Bad, Stop } {
         compact_at: root.u64_or("compact_at", usual.compact_at)?,
         own,
         prices,
+        proxy: root.str_or("proxy", "")?,
     }
 }
 

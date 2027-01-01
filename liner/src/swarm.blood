@@ -37,6 +37,8 @@ pub struct Endpoint {
     pub config: http.ClientReactorConfig,
     /// Why it can't take requests, or empty.
     pub trouble: str = "",
+    /// The proxy that leads to it. Then `addrs` is empty.
+    pub proxy: Option<Proxy> = .None,
 }
 
 /// An agent that waits before it asks the model again.
@@ -102,6 +104,7 @@ pub linear struct Swarm {
     /// Trusted certificates, shared by every connection.
     priv roots: std.sync.Shared<tls.TrustStore>,
     priv core: http.ClientReactorCore,
+    priv tunnels: Tunnels,
     /// Each agent's open response.
     priv bodies: Vec<Option<http.BodyHandle>>,
     /// Which agent each reactor slot works for.
@@ -181,6 +184,7 @@ pub fn Swarm.open(move start: Start, endpoint: Endpoint, limits: Limits, rule: R
         limits,
         roots: std.sync.Shared.new<tls.TrustStore>(move roots),
         core: move core,
+        tunnels: Tunnels.none(),
         bodies: Vec.new_linear<Option<http.BodyHandle>>(),
         owners: Map.new(),
         pool: CommandPool.new(std.num.max(limits.max_commands, 1)),
@@ -409,7 +413,7 @@ pub fn Swarm.interrupt(mut s: Swarm) -> Vec<str> needs { std.sys.Host, tls.Tls }
 }
 
 pub fn Swarm.close(move s: Swarm) needs { std.sys.Host, tls.Tls } {
-    let Swarm { roots, core, bodies, pool, mcp, door, .. } = move s
+    let Swarm { roots, core, tunnels, bodies, pool, mcp, door, .. } = move s
     door.discard()
     pool.stop()
     mcp.close()
@@ -417,6 +421,7 @@ pub fn Swarm.close(move s: Swarm) needs { std.sys.Host, tls.Tls } {
         if move held is .Some(body) { let _ = try core.submit_close(move body, .Abort, std.sys.Clock.now()) }
     }
     core.shutdown()
+    tunnels.close()
     std.sync.Shared.release<tls.TrustStore>(move roots)
 }
 
@@ -447,7 +452,7 @@ pub fn Swarm.hear(mut s: Swarm, i: u64, text: str) needs { std.sys.Host } {
 }
 
 /// Does what is due and waits at most `max_wait_ns` for more.
-pub fn Swarm.step(mut s: Swarm, max_wait_ns: u64) needs { std.sys.Host, tls.Tls, std.os.Libc } fails { std.sys.IoError } {
+pub fn Swarm.step(mut s: Swarm, max_wait_ns: u64) needs { std.sys.Host, tls.Tls, std.os.Libc, std.sys.Threads } fails { std.sys.IoError } {
     let now = std.sys.Clock.now()
     s.wake(now)
     s.read_gathered(now)
@@ -528,7 +533,7 @@ priv fn Swarm.wake(mut s: Swarm, now: u64) {
 }
 
 /// Sends an agent's whole conversation as its next request.
-priv fn Swarm.ask(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
+priv fn Swarm.ask(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.sys.Threads } {
     // An agent that was stopped and told to go on can be in the queue twice.
     if s.agents[i].is_settled() || s.agents[i].ticket.is_some() { return }
     if s.agents[i].tries == 0 {
@@ -559,9 +564,23 @@ priv fn Swarm.ask(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
         s.settle(i, State.Failed, "${s.endpoint.provider.key_name} has characters that a header can't hold")
         return
     }
+    s.agents[i].address = ""
+    let addrs = s.endpoint.addrs.clone()
+    if s.endpoint.proxy.is_some() {
+        match (try s.way_to(s.endpoint.url, s.endpoint.proxy, false)) {
+            .Ok(address) => {
+                s.agents[i].address = address.clone()
+                addrs = [address]
+            },
+            .Err(e) => {
+                s.settle(i, State.Failed, e.why)
+                return
+            },
+        }
+    }
     let sent: Result<http.ReactorTicket, http.ClientError> = try {
-        let prep = s.endpoint.config.prepare_request_shared(move req, .Some(s.roots.share()), s.endpoint.addrs)?
-        .Ok(s.core.submit_open(move prep, std.sys.Clock.now())?)
+        let prep = s.endpoint.config.prepare_request_shared(move req, .Some(s.roots.share()), addrs)?
+        .Ok(s.open_request(move prep)?)
     } catch { e => .Err(e) }
     match move sent {
         .Ok(ticket) => {
@@ -572,6 +591,16 @@ priv fn Swarm.ask(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
         },
         .Err(e) => s.settle(i, State.Failed, e.describe()),
     }
+}
+
+priv fn Swarm.open_request(mut s: Swarm, move prep: http.PreparedOpen) -> http.ReactorTicket needs { std.sys.Host, tls.Tls } fails { http.ClientError } {
+    provide { std.sys.Net.Tunneled } { s.core.submit_open(move prep, std.sys.Clock.now())? }
+}
+
+/// The address that leads to `url` through a tunnel.
+pub fn Swarm.way_to(mut s: Swarm, url: str, proxy: Option<Proxy>, outside: bool) -> str needs { std.sys.Host, std.sys.Threads } fails { Stop } {
+    let to = http.parse_url(url) catch { http.BadUrl { .. } => fail Stop { why: "$url is not a web address" } }
+    s.tunnels.to(to.host, if to.port == 0 { http.default_port(to.scheme) } else { to.port }, proxy, outside)?
 }
 
 /// The agent an event is for, unless that agent has moved on.
@@ -677,7 +706,9 @@ priv fn Swarm.request_failed(mut s: Swarm, i: u64, e: http.ClientError) needs { 
         _ => false,
     }
     s.drop_request(i, .Abort)
-    if lasting { s.settle(i, State.Failed, e.describe()) } else { s.retry(i, e.describe()) }
+    let (trouble, for_good) = s.tunnels.trouble_at(s.agents[i].address)
+    let why = if trouble.is_empty() { e.describe() } else { trouble }
+    if lasting || for_good { s.settle(i, State.Failed, why) } else { s.retry(i, why) }
 }
 
 priv fn Swarm.finish_reply(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Libc } {

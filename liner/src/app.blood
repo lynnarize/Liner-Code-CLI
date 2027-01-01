@@ -972,7 +972,7 @@ priv fn draw_status(a: App, s: Swarm, th: tui.Theme, now: u64, mut v: tui.View<u
 
 /// Shows the interface until the person leaves.
 pub fn run_app(mut s: Swarm, mut a: App) -> u8
-    needs { std.sys.Host, tls.Tls, std.os.Libc, http.HostLookup, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
+    needs { std.sys.Host, std.sys.Threads, tls.Tls, std.os.Libc, http.HostLookup, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
     fails { std.sys.IoError }
 {
     // Without mouse reports the terminal's own text selection keeps working.

@@ -4,7 +4,7 @@ namespace liner
 /// How soon Ctrl-C is noticed.
 priv const SIGNAL_TICK_NS: u64 = 200_000_000
 
-pub fn run_once(mut s: Swarm) -> u8 needs { std.sys.Host, tls.Tls, std.os.Libc } fails { std.sys.IoError } {
+pub fn run_once(mut s: Swarm) -> u8 needs { std.sys.Host, std.sys.Threads, tls.Tls, std.os.Libc } fails { std.sys.IoError } {
     let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
     defer { let _ = try signals.close() }
     let mid_line = false

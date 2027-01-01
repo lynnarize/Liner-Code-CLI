@@ -1,0 +1,555 @@
+/// Connections that Blood's HTTP client can't make itself: through a company's proxy, and to web pages, whose names are
+/// looked up here so that a slow answer holds up no agent.
+///
+/// One thread takes connections from Liner itself, on an address that only this computer has, and passes on what comes
+/// through. It starts with the first such connection. HTTPS goes through it unopened, so a proxy sees no keys.
+namespace liner
+
+pub struct Proxy {
+    pub host: str,
+    pub port: u16,
+    /// The name and password as the proxy wants them, or empty.
+    pub login: str = "",
+}
+
+/// A place to connect to.
+priv struct Way {
+    host: str,
+    port: u16,
+    proxy: Option<Proxy>,
+    /// Whether it must be outside of this computer and its network.
+    outside: bool,
+    /// Why the last try failed, or empty.
+    trouble: str = "",
+    /// Whether another try would fail the same way.
+    lasting: bool = false,
+}
+
+priv struct Board {
+    ways: Vec<Way>,
+    over: bool,
+}
+
+pub linear struct Tunnels {
+    priv board: std.sync.Shared<std.sync.Mutex<Board>>,
+    priv thread: Option<std.sys.Thread<u64>>,
+    /// Where the thread takes connections.
+    priv port: u16,
+    /// What a connection has to say first, since others on this computer can find the port.
+    priv secret: u64,
+    priv known: u64,
+}
+
+priv linear struct Relay {
+    listener: std.os.Fd,
+    board: std.sync.Shared<std.sync.Mutex<Board>>,
+    secret: u64,
+}
+
+/// The first half of the addresses that stand for a way: the port of the thread and the number of the way follow it. They
+/// are private ones, which no other computer answers.
+priv const MARK: u64 = 0xfd4c_696e
+priv const HELLO_LENGTH: u64 = 10
+priv const MAX_WAYS: u64 = 60_000
+priv const PIECE: u64 = 32_768
+priv const LONGEST_ANSWER: u64 = 16_384
+/// How often the thread looks whether it is still needed, should nobody be able to tell it.
+priv const RELAY_LOOK_NS: u64 = 10_000_000_000
+
+pub fn Tunnels.none() -> Tunnels {
+    Tunnels { board: std.sync.Shared.new_mutex<Board>(Board { ways: [], over: false }), thread: .None, port: 0, secret: 0, known: 0 }
+}
+
+/// The address that stands for `host`. Connecting to it works only inside `Net.Tunneled`.
+pub fn Tunnels.to(mut t: Tunnels, host: str, port: u16, proxy: Option<Proxy>, outside: bool) -> str needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Threads } fails { Stop } {
+    if t.thread.is_none() { t.start() catch { e => fail Stop { why: "could not open a connection on this computer: $e" } } }
+    let at = std.sync.Shared.with_mutex(t.board) { mut b: Board =>
+        let found = b.ways.len()
+        for i in 0..b.ways.len() {
+            let w = b.ways[i]
+            if w.host == host && w.port == port && w.outside == outside && same_proxy(w.proxy, proxy) { found = i }
+        }
+        if found == b.ways.len() { b.ways.push(Way { host: host.clone(), port, proxy: proxy.clone(), outside }) }
+        found
+    }
+    if at >= MAX_WAYS { fail Stop { why: "this conversation has connected to too many places" } }
+    std.sys.Ipv6Addr { hi: (MARK << 32) | (t.port.to_u64() << 16) | at, lo: t.secret }.text()
+}
+
+priv fn same_proxy(a: Option<Proxy>, b: Option<Proxy>) -> bool {
+    let .Some(x) = a else { return b.is_none() }
+    let .Some(y) = b else { return false }
+    x.host == y.host && x.port == y.port && x.login == y.login
+}
+
+/// Why connecting to `address` failed last, and whether it always will. Empty if it did not fail here.
+pub fn Tunnels.trouble_at(t: Tunnels, address: str) -> (str, bool) {
+    let .Some(http.Ip.V6 { hi, .. }) = http.parse_ip(address) else { return ("", false) }
+    if hi >> 32 != MARK { return ("", false) }
+    let at = hi & 0xffff
+    std.sync.Shared.with_mutex(t.board) { mut b: Board => if at < b.ways.len() { (b.ways[at].trouble.clone(), b.ways[at].lasting) } else { ("", false) } }
+}
+
+priv fn Tunnels.start(mut t: Tunnels) needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Threads } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let ready: Result<u16, std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        let bytes = std.sys.Random.bytes(8) catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+        t.secret = std.bytes.load_u64_be(bytes.view_of(), 0)
+        .Ok(std.sys.Net.local_port(listener)?)
+    } catch { e => .Err(e) }
+    match ready {
+        .Ok(port) => t.port = port,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    let relay = Relay { listener: move listener, board: t.board.share(), secret: t.secret }
+    let started = std.sys.Thread.spawn(move relay, std.sys.Thread.Options { name: .Some("tunnels"), stack_bytes: .Some(1_048_576) }) { move relay => run_relay(move relay) }
+    match move started {
+        .Ok(thread) => {
+            let old = std.mem.replace<Option<std.sys.Thread<u64>>>(mut t.thread, .Some(move thread))
+            if move old is .Some(stale) { let _ = std.sys.Thread.join(move stale) }
+        },
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            arg.drop()
+            fail error
+        },
+    }
+}
+
+pub fn Tunnels.close(move t: Tunnels) needs { std.sys.Net } {
+    let Tunnels { board, thread, port, secret, .. } = move t
+    std.sync.Shared.with_mutex(board) { mut b: Board => b.over = true }
+    if move thread is .Some(running) {
+        // Any connection wakes it.
+        if (try call_relay(port, secret, 0)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+        let _ = std.sys.Thread.join(move running)
+    }
+    std.sync.Shared.release_mutex<Board>(move board)
+}
+
+/// Connects to the thread and says where to go on to.
+priv fn call_relay(port: u16, secret: u64, way: u64) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    let hello = std.bytes.Bytes.new()
+    hello.push_u64_be(secret)
+    hello.push_byte((way >> 8).to_u8())
+    hello.push_byte((way & 0xff).to_u8())
+    let said: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(fd, hello.view_of())?
+        .Ok(std.sys.Net.set_nonblocking(fd, true)?)
+    } catch { e => .Err(e) }
+    if said is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    fd
+}
+
+/// The network, with the addresses of `Tunnels.to`.
+pub layer std.sys.Net.Tunneled: std.sys.Net needs { std.sys.Net } {
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        if addr.ip() is .V6(ip) {
+            if ip.hi >> 32 == MARK { return std.os.TcpConnectStart.Connected { fd: call_relay((ip.hi >> 16 & 0xffff).to_u16(), ip.lo, ip.hi & 0xffff)? } }
+        }
+        std.sys.Net.connect_start(addr)?
+    }
+    ..
+}
+
+// The thread
+
+@derive(Copy, Eq)
+priv enum LineStage {
+    /// It has not said where it wants to go.
+    Greeting,
+    Dialing,
+    /// The proxy was asked and has not answered.
+    Asking,
+    Open,
+}
+
+/// Bytes on their way from one side to the other.
+priv struct Flow {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+}
+
+/// One connection that is passed on. `near` is Liner's end.
+priv linear struct Passage {
+    near: std.os.Fd,
+    far: Option<std.os.Fd>,
+    stage: LineStage,
+    way: u64,
+    to: Way,
+    /// What is left to try.
+    addrs: Vec<str>,
+    up: Flow,
+    down: Flow,
+    asking: Flow,
+    /// What the system was asked to report of each end.
+    near_watch: std.sys.Interest,
+    far_watch: std.sys.Interest,
+    far_ended: bool,
+}
+
+@derive(Copy, Eq)
+priv enum Got { Some, Nothing, Ended }
+
+priv fn Relay.drop(move r: Relay) needs { std.sys.Net } {
+    let Relay { listener, board, .. } = move r
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.release_mutex<Board>(move board)
+}
+
+priv fn run_relay(move r: Relay) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock } {
+    let lines = Vec.new_linear<Option<Passage>>()
+    if (try std.sys.Poll.open()) is .Ok(poll) {
+        let _ = try serve_lines(r, mut poll, mut lines)
+        let _ = try std.sys.Poll.close(mut poll)
+    }
+    Vec.drain_with<Option<Passage>>(move lines) { move held => if move held is .Some(line) { line.hang_up() } }
+    r.drop()
+    0
+}
+
+priv fn serve_lines(r: Relay, mut poll: std.sys.Poller, mut lines: Vec<Option<Passage>>) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut poll, r.listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(RELAY_LOOK_NS))?
+        let over = std.sync.Shared.with_mutex(r.board) { mut b: Board => b.over }
+        if over { return }
+        let called = false
+        for event in events {
+            if event.token.raw == 0 {
+                called = true
+                continue
+            }
+            let at = event.token.raw / 2 - 1
+            let held = std.mem.replace<Option<Passage>>(mut lines[at], .None)
+            let .Some(line) = move held else { continue }
+            keep_going(mut lines[at], mut poll, move line, r, at, event.token.raw % 2 == 1)
+        }
+        // New lines come last, since they take the places of those that have just ended.
+        while called {
+            let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(r.listener)
+            let .Ok(near) = move got else { break }
+            let at: u64 = 0
+            while at < lines.len_linear() && lines[at].is_some() { at += 1 }
+            if at == lines.len_linear() { lines.push_linear(.None) }
+            let line = Passage {
+                near: move near, far: .None, stage: LineStage.Greeting, way: 0, to: Way { host: "", port: 0, proxy: .None, outside: false }, addrs: [],
+                up: Flow {}, down: Flow {}, asking: Flow {}, near_watch: std.sys.Interest.empty(), far_watch: std.sys.Interest.empty(), far_ended: false,
+            }
+            keep_going(mut lines[at], mut poll, move line, r, at, false)
+        }
+    }
+}
+
+/// Does what a line can do now, and puts it back unless it has ended. `far_spoke` says that the system reported its other end.
+priv fn keep_going(mut place: Option<Passage>, mut poll: std.sys.Poller, move line: Passage, r: Relay, at: u64, far_spoke: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    if line.go_on(mut poll, r, far_spoke) && line.watch(mut poll, at) {
+        let old = std.mem.replace<Option<Passage>>(mut place, .Some(move line))
+        if move old is .Some(stale) { stale.hang_up() }
+        return
+    }
+    let _ = try std.sys.Poll.deregister_fd(mut poll, line.near.borrow())
+    if line.far is .Some(far) { let _ = try std.sys.Poll.deregister_fd(mut poll, far.borrow()) }
+    line.hang_up()
+}
+
+priv fn Passage.hang_up(move line: Passage) needs { std.sys.Net } {
+    let Passage { near, far, .. } = move line
+    std.sys.Net.close_quiet(move near)
+    if move far is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+/// Returns whether the line goes on.
+priv fn Passage.go_on(mut line: Passage, mut poll: std.sys.Poller, r: Relay, far_spoke: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    if line.up.is_empty() && take(line.near, mut line.up) == Got.Ended { return false }
+    if line.stage == LineStage.Greeting {
+        if line.up.bytes.len() < HELLO_LENGTH { return true }
+        if !line.greet(mut poll, r) { return false }
+    } else if line.stage == LineStage.Dialing {
+        if !far_spoke { return true }
+        let refused: bool = if line.far is .Some(far) { (try std.sys.Net.connect_finish(far)) is .Err(_) } else { true }
+        if refused { if !line.dial(mut poll, r) { return false } } else { line.arrive() }
+    }
+    if line.stage == LineStage.Dialing { return true }
+    if line.stage == LineStage.Asking {
+        if !line.ask_proxy(r) { return false }
+        if line.stage == LineStage.Asking { return true }
+    }
+    let .Some(far) = line.far else { return false }
+    if !give(far, mut line.up) { return false }
+    if line.down.is_empty() && !line.far_ended { line.far_ended = take(far, mut line.down) == Got.Ended }
+    if !give(line.near, mut line.down) { return false }
+    !(line.far_ended && line.down.is_empty())
+}
+
+/// Reads where the line goes to, and starts to go there.
+priv fn Passage.greet(mut line: Passage, mut poll: std.sys.Poller, r: Relay) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let hello = line.up.bytes.view_of()
+    if std.bytes.load_u64_be(hello, 0) != r.secret { return false }
+    line.way = (hello[8].to_u64() << 8) | hello[9].to_u64()
+    line.up.sent = HELLO_LENGTH
+    line.up.tidy()
+    let at = line.way
+    let found: Option<Way> = std.sync.Shared.with_mutex(r.board) { mut b: Board => if at < b.ways.len() { .Some(b.ways[at].clone()) } else { .None } }
+    let .Some(way) = found else { return false }
+    line.to = way
+    let host = line.to.host.clone()
+    if line.to.proxy is .Some(proxy) { host = proxy.host.clone() }
+    let bare = without_brackets(host)
+    line.addrs = if http.parse_ip(bare).is_some() { [bare] } else { std.sys.Dns.resolve(bare) ?? [] }
+    if line.addrs.is_empty() {
+        line.fail_with(r, "could not find $host; is this computer online?", false)
+        return false
+    }
+    if line.to.outside && line.to.proxy.is_none() && line.addrs.any({ addr => http.is_private(addr) }) {
+        line.fail_with(r, "$host is on this computer or its network, which this tool does not reach", true)
+        return false
+    }
+    line.dial(mut poll, r)
+}
+
+/// Starts to connect to the next address. IPv4 goes first, since IPv6 is often set up but leads nowhere.
+priv fn Passage.dial(mut line: Passage, mut poll: std.sys.Poller, r: Relay) -> bool needs { std.sys.Net, std.sys.Poll } {
+    line.stage = LineStage.Dialing
+    line.far_watch = std.sys.Interest.empty()
+    let port = if line.to.proxy is .Some(proxy) { proxy.port } else { line.to.port }
+    while !line.addrs.is_empty() {
+        let at: u64 = 0
+        while at < line.addrs.len() && line.addrs[at].contains(":") { at += 1 }
+        if at == line.addrs.len() { at = 0 }
+        let addr = line.addrs.remove(at) catch { NotFound { .. } => "" }
+        let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+            let to = std.sys.SocketAddr.parse_ip(addr, port) catch { std.Malformed { .. } => continue }
+            .Ok(std.sys.Net.connect_start(to)?)
+        } catch { e => .Err(e) }
+        let .Ok(start) = move started else { continue }
+        let (fd, done) = match move start {
+            .Connected { fd } => (move fd, true),
+            .InProgress { fd } => (move fd, false),
+        }
+        let old = std.mem.replace<Option<std.os.Fd>>(mut line.far, .Some(move fd))
+        if move old is .Some(stale) {
+            let _ = try std.sys.Poll.deregister_fd(mut poll, stale.borrow())
+            std.sys.Net.close_quiet(move stale)
+        }
+        if done { line.arrive() }
+        return true
+    }
+    line.fail_with(r, if line.to.proxy is .Some(proxy) { "could not reach the proxy ${proxy.host}:${proxy.port}" } else { "could not reach ${line.to.host}" }, false)
+    false
+}
+
+/// Goes on once the other side is connected.
+priv fn Passage.arrive(mut line: Passage) {
+    line.stage = LineStage.Open
+    let .Some(proxy) = line.to.proxy else { return }
+    line.stage = LineStage.Asking
+    let to = "${line.to.host}:${line.to.port}"
+    line.asking.bytes.push_str("CONNECT $to HTTP/1.1\r\nHost: $to\r\nUser-Agent: liner-code/$VERSION\r\n")
+    if !proxy.login.is_empty() { line.asking.bytes.push_str("Proxy-Authorization: Basic ${proxy.login}\r\n") }
+    line.asking.bytes.push_str("\r\n")
+}
+
+/// Asks the proxy to connect, and reads its answer.
+priv fn Passage.ask_proxy(mut line: Passage, r: Relay) -> bool needs { std.sys.Net } {
+    let .Some(proxy) = line.to.proxy.clone() else { return false }
+    let .Some(far) = line.far else { return false }
+    let name = "the proxy ${proxy.host}:${proxy.port}"
+    let got = Got.Nothing
+    if give(far, mut line.asking) { got = take(far, mut line.down) } else { got = Got.Ended }
+    let text = std.sys.decode_utf8_lossy(line.down.bytes.view_of().to_vec())
+    let end: Option<u64> = try text.find("\r\n\r\n")
+    let .Some(head) = end else {
+        if got == Got.Ended || line.down.bytes.len() > LONGEST_ANSWER {
+            line.fail_with(r, "$name closed the connection without an answer", false)
+            return false
+        }
+        return true
+    }
+    let first = text[0..text.find("\r\n") ?? 0].clone()
+    let words = first.split(" ")
+    let status: u64 = if words.len() > 1 && words[0].starts_with("HTTP/") { std.num.parse_u64(words[1]) ?? 0 } else { 0 }
+    if status >= 200 && status < 300 {
+        line.down.sent = head + 4
+        line.down.tidy()
+        line.stage = LineStage.Open
+        return true
+    }
+    line.fail_with(r, if status == 407 {
+        if proxy.login.is_empty() { "$name wants a name and a password. Put them in its address: http://name:password@${proxy.host}:${proxy.port}" } else { "$name did not accept the name and password" }
+    } else if status == 0 { "$name did not answer as a proxy does" } else { "$name refused to connect to ${line.to.host}: HTTP $status" }, status >= 400 && status < 500 && status != 408 && status != 429)
+    false
+}
+
+priv fn Passage.fail_with(line: Passage, r: Relay, why: str, lasting: bool) {
+    let at = line.way
+    std.sync.Shared.with_mutex(r.board) { mut b: Board =>
+        b.ways[at].trouble = why.clone()
+        b.ways[at].lasting = lasting
+    }
+}
+
+/// Asks the system to report what the line waits for. An end that nothing is wanted of is not watched at all, since one that
+/// was closed would be reported without end.
+priv fn Passage.watch(mut line: Passage, mut poll: std.sys.Poller, at: u64) -> bool needs { std.sys.Poll } {
+    let near = std.sys.Interest.empty()
+    if line.up.is_empty() || line.stage == LineStage.Greeting { near = near.with(.Readable) }
+    if !line.down.is_empty() && line.stage == LineStage.Open { near = near.with(.Writable) }
+    let far = std.sys.Interest.empty()
+    match line.stage {
+        LineStage.Greeting => (),
+        LineStage.Dialing => far = far.with(.Writable),
+        LineStage.Asking => far = far.with(if line.asking.is_empty() { .Readable } else { .Writable }),
+        LineStage.Open => {
+            if line.down.is_empty() && !line.far_ended { far = far.with(.Readable) }
+            if !line.up.is_empty() { far = far.with(.Writable) }
+        },
+    }
+    if !rewatch(mut poll, line.near.borrow(), at * 2 + 2, line.near_watch, near) { return false }
+    line.near_watch = near
+    if line.far is .Some(fd) {
+        if !rewatch(mut poll, fd.borrow(), at * 2 + 3, line.far_watch, far) { return false }
+        line.far_watch = far
+    }
+    true
+}
+
+priv fn rewatch(mut poll: std.sys.Poller, fd: std.os.BorrowedFd, token: u64, was: std.sys.Interest, now: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    if was == now { return true }
+    let done: Result<(), std.sys.IoError> = try {
+        if now.is_empty() {
+            std.sys.Poll.deregister_fd(mut poll, fd)?
+        } else if was.is_empty() {
+            std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: token }, now)?
+        } else { std.sys.Poll.modify_fd(mut poll, fd, std.sys.Token { raw: token }, now)? }
+        .Ok(())
+    } catch { e => .Err(e) }
+    done is .Ok(_)
+}
+
+priv fn Flow.is_empty(f: Flow) -> bool { f.sent == f.bytes.len() }
+
+/// Forgets what was sent.
+priv fn Flow.tidy(mut f: Flow) {
+    let rest = f.bytes.view_of()[f.sent..f.bytes.len()].to_vec()
+    f.bytes.clear()
+    f.bytes.push_bytes(rest.view_of())
+    f.sent = 0
+}
+
+/// Reads what is there.
+priv fn take(fd: std.os.Fd, mut into: Flow) -> Got needs { std.sys.Net } {
+    if into.is_empty() {
+        into.bytes.clear()
+        into.sent = 0
+    }
+    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut into.bytes, PIECE)
+    match got {
+        .Ok(0) => Got.Ended,
+        .Ok(_) => Got.Some,
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => Got.Nothing,
+        .Err(e) => if e.is_interrupted() { Got.Nothing } else { Got.Ended },
+    }
+}
+
+/// Sends what it can. Returns whether the other side still takes anything.
+priv fn give(fd: std.os.Fd, mut from: Flow) -> bool needs { std.sys.Net } {
+    while !from.is_empty() {
+        let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, from.bytes, from.sent)
+        match sent {
+            .Ok(n) => from.sent += n,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => return true,
+            .Err(e) => if !e.is_interrupted() { return false },
+        }
+    }
+    true
+}
+
+// Which proxy
+
+priv fn without_brackets(host: str) -> str { if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() } }
+
+/// The proxy for `host`, from the settings or else from the variables that other programs read too.
+pub fn proxy_for(host: str, port: u16) -> Option<Proxy> needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let address = load_settings()?.proxy
+    if address == "none" { return .None }
+    // `HTTP_PROXY` is for plain HTTP, which Liner speaks only with this computer.
+    for name in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] { if address.is_empty() { address = std.sys.Env.var(name) ?? "" } }
+    if address.trim().is_empty() { return .None }
+    let without = std.sys.Env.var("NO_PROXY") ?? std.sys.Env.var("no_proxy") ?? ""
+    if is_listed(host, port, without) { return .None }
+    .Some(proxy_at(address.trim())?)
+}
+
+/// Reads an address such as `http://name:password@proxy.example.com:8080`.
+pub fn proxy_at(address: str) -> Proxy fails { Stop } {
+    let rest = address.clone()
+    let at = address.find("://") ?? 0
+    if address.contains("://") {
+        let scheme = std.text.ascii_lower_str(address[0..at].clone())
+        if scheme != "http" { fail Stop { why: "Liner can use a proxy only at an http:// address, and the one that is set begins with $scheme://" } }
+        rest = address[at + 3..address.len()].clone()
+    }
+    rest = rest[0..rest.find("/") ?? rest.len()].clone()
+    let login = ""
+    let parts = rest.split("@")
+    if parts.len() > 1 {
+        rest = parts[parts.len() - 1].clone()
+        let name = std.text.join(parts.slice(0, parts.len() - 1), "@")
+        let colon = name.find(":") ?? name.len()
+        let plain = "${unescaped(name[0..colon].clone())}:${if colon < name.len() { unescaped(name[colon + 1..name.len()].clone()) } else { "" }}"
+        login = std.enc.base64_str(std.bytes.of_str(plain).view_of(), .Standard)
+    }
+    let port: u16 = 80
+    let host = rest.clone()
+    let bracket = rest.find("]") ?? 0
+    if (try rest.find_from(":", bracket)) is .Ok(colon) {
+        host = rest[0..colon].clone()
+        let number = std.num.parse_u64(rest[colon + 1..rest.len()].clone()) ?? 0
+        if number == 0 || number > 65_535 { fail Stop { why: "the address of the proxy has no valid port" } }
+        port = number.to_u16()
+    }
+    if host.is_empty() { fail Stop { why: "the address of the proxy has no host" } }
+    Proxy { host, port, login }
+}
+
+priv fn unescaped(text: str) -> str {
+    let out = ""
+    if (try std.url.decode_segment(text, mut out)) is .Ok(_) { out } else { text.clone() }
+}
+
+/// Whether `list`, as in `NO_PROXY`, names `host`: itself, a domain that it is in, or a range of addresses.
+pub fn is_listed(host: str, port: u16, list: str) -> bool {
+    let name = std.text.ascii_lower_str(without_brackets(host))
+    let address: Option<std.sys.Ipv4Addr> = try std.sys.Ipv4Addr.parse(name)
+    for entry in list.split(",") {
+        let wanted = std.text.ascii_lower_str(entry.trim())
+        if wanted.is_empty() { continue }
+        if wanted == "*" { return true }
+        if wanted.contains("/") {
+            let parts = wanted.split("/")
+            let range: Option<std.sys.Ipv4Addr> = try std.sys.Ipv4Addr.parse(parts[0])
+            let bits = std.num.parse_u64(parts[1]) ?? 99
+            if address is .Some(a) && range is .Some(b) && bits <= 32 {
+                let shift = 32 - bits
+                if a.bits().to_u64() >> shift == b.bits().to_u64() >> shift { return true }
+            }
+            continue
+        }
+        let ending = ":$port"
+        if wanted.ends_with(ending) && wanted.split(":").len() == 2 { wanted = wanted[0..wanted.len() - ending.len()].clone() }
+        if wanted.starts_with("*") { wanted = wanted[1..wanted.len()].clone() }
+        if wanted.starts_with(".") { wanted = wanted[1..wanted.len()].clone() }
+        if name == without_brackets(wanted) || name.ends_with(".$wanted") { return true }
+    }
+    false
+}
