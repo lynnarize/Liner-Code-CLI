@@ -1,0 +1,43 @@
+namespace liner
+
+priv fn beats(frame: u64) -> Vec<(str, u32)> { heartbeat(frame, 12) }
+
+test "colours meet in the middle" {
+    assert mix(0x000000, 0xffffff, 0, 3) == 0x000000 && mix(0x000000, 0xffffff, 3, 3) == 0xffffff
+    assert mix(0x102030, 0x304050, 1, 2) == 0x203040
+}
+
+test "the heartbeat fills its width on every frame and comes back to its start" {
+    for frame in 0..60 { assert heartbeat(frame, 12).len() == 12 }
+    for (cell, _) in beats(0) { assert cell == "▁" }
+    assert beats(6)[6].0 == "█" && beats(6)[6].1 != beats(8)[6].1
+    assert beats(21)[6].1 == beats(0)[6].1
+}
+
+test "the light leaves the words as they are" {
+    for frame in 0..30 {
+        let said = ""
+        for (letter, _) in shine("Running a command", frame) { said.push(letter) }
+        assert said == "Running a command"
+    }
+    assert shine("Waiting for é", 4).len() == 1
+}
+
+test "what agents do is said in words" {
+    assert at_work("bash: npm test") == "running npm test" && at_work("") == "queued" && at_work("thinking") == "thinking"
+    assert in_short("bash: npm test") == "Running a command" && in_short("thinking") == "Thinking" && in_short("") == "Working"
+    assert time_text(8) == "8s" && time_text(125) == "2m 05s" && time_text(3720) == "1h 02m"
+}
+
+test "a name that is too long is cut to its cells" {
+    assert fitted("deepseek", 8) == "deepseek" && fitted("deepseek", 5) == "deep…" && letters(fitted("deepseek", 5)) == 5 && fitted("deepseek", 0) == ""
+}
+
+test "the map of agents has room for each of them" {
+    assert map_rows(5, 37) == 0 && map_rows(40, 37) == 3 && map_rows(100, 37) == 3
+    for agents in 6..200 { assert map_rows(agents, 37) * map_width(agents, 37) >= agents && map_width(agents, 37) <= 35 }
+}
+
+test "what was read and written is short at every size" {
+    assert bytes_short(0) == "0" && bytes_short(64) == "64" && bytes_short(33_400) == "33K" && bytes_short(6_340_000) == "6.3M" && bytes_short(2_100_000_000) == "2.1G"
+}

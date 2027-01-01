@@ -1,0 +1,137 @@
+/// The chat's own look: its colours, what moves while agents work, and the words for what they do.
+///
+/// Everything that moves follows a frame number, which only goes on while somebody works. So an idle chat draws nothing.
+namespace liner
+
+/// How long a frame of what moves stays.
+pub const BEAT_NS: u64 = 100_000_000
+
+pub const RED: u32 = 0xff5f59
+pub const BLUE: u32 = 0x8fb4ff
+priv const BRIGHT: u32 = 0xff8a80
+priv const DARK: u32 = 0x3a1519
+priv const DIM: u32 = 0x7a1f26
+pub const LINE: u32 = 0x565b65
+/// Behind what the person said.
+pub const PANEL: u32 = 0x1e2127
+
+/// A heartbeat as a monitor draws it, one cell each.
+priv const HEART: [str; 12] = ["▁", "▁", "▁", "▂", "▁", "▁", "█", "▁", "▃", "▁", "▁", "▁"]
+/// How many cells behind its head stay lit.
+priv const TRAIL: u64 = 9
+
+/// The colour `part` of `whole` on the way from `a` to `b`.
+pub fn mix(a: u32, b: u32, part: u64, whole: u64) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] {
+        let from = ((a >> shift) & 255).to_u64()
+        let to = ((b >> shift) & 255).to_u64()
+        out = (out << 8) | ((from * (whole - part) + to * part) / whole).to_u32()
+    }
+    out
+}
+
+/// A colour that swells and fades. `offset` keeps those beside each other apart.
+pub fn swell(frame: u64, offset: u64) -> u32 {
+    let at = (frame + offset * 5) % 14
+    mix(DIM, RED, if at < 7 { at } else { 14 - at }, 7)
+}
+
+/// The cells of the heartbeat, which runs from left to right and starts again.
+pub fn heartbeat(frame: u64, width: u64) -> Vec<(str, u32)> {
+    let head = frame % (width + TRAIL)
+    let out: Vec<(str, u32)> = []
+    for i in 0..width {
+        let lit = i <= head && head - i < TRAIL
+        out.push(if lit { (HEART[i % 12].clone(), mix(BRIGHT, DARK, head - i, TRAIL)) } else { ("▁", DARK) })
+    }
+    out
+}
+
+/// The letters of `text` with a light that passes over them. Other than plain letters it leaves as they are.
+pub fn shine(text: str, frame: u64) -> Vec<(str, u32)> {
+    for i in 0..text.len() { if text.byte(i) >= 128 { return [(text.clone(), RED)] } }
+    let out: Vec<(str, u32)> = []
+    // It starts before the first letter and ends after the last one.
+    let at = frame % (text.len() + 8)
+    for i in 0..text.len() {
+        let here = i + 4
+        let far = std.num.min(if here > at { here - at } else { at - here }, 3)
+        out.push((text[i..i + 1].clone(), mix(0xffffff, RED, far, 3)))
+    }
+    out
+}
+
+/// How a call of the main agent stands. `Plain` is for anything that is no call.
+@derive(Copy, Eq)
+pub enum Standing { Plain, Asking, Running, Done, Failed }
+
+/// What a call does, as the chat says it: a verb, and what comes after it.
+pub fn say_call(tool: Tool, step: Standing) -> (str, str) {
+    let (now, past, not, what) = phrase(tool)
+    (match step {
+        Standing.Running => now,
+        Standing.Asking => "Asks to ${std.text.ascii_lower_str(not)}",
+        Standing.Failed => not,
+        _ => past,
+    }, one_line(what))
+}
+
+/// The verb for what runs, has ended and went wrong, and what comes after it.
+priv fn phrase(tool: Tool) -> (str, str, str, str) {
+    match tool {
+        Tool.Read { path, .. } => ("Reading", "Read", "Read", path.clone()),
+        Tool.Write { path, .. } => ("Writing", "Wrote", "Write", path.clone()),
+        Tool.Edit { path, .. } => ("Changing", "Changed", "Change", path.clone()),
+        Tool.Bash { command } => ("Running", "Ran", "Run", first_line(command)),
+        Tool.Search { pattern, path, glob, .. } => {
+            let place = if path.is_empty() || path == "." { "" } else { " in $path" }
+            if pattern.is_empty() { ("Listing", "Listed", "List", "$glob$place") } else { ("Searching", "Searched", "Search", "$pattern$place${if glob.is_empty() { "" } else { " ($glob)" }}") }
+        },
+        Tool.Fetch { url, .. } => ("Reading", "Read", "Read", url.clone()),
+        Tool.Find { query } => ("Searching the web:", "Searched the web:", "Search the web:", query.clone()),
+        Tool.StartAgents { tasks, .. } => ("Starting", "Started", "Start", agent_count(tasks.len())),
+        Tool.WaitAgents { .. } => ("Waiting", "Waited", "Wait", "for agents"),
+        Tool.StopAgents { ids } => ("Stopping", "Stopped", "Stop", agent_count(ids.len())),
+        Tool.Subagent { task, .. } => ("Waiting", "Waited", "Wait", "for ${task.name}"),
+        Tool.Remote { tool: remote, .. } => ("Using", "Used", "Use", remote.spec.name.clone()),
+        Tool.Todo { .. } => ("Updating", "Updated", "Update", "the to-do list"),
+        Tool.Bad { why } => ("Bad tool call:", "Bad tool call:", "Bad tool call:", why.clone()),
+    }
+}
+
+/// An agent's activity as the list of agents says it.
+pub fn at_work(activity: str) -> str {
+    for (from, to) in [("bash: ", "running "), ("read ", "reading "), ("write ", "writing "), ("edit ", "changing "), ("grep ", "searching for "), ("find ", "looking for "), ("search the web: ", "searching the web: ")] {
+        if activity.starts_with(from) { return "$to${activity[from.len()..activity.len()]}" }
+    }
+    if activity.is_empty() { "queued" } else { activity.clone() }
+}
+
+/// The main agent's activity in a word or two. The chat above it says the rest.
+pub fn in_short(activity: str) -> str {
+    for (from, to) in [("bash: ", "Running a command"), ("read ", "Reading"), ("write ", "Writing a file"), ("edit ", "Changing a file"), ("grep ", "Searching"), ("find ", "Searching"), ("search the web", "Searching the web")] {
+        if activity.starts_with(from) { return to.clone() }
+    }
+    if activity.is_empty() || activity.byte(0) >= 128 { return "Working" }
+    capital(activity)
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// A time for people: 8s, 2m 05s, 1h 02m.
+pub fn time_text(seconds: u64) -> str {
+    if seconds < 60 { "${seconds}s" } else if seconds < 3600 { "${seconds / 60}m ${two_digits(seconds % 60)}s" } else { "${seconds / 3600}h ${two_digits(seconds / 60 % 60)}m" }
+}
+
+/// How many letters `text` has. For names of models, which have no wide ones, that is their cells.
+pub fn letters(text: str) -> u64 {
+    let out: u64 = 0
+    for i in 0..text.len() { if text.byte(i) & 192 != 128 { out += 1 } }
+    out
+}
+
+/// `text` in at most `cells` cells, for the same kind of text.
+pub fn fitted(text: str, cells: u64) -> str {
+    if text.len() <= cells { text.clone() } else if cells < 2 { "" } else { "${text[0..text.floor_char_boundary(cells - 1)]}…" }
+}

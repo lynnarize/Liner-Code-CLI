@@ -50,8 +50,8 @@ test "the to-do list shows the item that is worked on" {
     }
     assert headline(Tool.Todo { items: items.clone() }) == "to-do list: 2 of 5 done, now: c d"
     let lines = todo_lines(items, 2)
-    assert lines.len() == 2 && lines[0].0 == "[x] b" && lines[1].0 == "[>] c d"
-    assert todo_lines(items, 9).len() == 5 && todo_lines(items, 4)[3].0 == "[ ] f"
-    assert todo_note(items).contains("[ ] e") && todo_note([items[0].clone()]).is_empty()
+    assert lines.len() == 2 && lines[0].0 == "b" && lines[0].1 == TodoState.Done && lines[1].0 == "c d" && lines[1].1 == TodoState.Active
+    assert todo_lines(items, 9).len() == 5 && todo_lines(items, 4)[3].0 == "f"
+    assert todo_note(items).contains("[x] b\n[>] c d\n[ ] e") && todo_note([items[0].clone()]).is_empty()
     assert todo_json([items[2].clone()]) == r#"[{"content":"c d","priority":"medium","status":"in_progress"}]"#
 }

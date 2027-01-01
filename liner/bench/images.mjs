@@ -118,7 +118,7 @@ async function see(what, wanted, seconds = 8) {
 	throw new Error(`${what}: never saw it on\n${screen()}`);
 }
 const last = () => seen.at(-1);
-const typed = (text) => /│ ?(.*?) *│?\n╰/.exec(text)?.[1].trim();
+const typed = (text) => /│ (?:❯ )?(.*?) *│?\n╰/.exec(text)?.[1].trim();
 
 const model = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
 try {
