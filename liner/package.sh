@@ -53,5 +53,6 @@ else
 	archive="$name.tar.gz"
 	tar -czf "dist/$archive" -C "$stage" "$name"
 fi
-(cd dist && if command -v sha256sum >/dev/null; then sha256sum "$archive"; else shasum -a 256 "$archive"; fi | tr -d '*' >"$archive.sha256")
+# On Windows, sha256sum puts a star before the name. Two spaces, as elsewhere, let one check read the files of all systems.
+(cd dist && if command -v sha256sum >/dev/null; then sha256sum "$archive"; else shasum -a 256 "$archive"; fi | sed 's/ \*/  /' >"$archive.sha256")
 echo "dist/$archive"
