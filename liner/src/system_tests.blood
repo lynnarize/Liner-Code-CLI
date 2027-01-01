@@ -27,7 +27,7 @@ test "on Windows, a write stays inside the folder under each way to write its pa
         let folder = "$around\\work"
         std.sys.Fs.make_dir_all("$folder\\src\\.git")?
         // A junction, the link to a folder that needs no administrator.
-        let linked: Option<std.sys.Output> = try std.sys.Process.run_status(program_for("cmd.exe", ["/c", "mklink", "/J", "$folder\\out", around])?)
+        let linked: Option<std.sys.Output> = try std.sys.Process.run_status(program_for("cmd.exe", ["/c", "mklink", "/J", "$folder\\out", around.clone()])?)
         assert linked is .Some(_) && (try std.sys.Fs.lstat("$folder\\out")) is .Ok(_)
         for path in ["a.txt", "src/a.txt", "src\\new\\a.txt", "$folder\\a.txt", folder.replace("\\", "/")] { assert (if is_inside(folder, within(folder, path)) { "" } else { path }) == "" }
         for path in ["..\\a.txt", "src\\.GIT\\config", "src/GIT~1/config", "src\\.git.\\config", "a.txt:b", "$folder-2\\a.txt", "C:\\Windows\\a.txt", "/c/Windows/a.txt", "\\\\server\\share\\a.txt", "\\\\?\\$folder\\src\\.git\\config", "out\\a.txt", "out/new/a.txt"] {
