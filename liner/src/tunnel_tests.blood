@@ -1,0 +1,19 @@
+namespace liner
+
+test "the address of a proxy can have a name and a password" {
+    let plain = proxy_at("http://proxy.example.com:8080/") ?? Proxy { host: "", port: 0 }
+    assert plain.host == "proxy.example.com" && plain.port == 8080 && plain.login == ""
+    let named = proxy_at("me:p%40ss@10.0.0.1:3128") ?? Proxy { host: "", port: 0 }
+    assert named.host == "10.0.0.1" && named.port == 3128 && named.login == "bWU6cEBzcw=="
+    let six = proxy_at("http://[::1]:99") ?? Proxy { host: "", port: 0 }
+    assert six.host == "[::1]" && six.port == 99
+    for wrong in ["https://proxy:1", "socks5://proxy:1", "http://", "http://proxy:x", "http://proxy:70000"] { assert (try proxy_at(wrong)) is .Err(_) }
+}
+
+test "hosts that NO_PROXY names are reached directly" {
+    let list = "localhost, .corp.example, *.svc.local,10.0.0.0/8,exact.org:8443, example.net"
+    for host in ["localhost", "corp.example", "a.corp.example", "x.svc.local", "10.2.3.4", "example.net", "www.Example.net"] { assert is_listed(host, 443, list) }
+    for host in ["example.org", "notcorp.example", "11.0.0.1", "exact.org", "myexample.net"] { assert !is_listed(host, 443, list) }
+    assert is_listed("exact.org", 8443, list)
+    assert is_listed("anything", 1, "*") && !is_listed("anything", 1, "")
+}

@@ -1,0 +1,99 @@
+/// The to-do list that the main agent keeps for the person during longer work.
+namespace liner
+
+@derive(Copy, Eq)
+pub enum TodoState { Pending, Active, Done }
+
+pub struct Todo {
+    pub text: str,
+    pub state: TodoState,
+}
+
+pub fn todo_tool() -> ToolSpec {
+    ToolSpec {
+        name: "todo",
+        description: "Show the user a to-do list, for work of three steps or more, and keep it current. Send the whole list each time, together with your next tool calls and not on its own. While you work, one item is active. Mark an item done as soon as it is.",
+        schema: r#"{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"text":{"type":"string","description":"A few words"},"status":{"type":"string","enum":["pending","active","done"]}},"required":["text","status"]}}},"required":["items"]}"#,
+    }
+}
+
+pub fn todo_in(input: std.json.Cursor) -> Vec<Todo> fails { std.json.Bad } {
+    let out: Vec<Todo> = []
+    let items = input.field("items")?
+    while items.next_elem()? is .Some(item) {
+        let text = one_line(item.field("text")?.as_str()?)
+        // Models also use the words of other tools.
+        let state = match item.str_or("status", "")? {
+            "done" | "completed" => TodoState.Done,
+            "active" | "in_progress" => TodoState.Active,
+            _ => TodoState.Pending,
+        }
+        if !text.is_empty() { out.push(Todo { text, state }) }
+    }
+    out
+}
+
+pub fn todo_done(list: Vec<Todo>) -> u64 {
+    let done: u64 = 0
+    for item in list { if item.state == TodoState.Done { done += 1 } }
+    done
+}
+
+/// The list in a few words.
+pub fn todo_headline(list: Vec<Todo>) -> str {
+    if list.is_empty() { return "to-do list: empty" }
+    let now = ""
+    for item in list { if item.state == TodoState.Active && now.is_empty() { now = ", now: ${item.text}" } }
+    "to-do list: ${todo_done(list)} of ${list.len()} done$now"
+}
+
+/// The lines of the list that fit in `room`, around the item that is worked on.
+pub fn todo_lines(list: Vec<Todo>, room: u64) -> Vec<(str, TodoState)> {
+    let out: Vec<(str, TodoState)> = []
+    let shown = std.num.min(room, list.len())
+    let at: u64 = 0
+    while at < list.len() && list[at].state == TodoState.Done { at += 1 }
+    // One that is done stays above it, and the rest of the room is for what comes.
+    let from = std.num.min(if at > 0 { at - 1 } else { 0 }, list.len() - shown)
+    for i in from..from + shown {
+        let mark = match list[i].state {
+            TodoState.Done => "[x]",
+            TodoState.Active => "[>]",
+            TodoState.Pending => "[ ]",
+        }
+        out.push(("$mark ${list[i].text}", list[i].state))
+    }
+    out
+}
+
+/// The list as the notes of a shortened conversation have it, or nothing once all is done.
+pub fn todo_note(list: Vec<Todo>) -> str {
+    if todo_done(list) == list.len() { return "" }
+    let lines: Vec<str> = []
+    for (line, _) in todo_lines(list, list.len()) { lines.push(line.clone()) }
+    "\n\nThe to-do list that the user sees now:\n\n${std.text.join(lines, "\n")}"
+}
+
+/// The last list in a conversation.
+pub fn todo_of(messages: Vec<str>) -> Vec<Todo> {
+    for i in 0..messages.len() {
+        let message = messages[messages.len() - 1 - i]
+        if !message.contains("\"todo\"") { continue }
+        for call in calls_in(message) ?? [] { if tool_of(call) is Tool.Todo { items } { return items.clone() } }
+    }
+    []
+}
+
+/// The same for an app that shows such lists itself.
+pub fn todo_json(list: Vec<Todo>) -> str {
+    let out: Vec<str> = []
+    for item in list {
+        let state = match item.state {
+            TodoState.Done => "completed",
+            TodoState.Active => "in_progress",
+            TodoState.Pending => "pending",
+        }
+        out.push("{\"content\":${quoted(item.text)},\"priority\":\"medium\",\"status\":\"$state\"}")
+    }
+    "[${std.text.join(out, ",")}]"
+}

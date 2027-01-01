@@ -25,12 +25,18 @@ Measured on Linux over HTTPS with a fake model, so that every run is the same. T
 - **Subagents:** the main agent starts, waits for and stops other agents, and a list shows what each one is doing.
 - **Tools:** read, write and edit files, search them, and run commands.
 - **Work on its own:** `liner-code work "Fix every failing test" --check "npm test" --budget 2` works in the background, for example on a server, until the check passes. [How it works](liner/README.md#work-on-its-own).
+- **The web:** agents search it and read pages, without a key. [How it works](liner/README.md#the-web).
+- **More tools:** servers that speak MCP, added with `/mcp`. [How it works](liner/README.md#more-tools-with-mcp).
 - **Fusion:** a strong model leads and a fast, cheap one does the work, also from two services. Type `/fusion`. [How it works](liner/README.md#fusion).
 - **Permission:** it asks before it runs a command or changes a file outside your project. One answer can cover many agents, but never a forced push.
+- **Undo:** `/undo` takes back the files that agents wrote and edited after your last message, and `/redo` brings them back. It can't take back what commands did.
+- **Plan mode:** Shift+Tab or `/plan`. Agents look and propose a plan, and change nothing until you say yes.
+- **To-do list:** for longer work, the chat shows the steps and which one is being done.
 - **Conversations:** saved as they happen. Go back to one with `/resume`, or go on from an earlier message in a copy with `/fork`. `/tree` shows the copies. Long ones are shortened by themselves.
 - **Images:** paste a screenshot, drop an image file on the terminal, or name one with `@`. It works with models that can see, and Liner tells you when yours can't.
-- **Your setup:** `AGENTS.md`, skills, saved prompts, and your own AI service.
+- **Your setup:** `AGENTS.md`, which `/init` writes for you, skills, saved prompts, and your own AI service.
 - **AI services:** Anthropic, OpenAI, Gemini, Grok, DeepSeek, Fireworks, Groq, OpenRouter and Ollama, or any other that speaks OpenAI's or Claude's format.
+- **Company networks:** it goes through the proxy that `HTTPS_PROXY` names.
 - **Disk use:** the chat shows live what it has read and written.
 - **A second terminal:** `liner-code agents` lists the agents at work, and `liner-code agents stop 3` stops one.
 - **Other apps:** `liner-code acp` plugs into the Liner Code app, or any app that speaks the [Agent Client Protocol](https://agentclientprotocol.com).
@@ -43,7 +49,7 @@ On a Mac with Apple Silicon (macOS 15 or newer) or on x86-64 Linux:
 curl -fsSL https://raw.githubusercontent.com/lynnarize/Liner-Code-CLI/main/install.sh | sh
 ```
 
-It checks the download and puts `liner-code` into `~/.local/bin`, without root. The same line updates it later. To remove it, delete that file, and `~/.liner-code-cli` with your settings, keys and conversations.
+It checks the download and puts `liner-code` into `~/.local/bin`, without root. `liner-code update` gets the newest version later, as does the same line. To remove it, delete that file, and `~/.liner-code-cli` with your settings, keys and conversations.
 
 On x86-64 Windows 10 or 11, in PowerShell:
 

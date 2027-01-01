@@ -1,12 +1,12 @@
 /// Liner Code Cli: a light coding agent that runs many subagents in one process.
 namespace liner
 
-pub const VERSION: str = "0.7.0"
+pub const VERSION: str = "0.8.0"
 
 @derive(cli.Command)
 @cli.Command(name: "liner-code", about: "Liner Code Cli: a light coding agent that runs many subagents at once")
 priv struct Args {
-    @cli.Command(positional: true, value_name: "MESSAGE", help: "open the chat with this message. The word acp alone lets another app drive Liner, over the Agent Client Protocol. From a second terminal, agents lists the agents at work in this folder, agents watch keeps the list current, and agents stop 3 stops one. For a goal that Liner pursues alone, see --check") message: Vec<str>,
+    @cli.Command(positional: true, value_name: "MESSAGE", help: "open the chat with this message. The word acp alone lets another app drive Liner, over the Agent Client Protocol. From a second terminal, agents lists the agents at work in this folder, agents watch keeps the list current, and agents stop 3 stops one. update gets the newest release. For a goal that Liner pursues alone, see --check") message: Vec<str>,
     @cli.Command(short: "p", last_wins: true, value_name: "TEXT", help: "do this and exit, instead of opening the chat") prompt: Option<str>,
     @cli.Command(short: "c", long: "continue", help: "continue the newest session of this folder") resume_latest: bool,
     @cli.Command(short: "r", last_wins: true, value_name: "ID", help: "continue this session") resume: Option<str>,
@@ -20,6 +20,7 @@ priv struct Args {
     @cli.Command(last_wins: true, value_name: "N", help: "shell commands that may run at once (default: 4)") max_commands: Option<u64>,
     @cli.Command(last_wins: true, value_name: "N", help: "model turns each agent may take (default: 200)") max_turns: Option<u64>,
     @cli.Command(help: "run commands and change files anywhere without asking") allow_commands: bool,
+    @cli.Command(help: "plan mode: agents only look and propose a plan. In the chat, you then say whether they go ahead") plan: bool,
     @cli.Command(last_wins: true, value_name: "TOKENS", help: "shorten a conversation once it is this long, or 0 for never (default: 150000)") compact_at: Option<u64>,
     @cli.Command(last_wins: true, value_name: "URL", help: "server to use instead of the provider's") base_url: Option<str>,
     @cli.Command(last_wins: true, value_name: "FILE", help: "PEM certificates to trust instead of the system's") ca_file: Option<str>,
@@ -32,8 +33,11 @@ priv struct Args {
     @cli.Command(help: "print the version") version: bool,
 }
 
-pub fn load_roots(ca_file: Option<str>) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { tls.Error } {
-    let .Some(path) = ca_file else { return tls.TrustStore.system()? }
+pub fn load_roots(ca_file: Option<str>) -> tls.TrustStore needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } fails { tls.Error } {
+    // Companies whose proxy opens HTTPS set this variable for other programs too.
+    let usual = std.sys.Env.var("SSL_CERT_FILE") ?? ""
+    let path = ca_file ?? usual
+    if ca_file.is_none() && !(std.sys.Fs.exists(usual) ?? false) { return tls.TrustStore.system()? }
     let pem = std.sys.Fs.read(path) catch { fault => fail tls.Error.Io { fault } }
     tls.TrustStore.from_pem(pem.view_of())?
 }
@@ -50,10 +54,11 @@ priv fn prompt_of(args: Args) -> str needs { std.sys.Stdio } fails { Stop } {
 }
 
 priv fn run(args: Args) -> u8
-    needs { std.sys.Host, http.HostLookup, tls.Tls, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, Pipes }
+    needs { std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, Pipes }
     fails { Stop, SessionError, std.sys.IoError }
 {
     if args.prompt.is_none() && is_agents_command(args.message) { return run_agents(args.message, std.sys.Fs.resolve(".")?)? }
+    if args.prompt.is_none() && is_update_command(args.message) { return update()? }
     let settings = load_settings()?
     let works = args.prompt.is_none() && is_work_command(args.message)
     if works && on_windows() { fail Stop { why: "liner-code work runs on Mac and Linux only. On Windows, install Liner inside WSL and start the work there" } }
@@ -76,6 +81,7 @@ priv fn run(args: Args) -> u8
     if args.fusion.is_some() && args.agent_model.is_some() { fail Stop { why: "--fusion names the model of the agents already, so leave out --agent-model" } }
     if args.fusion_effort.is_some() && args.fusion.is_none() && settings.fusion.is_empty() { fail Stop { why: "--fusion-effort goes with --fusion" } }
     let for_app = args.message.len() == 1 && args.message[0] == "acp" && args.prompt.is_none()
+    if args.plan && (works || for_app) { fail Stop { why: "--plan is for the chat and for --prompt" } }
     if args.chat && !for_app { fail Stop { why: "--chat goes with acp: liner-code acp --chat" } }
     if for_app { return serve(args, settings, limits, folder, move roots)? }
     let sessions = session_folder(folder)
@@ -113,21 +119,34 @@ priv fn run(args: Args) -> u8
     let rule = if args.allow_commands { Rule.Allow } else if !chat { Rule.Refuse } else if settings.ask { Rule.Ask } else { Rule.Allow }
     let swarm = Swarm.open(move start, endpoint, limits, rule, folder, move roots)?
     defer swarm.close()
+    swarm.guard.sites = settings.sites.clone()
     if saved.is_some() {
         if args.model is .Some(model) { if model != swarm.lead_model() { swarm.set_lead_model(model) } }
         if args.effort is .Some(effort) { if effort != swarm.effort() { swarm.set_effort(effort) } }
     }
+    swarm.can_undo = true
+    swarm.guard.plan = args.plan
     if choice.sidekick.is_some() { swarm.fuse(choice.sidekick, agents_at) }
+    let servers: Result<Vec<KnownServer>, Stop> = try load_servers(folder)
+    match servers {
+        .Ok(known) => swarm.use_servers(known),
+        .Err(e) => swarm.tell(Note.Trouble { text: e.why }),
+    }
     if !chat {
+        prompt = expand(extras, prompt, folder)
         swarm.guard.attended = false
         let (pictures, news) = shown_to(folder, prompt, swarm.sight(LEAD), swarm.lead_model())
         for line in news { std.sys.Stdio.eprintln(line) }
         if !fits(provider, pictures) { fail Stop { why: "the images are too many or too large for one message to ${provider.name}" } }
-        swarm.say_with(prompt, pictures)
+        swarm.say_with(with_plan_note(prompt, args.plan, swarm.agents[0].said), pictures)
         return run_once(mut swarm, settings)?
     }
     let app = App.new(settings, extras)
-    if saved is .Some(old) { app.replay(old) }
+    if saved is .Some(old) {
+        app.replay(old)
+        // A plan that nobody agreed to still holds.
+        if was_planning(old.said) { swarm.guard.plan = true }
+    }
     if !args.message.is_empty() { app.send(mut swarm, std.text.join(args.message, " ")) }
     let status = run_app(mut swarm, mut app)?
     if !swarm.session.is_empty() { let _ = try std.sys.Stdio.write_out("Continue with: liner-code --resume ${swarm.session.id}\n") }
@@ -144,7 +163,7 @@ priv fn sidekick_of(args: Args, settings: Settings, provider: Provider) -> Optio
 /// Works for another app. What the command line chooses counts as saved, but a saved Fusion does not count here: the app
 /// has its own way to pair two models.
 priv fn serve(args: Args, settings: Settings, limits: Limits, folder: str, move roots: tls.TrustStore) -> u8
-    needs { std.sys.Host, http.HostLookup, tls.Tls, std.os.Libc, Pipes } fails { Stop, SessionError, std.sys.IoError }
+    needs { std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls, std.os.Libc, Pipes } fails { Stop, SessionError, std.sys.IoError }
 {
     let used = settings.clone()
     let provider = if args.provider is .Some(name) { provider_named(settings, name)? } else { usual_provider(settings)? }
@@ -166,6 +185,7 @@ priv fn serve(args: Args, settings: Settings, limits: Limits, folder: str, move 
     let swarm = Swarm.open(move start, unconnected(provider), limits, if args.allow_commands { Rule.Allow } else { Rule.Each }, folder, move roots)?
     defer swarm.close()
     swarm.talks_only = args.chat
+    swarm.guard.sites = settings.sites.clone()
     if args.fusion is .Some(wanted) {
         if args.chat { fail Stop { why: "--chat starts no agents, so it can't use --fusion" } }
         let sidekick = sidekick_from(settings, provider, wanted, args.fusion_effort.clone() ?? "")?
@@ -175,7 +195,7 @@ priv fn serve(args: Args, settings: Settings, limits: Limits, folder: str, move 
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, Pipes } {
+    provide { http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, Pipes, std.sys.Threads.Live } {
         let args: Args = try { cli.try_parse_env_as<Args>("liner-code", "")? } catch { u => return cli.report(u) }
         if args.version {
             let _ = try std.sys.Stdio.write_out("Liner Code Cli $VERSION\n")

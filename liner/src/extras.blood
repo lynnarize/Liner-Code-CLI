@@ -8,7 +8,7 @@ pub struct Skill {
     pub path: str,
 }
 
-/// A saved prompt, used as `/name words`.
+/// A saved prompt, used as `/name words`. One without a path comes with Liner.
 pub struct Template {
     pub name: str,
     pub description: str,
@@ -48,8 +48,37 @@ pub fn load_extras(folder: str) -> Extras needs { std.sys.Env, std.sys.Fs } {
             if !out.templates.any({ t => t.name == name }) { out.templates.push(Template { name, description: header_of(text, "description") ?? first, path }) }
         }
     }
+    if !out.templates.any({ t => t.name == "init" }) { out.templates.push(Template { name: "init", description: "write an AGENTS.md, which tells agents about this project", path: "" }) }
     out
 }
+
+/// What a saved prompt says, for work in `folder`.
+pub fn template_text(t: Template, folder: str) -> Option<str> needs { std.sys.Fs } {
+    if t.path.is_empty() { return .Some(init_prompt(folder)) }
+    let found: Option<str> = try std.sys.Fs.read_text(t.path)
+    found
+}
+
+/// Asks for the file that `instructions` gives to every later conversation. That reads a `CLAUDE.md` only where there is no
+/// `AGENTS.md`, so a new one next to it would hide what it says.
+pub fn init_prompt(folder: str) -> str needs { std.sys.Fs } {
+    let has_agents = std.sys.Fs.exists(joined(folder, "AGENTS.md")) ?? false
+    let has_claude = std.sys.Fs.exists(joined(folder, "CLAUDE.md")) ?? false
+    let task = if has_agents || has_claude { "Improve" } else { "Write" }
+    let file = if has_claude && !has_agents { "CLAUDE.md" } else { "AGENTS.md" }
+    INIT.replace("TASK", task).replace("FILE", file)
+}
+
+priv const INIT: str = "TASK FILE in this folder. Every agent that works on this project reads it first, so it must be short and right.
+
+Look at the project before you write: its README, its build files and CI, its tests, and enough of the code to see how it is put together. Then put in, as far as it applies:
+
+- what the project is, in a sentence or two
+- the commands to build it, run it, lint it and test it, and to run a single test
+- how the code is laid out, where that takes more than one file to see
+- rules of this project that an agent would get wrong without being told
+
+Take every command from a file of the project, and say so if you could not find one. Leave out what any programmer knows, lists of files, and anything you only suppose. Keep what an existing FILE says unless it is wrong, and stay under 60 lines. Change no other file. At the end, tell me in a few lines what is in it."
 
 priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
@@ -124,7 +153,8 @@ pub fn fill(template: str, words: str) -> str {
 priv const SKILL_NOTE: str = "Use this skill."
 
 /// How the chat shows a message: a skill by its command, and all else as it is.
-pub fn short_form(text: str) -> str {
+pub fn short_form(full: str) -> str {
+    let text = without_plan_note(full)
     if !text.starts_with(SKILL_NOTE) { return text.clone() }
     let from = text.find("<skill name=\"") catch { NotFound { .. } => return text.clone() }
     let to = text.find_from("\">", from) catch { NotFound { .. } => return text.clone() }

@@ -67,18 +67,18 @@ const service = createServer(async (req, res) => {
 	}
 	res.writeHead(200, { "content-type": "text/event-stream" });
 	const send = (data) => res.write(`event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`);
-	const look = words === "look yourself";
+	const call = { "look yourself": ["read", { path: "my shot.png" }], "write it": ["write", { path: "made.txt", content: "made" }] }[words];
 	const text = words.startsWith("This conversation is getting too long") ? "NOTES" : `SAW ${images.length} after ${messages.length}`;
 	send({ type: "message_start", message: { usage: { input_tokens: 10, output_tokens: 1 } } });
-	if (look) {
-		send({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "t1", name: "read", input: {} } });
-		send({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"path":"my shot.png"}' } });
+	if (call) {
+		send({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "t1", name: call[0], input: {} } });
+		send({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(call[1]) } });
 	} else {
 		send({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
 		send({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
 	}
 	send({ type: "content_block_stop", index: 0 });
-	send({ type: "message_delta", delta: { stop_reason: look ? "tool_use" : "end_turn" }, usage: { output_tokens: 7 } });
+	send({ type: "message_delta", delta: { stop_reason: call ? "tool_use" : "end_turn" }, usage: { output_tokens: 7 } });
 	send({ type: "message_stop" });
 	res.end();
 }).listen(0, "127.0.0.1");
@@ -194,6 +194,29 @@ try {
 	await see("the first conversation again", "SAW 0 after 11");
 	await say("/fork nine");
 	await see("a number that is none", "say which of your messages, from 1 to 5");
+
+	// A copy together with `/undo` and plan mode.
+	const made = join(folder, "made.txt");
+	await say("write it");
+	await see("a file is written", "SAW 3 after 15");
+	expect(existsSync(made), "it is there");
+	await say("/fork 7");
+	await see("a copy of all of it", "You are in a copy now");
+	await say("/undo");
+	await see("undo in the copy", "made.txt");
+	expect(!existsSync(made), "it takes back what was written before the copy");
+	await say("/plan");
+	await see("plan mode", "Say what to plan");
+	press("C-v");
+	await see("an image to plan with", (text) => typed(text)?.startsWith("[image pasted-"));
+	await say("what to change");
+	await see("its reply", (text) => text.includes("what to change") && /SAW [1-9]\d* after/.test(text.slice(text.lastIndexOf("what to change"))));
+	expect(last().right && last().words.includes("what to change") && last().words.includes("<plan-mode>on"), "the model gets the image and hears of plan mode");
+	await say("/fork 7");
+	await see("the message alone comes back", (text) => /^\[image pasted-\w{6}\] what to change$/.test(typed(text) ?? ""));
+	press("C-c");
+	await say("/plan off");
+	await sleep(300);
 
 	// A long chat with large images, at their most.
 	await say("/new");

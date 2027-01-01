@@ -52,6 +52,8 @@ jobs:
         run: ./package.sh
       - name: The installer
         run: ./bench/install.sh
+      - name: An update
+        run: node bench/update.mjs
       # The benchmark needs OpenSSL 3 for its certificates, and macOS comes with LibreSSL.
       - name: Install tools for the benchmark
         if: runner.os == 'macOS'
@@ -62,12 +64,16 @@ jobs:
         run: TLS=1 PROVIDER=fireworks node bench/run.mjs 100 4
       - name: Trying to break it
         run: node bench/break.mjs
+      - name: The web, a proxy and servers with tools
+        run: node bench/web.mjs
       - name: Working on its own
         run: node bench/work.mjs
       - name: Fusion
         run: node bench/fusion.mjs
       - name: The chat
         run: node bench/chat.mjs 20
+      - name: Undo and plan mode
+        run: node bench/plan.mjs
       - name: Another app
         run: node bench/acp.mjs 20
       - name: Images and copies
@@ -129,12 +135,20 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 8
         run: node bench/break.mjs
+      - name: The web, a proxy and servers with tools
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        run: node bench/web.mjs
       - name: The installer, in Windows PowerShell and in PowerShell 7
         if: ${{ !cancelled() }}
         timeout-minutes: 4
         run: |
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File bench/install.ps1
           pwsh -NoProfile -File bench/install.ps1
+      - name: An update
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        run: node bench/update.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:

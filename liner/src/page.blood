@@ -1,0 +1,337 @@
+/// Web pages as text that a model can read: headings, lists, tables, code and links stay, and what only matters in a
+/// browser goes.
+namespace liner
+
+/// Elements whose text is not for reading.
+priv const HIDDEN: [str; 10] = ["title", "script", "style", "noscript", "svg", "template", "iframe", "select", "textarea", "canvas"]
+/// Elements around the text of a page.
+priv const AROUND: [str; 4] = ["nav", "footer", "button", "dialog"]
+/// Elements that stand on lines of their own.
+priv const BLOCKS: [str; 30] = [
+    "p", "div", "section", "article", "main", "header", "footer", "aside", "nav", "table", "thead", "tbody", "tr", "ul", "ol", "dl", "dt", "dd", "figure",
+    "figcaption", "blockquote", "form", "fieldset", "address", "details", "summary", "hr", "option", "legend", "center",
+]
+/// A page with less text than this was probably not understood.
+priv const LITTLE: u64 = 200
+
+pub struct Page {
+    pub title: str,
+    pub text: str,
+}
+
+/// `base` is the address of the page, which its links start from.
+pub fn read_page(source: str, base: str) -> Page {
+    let whole = Reader { base: base.clone() }
+    for name in ["main", "article"] {
+        let .Some(part) = element_in(source, name) else { continue }
+        let reader = Reader { base: base.clone() }
+        reader.read(part, true)
+        let text = reader.finish()
+        if text.len() >= LITTLE { return Page { title: page_title(source), text } }
+    }
+    whole.read(source, true)
+    let text = whole.finish()
+    if text.len() < LITTLE {
+        // A menu that is never closed would hide everything after it.
+        let all = Reader { base: base.clone() }
+        all.read(source, false)
+        let more = all.finish()
+        if more.len() > text.len() { text = more }
+    }
+    Page { title: page_title(source), text }
+}
+
+priv fn page_title(source: str) -> str {
+    let low = std.text.ascii_lower_str(source[0..source.floor_char_boundary(std.num.min(source.len(), 100_000))].clone())
+    let .Some(at) = tag_at(low, "title", 0) else { return "" }
+    let from = (low.find_from(">", at) ?? return "") + 1
+    let to = low.find_from("</title", from) ?? return ""
+    one_line(html.decode_entities(source[from..to].clone()))
+}
+
+/// Where the next opening tag `name` begins. `low` is in lower case.
+priv fn tag_at(low: str, name: str, from: u64) -> Option<u64> {
+    let at = from
+    loop {
+        at = low.find_from("<$name", at) ?? return .None
+        let after = at + name.len() + 1
+        if after < low.len() && is_name_end(low.byte(after)) { return .Some(at) }
+        at = after
+    }
+}
+
+/// From the first tag `name` to the last one that closes it.
+priv fn element_in(source: str, name: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(source)
+    let .Some(from) = tag_at(low, name, 0) else { return .None }
+    let to = from
+    loop {
+        let next = low.find_from("</$name", to + 1) ?? break
+        to = next
+    }
+    if to == from { .None } else { .Some(source[from..to].clone()) }
+}
+
+priv fn is_one_of(name: str, names: [str]) -> bool {
+    for other in names { if other == name { return true } }
+    false
+}
+
+priv fn is_name_end(b: u8) -> bool { b == '>' || b == '/' || b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+priv struct Reader {
+    base: str,
+    out: str = "",
+    /// Line breaks that come before the next text, or else whether a space does.
+    breaks: u64 = 0,
+    space: bool = false,
+    /// A `- ` or `# ` was just written, so its text has to follow on the same line.
+    marked: bool = false,
+    /// Whether spaces and line breaks count.
+    exact: u64 = 0,
+    /// Where the link that is open goes, its words, and whether a space comes before it.
+    link: str = "",
+    words: str = "",
+    link_space: bool = false,
+    /// The element that is being left out, and how deep.
+    skipped: str = "",
+    depth: u64 = 0,
+}
+
+priv fn Reader.read(mut r: Reader, source: str, only_text: bool) {
+    let at: u64 = 0
+    while at < source.len() {
+        let open = source.find_from("<", at) ?? source.len()
+        if open > at { r.add(source[at..open]) }
+        if open >= source.len() { return }
+        if source[open..source.len()].starts_with("<!--") {
+            at = (source.find_from("-->", open + 4) ?? return) + 3
+            continue
+        }
+        let after = open + 1
+        let closes = after < source.len() && source.byte(after) == '/'
+        if closes { after += 1 }
+        let letter = after < source.len() && is_letter(source.byte(after))
+        if !letter {
+            if !closes && !(after < source.len() && (source.byte(after) == '!' || source.byte(after) == '?')) {
+                // A sign of its own, as in "a < b".
+                r.add("<")
+                at = open + 1
+                continue
+            }
+            at = (source.find_from(">", open) ?? return) + 1
+            continue
+        }
+        let end = tag_end(source, after)
+        let name_to = after
+        while name_to < end && !is_name_end(source.byte(name_to)) { name_to += 1 }
+        let name = std.text.ascii_lower_str(source[after..name_to].clone())
+        at = std.num.min(end + 1, source.len())
+        if !closes && is_one_of(name, HIDDEN[..]) {
+            if source.byte(end - 1) == '/' && name == "svg" { continue }
+            at = end_of_hidden(source, name, at)
+            continue
+        }
+        if !r.skipped.is_empty() {
+            if name == r.skipped { if closes { r.depth -= 1 } else { r.depth += 1 } }
+            if r.depth == 0 { r.skipped = "" }
+            continue
+        }
+        if only_text && !closes && is_one_of(name, AROUND[..]) {
+            r.skipped = name
+            r.depth = 1
+            continue
+        }
+        r.tag(name, closes, if name == "a" && !closes { attribute(source[name_to..std.num.min(end, source.len())].clone(), "href") } else { "" })
+    }
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// Where the tag ends whose name begins at `from`. A `>` in quotes does not count.
+priv fn tag_end(source: str, from: u64) -> u64 {
+    let quote: u8 = 0
+    for at in from..source.len() {
+        let b = source.byte(at)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '>' { return at } else if (b == '"' || b == '\'') && source.byte(at - 1) == '=' { quote = b }
+    }
+    source.len()
+}
+
+priv fn end_of_hidden(source: str, name: str, from: u64) -> u64 {
+    let at = from
+    loop {
+        at = source.find_from("</", at) ?? return source.len()
+        let to = at + 2 + name.len()
+        if to <= source.len() && source.is_char_boundary(to) && source[at + 2..to].eq_ignore_ascii_case(name) {
+            return std.num.min((source.find_from(">", to) ?? source.len()) + 1, source.len())
+        }
+        at += 2
+    }
+}
+
+/// The value of an attribute in the rest of a tag.
+priv fn attribute(tag: str, name: str) -> str {
+    let low = std.text.ascii_lower_str(tag)
+    let at = low.find("$name=") ?? return ""
+    while at > 0 && !is_name_end(low.byte(at - 1)) { at = low.find_from("$name=", at + 1) ?? return "" }
+    let from = at + name.len() + 1
+    if from >= tag.len() { return "" }
+    let quote = tag.byte(from)
+    let value = if quote == '"' || quote == '\'' {
+        let to = from + 1
+        while to < tag.len() && tag.byte(to) != quote { to += 1 }
+        tag[from + 1..to].clone()
+    } else {
+        let to = from
+        while to < tag.len() && !(tag.byte(to) == ' ' || tag.byte(to) == '\n' || tag.byte(to) == '\t') { to += 1 }
+        tag[from..to].clone()
+    }
+    html.decode_entities_in(value, .Attribute).trim().clone()
+}
+
+priv fn Reader.tag(mut r: Reader, name: str, closes: bool, href: str) {
+    match name {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            r.lines(2)
+            if !closes { r.mark("${"#".repeat((name.byte(1) - '0').to_u64())} ") }
+        },
+        "br" => r.lines(std.num.min(r.breaks + 1, 2)),
+        "li" => if !closes {
+            r.marked = false
+            r.lines(1)
+            r.mark("- ")
+        },
+        "td" | "th" => if closes {
+            r.put(" |")
+            r.space = true
+        },
+        "pre" => if closes {
+            if r.exact > 0 { r.exact -= 1 }
+            if r.exact == 0 { r.end_exact() }
+        } else {
+            if r.exact == 0 {
+                r.close_link()
+                r.marked = false
+                r.lines(1)
+                r.put("```\n")
+            }
+            r.exact += 1
+        },
+        "code" | "kbd" => if r.exact == 0 { r.put("`") },
+        "a" => {
+            r.close_link()
+            if closes || r.exact > 0 || href.is_empty() || href.starts_with("#") || std.text.ascii_lower_str(href).starts_with("javascript:") { return }
+            r.link = joined_url(r.base, href)
+            r.link_space = r.space
+            r.space = false
+        },
+        _ => if is_one_of(name, BLOCKS[..]) { r.lines(if name == "p" || name == "table" || name == "ul" || name == "ol" || name == "blockquote" { 2 } else { 1 }) },
+    }
+}
+
+/// The next text begins `n` lines further down.
+priv fn Reader.lines(mut r: Reader, n: u64) {
+    if r.exact > 0 { return }
+    if !r.link.is_empty() {
+        r.space = true
+        return
+    }
+    if !r.marked { r.breaks = std.num.max(r.breaks, n) }
+}
+
+priv fn Reader.mark(mut r: Reader, sign: str) {
+    if !r.link.is_empty() || r.exact > 0 { return }
+    r.put(sign)
+    r.marked = true
+}
+
+priv fn Reader.put(mut r: Reader, text: str) {
+    if !r.link.is_empty() {
+        if r.space { if r.words.is_empty() { r.link_space = true } else { r.words.push(" ") } }
+        r.space = false
+        r.words.push(text)
+        return
+    }
+    if !r.out.is_empty() && !r.marked { if r.breaks > 0 { r.out.push("\n".repeat(r.breaks)) } else if r.space { r.out.push(" ") } }
+    r.breaks = 0
+    r.space = false
+    r.marked = false
+    r.out.push(text)
+}
+
+priv fn Reader.close_link(mut r: Reader) {
+    if r.link.is_empty() { return }
+    let url = r.link.clone()
+    let words = r.words.clone()
+    let after = r.space
+    r.link = ""
+    r.words = ""
+    r.space = r.link_space
+    if words.is_empty() {
+        r.space = r.link_space || after
+        return
+    }
+    r.put("[$words]($url)")
+    r.space = after
+}
+
+priv fn Reader.end_exact(mut r: Reader) {
+    r.out.push(if r.out.ends_with("\n") { "```" } else { "\n```" })
+    r.breaks = 1
+}
+
+priv fn Reader.add(mut r: Reader, piece: str) {
+    if !r.skipped.is_empty() { return }
+    let text = if piece.contains("&") { html.decode_entities(piece) } else { piece.clone() }
+    if r.exact > 0 {
+        r.out.push(text)
+        return
+    }
+    let from: u64 = 0
+    for at in 0..text.len() {
+        let b = text.byte(at)
+        if !(b == ' ' || b == '\n' || b == '\t' || b == '\r') { continue }
+        if at > from { r.put(text[from..at]) }
+        r.space = true
+        from = at + 1
+    }
+    if from < text.len() { r.put(text[from..text.len()]) }
+}
+
+priv fn Reader.finish(mut r: Reader) -> str {
+    r.close_link()
+    if r.exact > 0 { r.end_exact() }
+    r.out.trim().clone()
+}
+
+/// Where `href` leads to from the page at `base`.
+pub fn joined_url(base: str, href: str) -> str {
+    let colon = href.find(":") ?? 0
+    if colon > 0 && !href[0..colon].contains("/") && !href[0..colon].contains("?") && !href[0..colon].contains("#") { return href.clone() }
+    let scheme = (base.find("://") ?? return href.clone()) + 3
+    if href.starts_with("//") { return "${base[0..scheme - 2]}$href" }
+    let bare = base[0..base.find("#") ?? base.len()].clone()
+    if href.starts_with("#") { return "$bare$href" }
+    bare = bare[0..bare.find("?") ?? bare.len()].clone()
+    if href.starts_with("?") { return "$bare$href" }
+    let root = bare[0..bare.find_from("/", scheme) ?? bare.len()].clone()
+    let path = if href.starts_with("/") { href.clone() } else {
+        let folders = bare[root.len()..bare.len()].clone().split("/")
+        "${std.text.join(folders.slice(0, std.num.max(folders.len(), 1) - 1), "/")}/$href"
+    }
+    let tail = path.find("?") ?? path.find("#") ?? path.len()
+    let kept: Vec<str> = []
+    let names = path[0..tail].clone().split("/")
+    for i in 0..names.len() {
+        if names[i] == ".." {
+            if kept.len() > 1 { let _ = try kept.pop() }
+            if i + 1 == names.len() { kept.push("") }
+        } else if names[i] == "." {
+            if i + 1 == names.len() { kept.push("") }
+        } else { kept.push(names[i].clone()) }
+    }
+    "$root${std.text.join(kept, "/")}${path[tail..path.len()]}"
+}

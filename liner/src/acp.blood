@@ -78,7 +78,7 @@ priv struct Acp {
 }
 
 /// Works for the app until it closes standard input.
-pub fn run_acp(mut s: Swarm, settings: Settings) -> u8 needs { std.sys.Host, http.HostLookup, tls.Tls, std.os.Libc, Pipes } fails { std.sys.IoError } {
+pub fn run_acp(mut s: Swarm, settings: Settings) -> u8 needs { std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls, std.os.Libc, Pipes } fails { std.sys.IoError } {
     let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
     defer { let _ = try signals.close() }
     let a = Acp { settings: settings.clone() }
@@ -439,17 +439,17 @@ priv fn Acp.begin(mut a: Acp, mut s: Swarm) needs { std.sys.Host, http.HostLooku
     }
     // The conversation keeps them, for a model that the person may choose later.
     if !pictures.is_empty() && s.sight(LEAD) == Sight.Blind { a.say("(${short_name(s.lead_model())} can't see images, so it only gets your words. Choose another model to have it look at them.)\n\n") }
-    s.say_with(expand(a.extras, text), pictures)
+    s.say_with(expand(a.extras, text, s.folder), pictures)
 }
 
 /// The message that `/name words` stands for, or `text` itself.
-priv fn expand(extras: Extras, text: str) -> str needs { std.sys.Fs } {
+pub fn expand(extras: Extras, text: str, folder: str) -> str needs { std.sys.Fs } {
     if !text.starts_with("/") { return text.clone() }
     let space = text.find(" ") ?? text.len()
     let name = text[0..space].clone()
     let words = text[space..text.len()].trim().clone()
     for k in extras.skills { if name == "/skill:${k.name}" { return skill_message(k, std.sys.Fs.read_text(k.path) ?? k.description, words) } }
-    for t in extras.templates { if name == "/${t.name}" { return fill(std.sys.Fs.read_text(t.path) ?? "", words) } }
+    for t in extras.templates { if name == "/${t.name}" { return fill(template_text(t, folder) ?? "", words) } }
     text.clone()
 }
 
@@ -513,6 +513,10 @@ priv fn Acp.show(mut a: Acp, s: Swarm, note: Note) needs { std.sys.Stdio } {
         Note.Text { text } => a.say(text),
         Note.Call { at, tool, .. } => {
             a.message = ""
+            if tool is Tool.Todo { items } {
+                a.update("plan", "\"entries\":${todo_json(items)}")
+                return
+            }
             // Each started agent has a row of its own.
             if tool is Tool.StartAgents { .. } || tool is Tool.WaitAgents { .. } || tool is Tool.StopAgents { .. } || tool is Tool.Subagent { .. } { return }
             // A bot's app stops at a call that it doesn't know, and this one is not run.
@@ -551,6 +555,8 @@ pub fn step_name(tool: Tool) -> (str, str, str) {
         Tool.Read { path, .. } => ("Read $path", "read", path.clone()),
         Tool.Search { pattern, glob, .. } => (if pattern.is_empty() { "Find $glob" } else { "Search for $pattern" }, "search", ""),
         Tool.Remote { tool: remote, .. } => (remote.spec.name.clone(), "other", ""),
+        Tool.Fetch { url, .. } => ("Read $url", "fetch", ""),
+        Tool.Find { query } => ("Search for $query", "search", ""),
         _ => (headline(tool), "other", ""),
     }
 }
@@ -582,6 +588,8 @@ pub fn call_fields(folder: str, tool: Tool, who: str) -> str {
         Tool.Read { path, .. } => "\"title\":${quoted("Read $path")},\"kind\":\"read\",${place(folder, path)},\"rawInput\":{\"path\":${quoted(path)}}",
         Tool.Search { path, .. } => "\"title\":${quoted(headline(tool))},\"kind\":\"search\",${place(folder, path)}",
         Tool.Remote { tool: remote, input } => "${name_field(tool)}\"title\":${quoted(remote.spec.name)},\"kind\":\"other\",\"rawInput\":$input",
+        Tool.Fetch { url, .. } => "\"title\":${quoted("Read $url")},\"kind\":\"fetch\",\"rawInput\":{\"url\":${quoted(url)}}",
+        Tool.Find { query } => "\"title\":${quoted("Search for $query")},\"kind\":\"search\",\"rawInput\":{\"query\":${quoted(query)}}",
         _ => "\"title\":${quoted(headline(tool))},\"kind\":\"other\"",
     }
 }
@@ -613,6 +621,7 @@ pub fn topics(tool: Tool) -> Vec<str> {
         },
         Tool.Write { .. } | Tool.Edit { .. } => [" change"],
         Tool.Remote { tool: remote, .. } => [" ${remote.spec.name}"],
+        Tool.Fetch { url, .. } => [" ${site_of(url)}"],
         _ => [" read"],
     }
 }

@@ -272,7 +272,7 @@ pub fn saved_from(text: str, session: Session) -> Saved fails { SessionError } {
             }
             if agent == 0 && root.str_or("type", "")? == "message" {
                 let message = std.bytes.to_str(root.field("message")?.raw()?) ?? ""
-                for part in parts_in(message)? { if part is Part.User { text } { if !text.starts_with(OWN_COMMAND) { said.push(text.clone()) } } }
+                for part in parts_in(message)? { if part is Part.User { text } { if !is_note(text) { said.push(text.clone()) } } }
                 messages.push(message.clone())
                 shown.push(message)
             }

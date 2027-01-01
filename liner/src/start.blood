@@ -22,6 +22,17 @@ pub fn connect(provider: Provider) -> Endpoint needs { http.HostLookup, std.sys.
         out.trouble = "there is no API key for ${provider.name}"
         return out
     }
+    if !local {
+        match (try proxy_for(url.host, url.port)) {
+            .Ok(proxy) => out.proxy = proxy,
+            .Err(e) => out.trouble = e.why,
+        }
+        // The proxy looks the name up. Here it may not be known.
+        if out.proxy.is_some() || !out.trouble.is_empty() {
+            out.config = out.config.with_allow_private_ips(true)
+            return out
+        }
+    }
     match (try http.HostLookup.resolve(url.host)) {
         .Ok(addrs) => out.addrs = addrs,
         .Err(_) => out.trouble = "could not find ${url.host}; is this computer online?",

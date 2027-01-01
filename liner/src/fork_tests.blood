@@ -15,6 +15,9 @@ const SESSION: str = r#"{"type":"session","version":1,"id":"old","provider":"ant
 
 test "a copy has what was said before a message, and says where it came from" {
     assert turns_in(SESSION.lines()).map { t => t.text.clone() } == ["one", "two"]
+    // What `/undo` tells the model is not a message of the person.
+    let undone = "{\"type\":\"message\",\"agent\":0,\"message\":${user_message("$FILES_MOVED /undo.")}}"
+    assert turns_in("$SESSION$undone".lines()).len() == 2
     let text = forked(SESSION, "old", "new", 1)?
     let saved = saved_from(text, Session { id: "new", path: "/x/new.jsonl" })?
     assert saved.said == ["one"] && saved.messages.len() == 5 && saved.setup.model == "m2"

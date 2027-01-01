@@ -40,3 +40,18 @@ test "settings can add a service" {
     let chat = settings_from("{\"providers\": {\"a\": {\"url\": \"https://a.example/v1\", \"models\": [\"m\"], \"format\": \"chat\", \"max_tokens\": 9000}}}")?.own[0]
     assert chat.format == Format.Chat && chat.bearer && chat.max_tokens == 9000 && request_url(chat) == "https://a.example/v1/chat/completions"
 }
+
+@target(os: "linux", os: "macos")
+test "/init improves the file that is read already" {
+    provide { std.sys.Host } {
+        let folder = "/tmp/liner-init-${std.sys.Clock.now()}"
+        assert (try std.sys.Fs.make_dir_all(folder)) is .Ok(_)
+        assert init_prompt(folder).starts_with("Write AGENTS.md in") && !init_prompt(folder).contains("FILE")
+        assert (try std.sys.write_text("$folder/CLAUDE.md", "x")) is .Ok(_)
+        assert init_prompt(folder).starts_with("Improve CLAUDE.md in")
+        assert (try std.sys.write_text("$folder/AGENTS.md", "x")) is .Ok(_)
+        assert init_prompt(folder).starts_with("Improve AGENTS.md in")
+        assert load_extras(folder).templates.any({ t => t.name == "init" })
+        let _ = try std.sys.Fs.remove_tree(folder)
+    }
+}

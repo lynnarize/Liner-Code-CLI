@@ -1,0 +1,182 @@
+/// The servers with tools that the chat can use: the person's own, in `~/.liner-code-cli/settings.json`, and those that
+/// a project names in `.mcp.json`. A project comes from anywhere, so its servers start only once the person has allowed
+/// them as they are.
+namespace liner
+
+pub const PROJECT_SERVERS: str = ".mcp.json"
+
+pub struct KnownServer {
+    pub spec: ServerSpec,
+    /// What the file says about it.
+    pub definition: str,
+    pub from_project: bool,
+    /// Whether it should run.
+    pub on: bool,
+    /// Why it can't, or empty.
+    pub trouble: str = "",
+}
+
+priv fn allowed_path() -> str needs { std.sys.Env } { joined(home_folder(), "allowed-servers.json") }
+
+/// Every server that the person or the project in `folder` names. The person's own come first, and win.
+pub fn load_servers(folder: str) -> Vec<KnownServer> needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let mine = text_or(settings_path(), "{}")?
+    let out = servers_from(mine, false) catch { std.json.Bad { .. } => fail Stop { why: "mcpServers in ${settings_path()} is not valid" } }
+    let path = joined(folder, PROJECT_SERVERS)
+    let named = text_or(path, "{}")?
+    let theirs = servers_from(named, true) catch { std.json.Bad { .. } => fail Stop { why: "$path is not valid, so its servers were left out" } }
+    let allowed = text_or(allowed_path(), "{}")?
+    for s in theirs {
+        if out.any({ other => other.spec.name == s.spec.name }) { continue }
+        let known = s.clone()
+        known.on = (try { std.json.Cursor.new(allowed).str_or(place_of(folder, s.spec.name), "")? } catch { std.json.Bad { .. } => "" }) == "$folder\n${s.definition}"
+        out.push(known)
+    }
+    out
+}
+
+priv fn place_of(folder: str, name: str) -> str { plain_id("$folder $name") }
+
+/// The servers in a file with `mcpServers`, as other agents have it too.
+pub fn servers_from(text: str, from_project: bool) -> Vec<KnownServer> needs { std.sys.Env } fails { std.json.Bad } {
+    let _ = std.json.Value.parse(text)?
+    let out: Vec<KnownServer> = []
+    let .Some(found) = std.json.Cursor.new(text).opt_field("mcpServers")? else { return out }
+    let all = found
+    while all.next_field()? is .Some(field) {
+        let d = field.value
+        let name = std.bytes.to_str(field.key_raw) ?? ""
+        let blank: Vec<str> = []
+        let args: Vec<str> = []
+        if d.opt_field("args")? is .Some(listed) {
+            let each = listed
+            while each.next_elem()? is .Some(arg) { args.push(filled(arg.as_str()?, mut blank)) }
+        }
+        let url = filled(d.str_or("url", "")?, mut blank)
+        let spec = ServerSpec {
+            name, command: filled(d.str_or("command", "")?, mut blank), args, env: pairs_in(d, "env", mut blank)?,
+            // Only the person can trust a server.
+            trusted: !from_project && d.bool_or("trusted", false)?, replaced: "", url: url.clone(), headers: pairs_in(d, "headers", mut blank)?,
+        }
+        let kind = d.str_or("type", if url.is_empty() { "stdio" } else { "http" })?
+        let trouble = if !blank.is_empty() { "it needs ${std.text.join(blank, " and ")} in the environment" } else if kind == "stdio" { if spec.command.is_empty() { "it has no command" } else { "" } } else if kind == "http" || kind == "streamable-http" { trouble_with_url(url) } else { "Liner can't use servers of type $kind, only stdio and http" }
+        if kind == "stdio" { spec.url = "" } else { spec.command = "" }
+        out.push(KnownServer { spec, definition: std.bytes.to_str(d.raw()?) ?? "", from_project, on: !from_project && !d.bool_or("off", false)?, trouble })
+    }
+    out
+}
+
+priv fn trouble_with_url(url: str) -> str {
+    let to = http.parse_url(url) catch { http.BadUrl { .. } => return "its url is not a web address" }
+    if url.starts_with("https://") || to.host == "localhost" || to.host == "127.0.0.1" { "" } else { "its url has to begin with https://, since anyone on the way could read and change what goes over http://" }
+}
+
+priv fn pairs_in(d: std.json.Cursor, name: str, mut blank: Vec<str>) -> Vec<(str, str)> needs { std.sys.Env } fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let .Some(found) = d.opt_field(name)? else { return out }
+    let all = found
+    while all.next_field()? is .Some(field) { out.push((std.bytes.to_str(field.key_raw) ?? "", filled(field.value.as_str()?, mut blank))) }
+    out
+}
+
+/// `text` with `${NAME}` and `${NAME:-usual}` replaced by what the environment has. Names that it lacks go to `blank`.
+pub fn filled(text: str, mut blank: Vec<str>) -> str needs { std.sys.Env } {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let from = text.find_from("$${", at) ?? break
+        let to = text.find_from("}", from) ?? break
+        out.push(text[at..from])
+        let inner = text[from + 2..to].clone()
+        let cut = inner.find(":-") ?? inner.len()
+        let name = inner[0..cut].clone()
+        let value = std.sys.Env.var(name) ?? ""
+        if value.is_empty() && cut < inner.len() { value = inner[cut + 2..inner.len()].clone() }
+        if value.is_empty() && cut == inner.len() && !blank.contains(name) { blank.push(name) }
+        out.push(value)
+        at = to + 1
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// Remembers that the person allows a project's server as it is now, or no longer.
+pub fn allow_server(folder: str, server: KnownServer, allow: bool) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Stop } {
+    let path = allowed_path()
+    let text = text_or(path, "{}")?
+    let changed: str = try { with_text(text, place_of(folder, server.spec.name), if allow { "$folder\n${server.definition}" } else { "" })? } catch { std.json.Bad { .. } => fail Stop { why: "$path is not valid" } }
+    save_private(path, changed)?
+}
+
+/// Saves one of the person's own servers, or forgets it when `definition` is empty.
+pub fn save_server(name: str, definition: str) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Stop } {
+    let path = settings_path()
+    let text = text_or(path, "{}")?
+    let changed: str = try {
+        let old = if std.json.Cursor.new(text).opt_field("mcpServers")? is .Some(found) { std.bytes.to_str(found.raw()?) ?? "{}" } else { "{}" }
+        with_raw(text, "mcpServers", with_raw(old, name, definition)?.trim())?
+    } catch { std.json.Bad { .. } => fail Stop { why: "$path is not valid, so nothing was saved" } }
+    save_private(path, changed)?
+}
+
+/// `definition` of a server that is switched on or off.
+pub fn switched(definition: str, on: bool) -> str { with_raw(definition, "off", if on { "" } else { "true" }) ?? definition.clone() }
+
+/// The definition of a server from what follows its name in `/mcp add`: an address, or a command with its arguments, and
+/// before it `NAME=value` for its environment.
+pub fn definition_of(words: str) -> str fails { Stop } {
+    let all = words_of(words)
+    let env: Vec<str> = []
+    let at: u64 = 0
+    while at < all.len() {
+        let cut = all[at].find("=") ?? break
+        if cut == 0 || plain_id(all[at][0..cut].clone()) != all[at][0..cut] { break }
+        env.push("${quoted(all[at][0..cut].clone())}:${quoted(all[at][cut + 1..all[at].len()].clone())}")
+        at += 1
+    }
+    if at == all.len() { fail Stop { why: "say what runs it, such as /mcp add docs npx -y some-server, or its address, such as /mcp add docs https://example.com/mcp" } }
+    if all[at].contains("://") {
+        let why = trouble_with_url(all[at])
+        if !why.is_empty() { fail Stop { why: "could not add it: $why" } }
+        if at + 1 < all.len() || at > 0 { fail Stop { why: "an address stands alone. Headers, such as a key, go into settings.json" } }
+        return "{\"type\":\"http\",\"url\":${quoted(all[at])}}"
+    }
+    let args: Vec<str> = []
+    for i in at + 1..all.len() { args.push(quoted(all[i])) }
+    "{\"command\":${quoted(all[at])},\"args\":[${std.text.join(args, ",")}]${if env.is_empty() { "" } else { ",\"env\":{${std.text.join(env, ",")}}" }}}"
+}
+
+/// The words of a line. Quotes hold words together.
+pub fn words_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let open = false
+    let quote: u8 = 0
+    for b in std.bytes.of_str(line).view_of() {
+        if quote != 0 {
+            if b == quote { quote = 0 } else { word.push_byte(b) }
+        } else if b == '"' || b == '\'' {
+            quote = b
+            open = true
+        } else if b == ' ' || b == '\n' || b == '\t' {
+            if open { out.push(word.to_str() ?? "") }
+            word.clear()
+            open = false
+        } else {
+            word.push_byte(b)
+            open = true
+        }
+    }
+    if open { out.push(word.to_str() ?? "") }
+    out
+}
+
+/// Starts the servers that should run, and says what keeps the others from it.
+pub fn Swarm.use_servers(mut s: Swarm, servers: Vec<KnownServer>) needs { std.sys.Host } {
+    s.mcp.patience_ns = LONG_START_NS
+    let waiting: Vec<str> = []
+    for known in servers {
+        if !known.on { if known.from_project { waiting.push(known.spec.name.clone()) } } else if known.trouble.is_empty() { s.mcp.add(known.spec, s.folder) } else { s.tell(Note.Trouble { text: "the tools of ${known.spec.name} were left out: ${known.trouble}" }) }
+    }
+    if !waiting.is_empty() { s.tell(Note.Did { text: "this project's $PROJECT_SERVERS names tools that you have not allowed: ${std.text.join(waiting, ", ")}. In the chat, /mcp shows them" }) }
+}
