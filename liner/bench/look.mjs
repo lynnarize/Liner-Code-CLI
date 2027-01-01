@@ -1,27 +1,21 @@
-// TEMPORARY: finds out where the Windows program waits.
+// TEMPORARY: shows how far the app test gets on Windows, and where it waits.
 import { spawn, execFileSync } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
-const init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}\n';
-const dbg = "C:\\Program Files (x86)\\Windows Kits\\10\\Debuggers\\x64\\cdb.exe";
-console.log("cdb", existsSync(dbg));
-const look = (name, args, close, program = "./liner-code.exe") => new Promise((done) => {
-	const child = spawn(program, args, { env: { ...process.env, FIREWORKS_API_KEY: "test-key" }, stdio: ["pipe", "pipe", "pipe"] });
-	let out = "";
-	child.stdout.on("data", (d) => { out += `[out ${d}]`; });
-	child.stderr.on("data", (d) => { out += `[err ${d}]`; });
-	child.on("error", (e) => { out += e; });
-	child.stdin.on("error", (e) => { out += e; });
-	if (init && args[0] === "acp") child.stdin.write(init);
-	if (close) child.stdin.end();
-	const late = setTimeout(() => {
-		out += " LATE";
-		if (existsSync(dbg)) try { console.log(execFileSync(dbg, ["-pv", "-p", String(child.pid), "-c", "~*k 20;qd"], { encoding: "utf8", timeout: 40000 }).split("\n").filter((l) => !/^ModLoad/.test(l)).join("\n")); } catch (e) { console.log("cdb failed", e.message.slice(0, 300)); }
-		child.kill();
-	}, 6000);
-	child.on("close", (code) => { clearTimeout(late); console.log(`== ${name}: exit ${code}: ${out.slice(0, 1500)}`); done(); });
-});
-const service = ["--provider", "fireworks", "--base-url", "http://127.0.0.1:9/inference"];
-await look("version", ["--version"], true);
-await Promise.all([look("acp closed", ["acp", ...service], true), look("acp open", ["acp", ...service], false)]);
-await look("prompt", [...service, "-p", "hi"], true);
-await look("model", ["bench/fake-model.mjs"], true, process.execPath);
+import { readFileSync, writeFileSync } from "node:fs";
+let code = readFileSync("bench/acp.mjs", "utf8");
+const put = (a, b) => { if (!code.includes(a)) throw new Error(a); code = code.replace(a, b); };
+put("const root = ", 'import { writeSync } from "node:fs";\nconst t0 = Date.now();\nconst say = (t) => { try { writeSync(2, `${Date.now() - t0} ${String(t).slice(0, 260)}\\n`); } catch {} };\nconst root = ');
+put("const problems = []", 'say(`port ${port}`);\nconst problems = []');
+put("\tconsole.log(`${ok", "\tsay(`${ok");
+put("\tconst send = (message) => child", "\tchild.on('exit', (c, s) => say(`exit ${c} ${s}`));\n\tconst send = (message) => (say(`> ${JSON.stringify(message)}`), 0) || child");
+put("\t\tapp.bytes += line.length;", "\t\tapp.bytes += line.length; say(`< ${line}`);");
+writeFileSync("bench/acp-look.mjs", code);
+const child = spawn(process.execPath, ["bench/acp-look.mjs", "2"], { stdio: ["ignore", "inherit", "pipe"] });
+let out = "";
+child.stderr.on("data", (d) => { out += d; });
+const show = (code) => { const l = out.split("\n"); console.log(`exit ${code}, ${l.length} lines\n${l.slice(0, 40).join("\n")}\n...\n${l.slice(-60).join("\n")}`); };
+const late = setTimeout(() => {
+	show("LATE");
+	console.log(execFileSync("powershell.exe", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | Where-Object Name -match 'liner|node|bash|sleep|powershell' | Select-Object ProcessId,ParentProcessId,Name,CommandLine | Format-List | Out-String -Width 300"], { encoding: "utf8" }));
+	process.exit(0);
+}, 45000);
+child.on("exit", (code) => { clearTimeout(late); show(code); });
