@@ -60,7 +60,7 @@ pub fn file_tools() -> Vec<ToolSpec> {
     [
         ToolSpec {
             name: "read",
-            description: "Read a text file. Long files are cut at $MAX_OUTPUT bytes: use offset (first line, from 1) and limit (number of lines) to read more.",
+            description: "Read a text file, or look at a PNG, JPEG, GIF or WebP image. Long files are cut at $MAX_OUTPUT bytes: use offset (first line, from 1) and limit (number of lines) to read more.",
             schema: r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}"#,
         },
         ToolSpec {

@@ -1,0 +1,132 @@
+/// Branches of a conversation: `/fork` goes on from an earlier message in a copy, and `/tree` shows all copies.
+///
+/// A copy is a session file of its own. It begins with what both have in common, so that it can be read without the
+/// other, and its first line says which one it came from, and where.
+namespace liner
+
+/// A message of the person in a session file.
+pub struct PersonTurn {
+    /// Which line of the file it is, from 0.
+    line: u64,
+    pub text: str,
+    pub pictures: Vec<Picture>,
+}
+
+/// What the person said in a session, oldest first.
+pub fn turns_of(folder: str, id: str) -> Vec<PersonTurn> needs { std.sys.Fs } fails { SessionError } { turns_in(text_of_session(folder, id)?.lines()) }
+
+pub fn turns_in(lines: Vec<str>) -> Vec<PersonTurn> {
+    let out: Vec<PersonTurn> = []
+    for i in 1..lines.len() {
+        if !lines[i].starts_with(FROM_LEAD) { continue }
+        // A tool's results are a message too, and so is what Liner tells the model.
+        try {
+            for part in parts_in(raw_text(std.json.Cursor.new(lines[i]).field("message")?)?)? {
+                match part {
+                    Part.User { text } => if !is_note(text) && !text.starts_with(MOVED) { out.push(PersonTurn { line: i, text: text.clone(), pictures: [] }) },
+                    Part.Picture { picture } => if !out.is_empty() && out[out.len() - 1].line == i { out[out.len() - 1].pictures.push(picture.clone()) },
+                    _ => (),
+                }
+            }
+        } catch { std.json.Bad { .. } => continue }
+    }
+    out
+}
+
+/// A copy of a session with its first `kept` messages of the person and the answers to them. It is not on disk before
+/// something is said in it.
+pub fn fork_session(folder: str, id: str, kept: u64) -> Saved needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SessionError } {
+    let new_id = (std.Uuid.v7() catch { _ => fail SessionError { why: "could not make a session id" } }).text()
+    let text = forked(text_of_session(folder, id)?, id, new_id, kept)?
+    saved_from(text, Session { id: new_id.clone(), path: joined(folder, "$new_id.jsonl"), header: text.clone(), fork_of: id.clone(), fork_at: kept })?
+}
+
+/// The text of such a copy.
+pub fn forked(text: str, id: str, new_id: str, kept: u64) -> str fails { SessionError } {
+    let lines = text.lines()
+    let turns = turns_in(lines)
+    let end = if kept < turns.len() { turns[kept].line } else { lines.len() }
+    let common = std.bytes.Bytes.new()
+    for i in 1..end {
+        // Started agents don't go on in a copy. Their other lines keep their numbers from being given again.
+        let whole = lines[i].starts_with("{") && lines[i].ends_with("}")
+        if !whole || ((lines[i].starts_with("{\"type\":\"message\",") || lines[i].starts_with("{\"type\":\"compacted\",")) && !lines[i].contains(",\"agent\":0,")) { continue }
+        common.push_str("\n")
+        common.push_str(lines[i])
+    }
+    let rest = lines[0].find("\"provider\":") catch { NotFound { .. } => fail SessionError { why: "session $id is too old for this" } }
+    let setup = lines[0][rest..lines[0].len()].clone()
+    "{\"type\":\"session\",\"version\":1,\"id\":\"$new_id\",\"fork_of\":\"$id\",\"fork_at\":$kept,\"common\":${common.len()},$setup${common.to_str() ?? ""}"
+}
+
+/// What the first line of a session file says about where it came from.
+pub struct Origin {
+    pub of: str,
+    /// After how many messages of the person.
+    pub at: u64,
+    /// How many bytes behind the first line it has in common with the other.
+    pub common: u64,
+}
+
+/// Reads that from the start of a file, which may end anywhere after it.
+pub fn origin_in(head: str) -> Option<Origin> {
+    let from = head.find(",\"fork_of\":\"") catch { NotFound { .. } => return .None }
+    let to = head.find("\"provider\":") catch { NotFound { .. } => return .None }
+    if from > to { return .None }
+    try {
+        let root = std.json.Cursor.new("{${head[from + 1..to - 1]}}")
+        .Some(Origin { of: root.field("fork_of")?.as_str()?, at: root.u64_or("fork_at", 0)?, common: root.u64_or("common", 0)? })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// The ids of a folder's sessions, and where those that are copies came from.
+priv fn origins(folder: str) -> Map<str, Origin> needs { std.sys.Fs } {
+    let out: Map<str, Origin> = Map.new()
+    for entry in std.sys.Fs.list(folder) ?? [] {
+        if !entry.name.ends_with(".jsonl") { continue }
+        let head = start_of(joined(folder, entry.name), 0, 300) ?? ""
+        out.insert(entry.name[0..entry.name.len() - 6].clone(), origin_in(head) ?? Origin { of: "", at: 0, common: 0 })
+    }
+    out
+}
+
+/// A line of the tree.
+pub struct Branch {
+    pub id: str,
+    /// The lines that lead to it.
+    pub lead: str,
+    /// After how many messages it left the one above it, if it did.
+    pub at: Option<u64>,
+}
+
+/// All copies that go back to the same conversation as `current`, which may not be on disk yet.
+pub fn branches_of(folder: str, current: Session) -> Vec<Branch> needs { std.sys.Fs } {
+    let all = origins(folder)
+    if !all.contains(current.id) { all.insert(current.id.clone(), Origin { of: current.fork_of.clone(), at: current.fork_at, common: 0 }) }
+    tree_of(all, current.id)
+}
+
+pub fn tree_of(all: Map<str, Origin>, current: str) -> Vec<Branch> {
+    let root = current.clone()
+    // A file that someone changed could lead in a circle.
+    for _ in 0..all.len() {
+        let .Some(origin) = all.lookup(root) else { break }
+        if !all.contains(origin.of) { break }
+        root = origin.of.clone()
+    }
+    let out: Vec<Branch> = [Branch { id: root.clone(), lead: "", at: .None }]
+    add_branches(all, root, "", mut out)
+    out
+}
+
+priv fn add_branches(all: Map<str, Origin>, of: str, lead: str, mut out: Vec<Branch>) {
+    let children: Vec<(u64, str)> = []
+    for (id, origin) in all.entries() { if origin.of == of && !out.any({ b => b.id == id }) { children.push((origin.at, id.clone())) } }
+    // Ids begin with the time.
+    children.sort_by { a, b => if a.0 == b.0 { std.text.cmp(a.1, b.1) } else if a.0 < b.0 { .Less } else { .Greater } }
+    for i in 0..children.len() {
+        let last = i + 1 == children.len()
+        out.push(Branch { id: children[i].1.clone(), lead: "$lead${if last { "└─ " } else { "├─ " }}", at: .Some(children[i].0) })
+        add_branches(all, children[i].1, "$lead${if last { "   " } else { "│  " }}", mut out)
+    }
+}

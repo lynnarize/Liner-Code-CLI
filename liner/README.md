@@ -36,7 +36,8 @@ In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up 
 
 | Type | To |
 |---|---|
-| `@` | name a file or folder |
+| `@` | name a file or folder. An image file goes along as an image |
+| Ctrl+V, or Alt+V | add the image on the clipboard ([Images](#images)) |
 | `!command` | run a command yourself and tell the agent what it printed; `!!command` keeps it to yourself |
 | `/model`, `/agent-model`, `/effort` | choose the main agent's model, the one of the agents it starts, and how hard they think |
 | `/fusion`, `/fusion off` | let a fast model do the work while the main one leads it ([Fusion](#fusion)) |
@@ -47,6 +48,7 @@ In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up 
 | `/plan`, `/plan off`, or Shift+Tab | turn [plan mode](#plan-mode) on or off; `/plan add a login page` also sends the message |
 | `/undo`, `/redo` | [take back](#undo) what agents wrote and edited after your last message, or bring it back |
 | `/new`, `/resume`, `/name` | start a conversation, go back to one, or name this one |
+| `/fork`, `/tree` | go on from an earlier message in a copy, and go from one copy to another ([Copies](#copies-of-a-conversation)) |
 | `/init` | have the agent write an `AGENTS.md`, which every later conversation in this project starts with, or improve the one that is there |
 | `/compact` | replace a long conversation by notes |
 | `/copy`, `/export`, `/session` | copy the last reply, save the conversation as Markdown, or see what it has used |
@@ -72,6 +74,22 @@ In plan mode agents only look, and the main agent ends with a plan. The chat the
 If you or a command changed one of the files after the agents did, `/undo` changes nothing and says which. `/undo anyway` goes ahead, and `/redo` then brings your version back.
 
 The earlier versions are in `~/.liner-code-cli/undo`, where only you can read them. Those of a conversation that nobody used for 30 days are removed.
+
+### Images
+
+Paste an image with Ctrl+V, drop an image file on the terminal, or name it with `@shot.png`, also in `--prompt`. Use Alt+V where the terminal keeps Ctrl+V for text, as Windows Terminal does. On Linux, pasting needs `wl-clipboard` or `xclip`. Agents can look at image files themselves with `read`. PNG, JPEG, GIF and WebP work.
+
+- **Not every model can see.** Claude, GPT, Gemini, Grok, DeepSeek V4.1 Flash and GLM 5.4 can. For one that can't, Liner says so before it sends a pasted image, and names models of the same service that can. A file named with `@` then goes as its name only. Liner goes by the model's name. If it doesn't know the model, it tries, and goes on without the images when the service refuses them.
+- **Images don't fill the memory.** Each one is saved once, in `~/.liner-code-cli/images`, which only you can read, and the conversation holds just its name. Images above 1 MB or 2,576 pixels a side are made smaller first. That takes more memory for a moment: 77 MB for a screenshot of 5,120 by 2,880 pixels.
+- **Services limit the size of a request,** so a conversation is shortened once its images have about 5 MB together, or 15 MB with Claude. Its notes then say what the images showed.
+
+### Copies of a conversation
+
+`/fork` lists your messages. Choose one to go back to the moment before it: the message is in the editor again, to change or send as it is, and everything after it is gone from the copy. `/fork 3` does the same for your third message. The first line of the list copies the whole conversation instead.
+
+The conversation that you came from stays as it is. `/tree` shows all copies, which message each one left at, and where you are, and goes to the one that you choose. A copy is a conversation like any other, so `/resume` and `/name` work with it too. It is saved with your first message in it.
+
+Both change only the conversation. Files stay as they are, and `/undo` in a copy can still take back what agents wrote before it.
 
 ### From a second terminal
 
@@ -359,6 +377,8 @@ This is not a sandbox. What you allow runs with your permissions, and a program 
 | `src/todo.blood` | The main agent's to-do list |
 | `src/commands.blood` | The command queue behind `bash` |
 | `src/session.blood` | Session files |
+| `src/pictures.blood` | Images: keeping them, and putting them in a request |
+| `src/fork.blood` | Copies of a conversation, and their tree |
 | `src/prompts.blood` | What agents are told |
 | `bench/` | A fake API and the benchmark |
 
@@ -391,6 +411,8 @@ A model that writes 400 tokens per turn, 2 ms apart, takes 19% of one core with 
 
 `node bench/break.mjs` tries to break it in 20 ways at once: commands and files that never end, a server left in the background, a full disk, a folder that vanishes, a model that stalls, refuses, sends nonsense or goes away, and Liner being killed. The other work must go on, memory must stay low, and a stopped Liner must leave no command running. Only `kill -9` can leave some.
 
+`node bench/images.mjs` pastes, drops and names images in the chat, goes through copies of a conversation, and sends images as another app would. A chat that was sent 9 images of 2.6 MB each peaked at 18 MB.
+
 `node bench/fusion.mjs` runs Fusion with two fake services in two formats: checks that fail, that are wrong or not allowed, changes made by commands, a service that asks for a pause, and conversations that leave Fusion.
 
 `node bench/work.mjs` runs `liner-code work` against agents that are wrong at first, change the same line or try to push, and through a crash, a spent budget and a service that goes away. 60 agents that each write one file take 13 seconds with 4 commands at once, most of it in Git.
@@ -403,6 +425,6 @@ A chat with 100 agents on that API that each wrote and ran a small script peaked
 
 ## Not in it
 
-From Pi: images, themes, branching a conversation (`/tree`, `/fork`), TypeScript extensions and packages, updating itself, signing in with a subscription, and its services that are not in the list above.
+From Pi: themes, TypeScript extensions and packages, signing in with a subscription, and its services that are not in the list above.
 
 Also missing: a sandbox, signing in to MCP servers with a browser, continuing started agents after a restart, streaming tool input early (`eager_input_streaming`), and switching to another model when Claude declines a request (`fallbacks`).

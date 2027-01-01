@@ -32,7 +32,8 @@ Measured on Linux over HTTPS with a fake model, so that every run is the same. T
 - **Undo:** `/undo` takes back the files that agents wrote and edited after your last message, and `/redo` brings them back. It can't take back what commands did.
 - **Plan mode:** Shift+Tab or `/plan`. Agents look and propose a plan, and change nothing until you say yes.
 - **To-do list:** for longer work, the chat shows the steps and which one is being done.
-- **Conversations:** saved as they happen. Go back to one with `/resume`. Long ones are shortened by themselves.
+- **Conversations:** saved as they happen. Go back to one with `/resume`, or go on from an earlier message in a copy with `/fork`. `/tree` shows the copies. Long ones are shortened by themselves.
+- **Images:** paste a screenshot, drop an image file on the terminal, or name one with `@`. It works with models that can see, and Liner tells you when yours can't.
 - **Your setup:** `AGENTS.md`, which `/init` writes for you, skills, saved prompts, and your own AI service.
 - **AI services:** Anthropic, OpenAI, Gemini, Grok, DeepSeek, Fireworks, Groq, OpenRouter and Ollama, or any other that speaks OpenAI's or Claude's format.
 - **Company networks:** it goes through the proxy that `HTTPS_PROXY` names.
@@ -78,7 +79,7 @@ This is an early version, and Blood itself is an early pre-alpha language.
 - The Windows build is experimental, as Blood's own support for Windows is. It is tested on GitHub with a fake model, and has not been tried with a real one yet.
 - Only Fireworks has been tried with a real key. The other AI services follow their documentation.
 - It is not a sandbox: a command that you allow runs with your permissions.
-- Pi's images, themes, conversation branches and TypeScript extensions are [not in it](liner/README.md#not-in-it).
+- Pi's themes and TypeScript extensions are [not in it](liner/README.md#not-in-it).
 
 ## License
 

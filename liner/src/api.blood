@@ -26,7 +26,11 @@ pub struct ToolCall {
 pub struct ToolResult {
     pub text: str,
     pub error: bool = false,
+    pub pictures: Vec<Picture> = [],
 }
+
+/// How every message of the model begins.
+pub const FROM_MODEL: str = "{\"role\":\"assistant\","
 
 @derive(Copy)
 pub struct Usage {
@@ -170,12 +174,12 @@ pub fn portable(message: str) -> Option<str> {
     let role = "assistant"
     for part in parts {
         match part {
-            Part.User { .. } => return .Some(message.clone()),
+            Part.User { .. } | Part.Picture { .. } => return .Some(message.clone()),
             Part.Model { text } => blocks.push("{\"type\":\"text\",\"text\":${quoted(text)}}"),
             Part.Call { call } => blocks.push("{\"type\":\"tool_use\",\"id\":${quoted(plain_id(call.id))},\"name\":${quoted(call.name)},\"input\":${call.input}}"),
             Part.Result { id, result } => {
                 role = "user"
-                blocks.push("{\"type\":\"tool_result\",\"tool_use_id\":${quoted(plain_id(id))}${if result.error { ",\"is_error\":true" } else { "" }},\"content\":${quoted(result.text)}}")
+                blocks.push("{\"type\":\"tool_result\",\"tool_use_id\":${quoted(plain_id(id))}${if result.error { ",\"is_error\":true" } else { "" }},\"content\":${result_content(result)}}")
             },
         }
     }
@@ -192,12 +196,14 @@ pub fn results_message(calls: Vec<ToolCall>, results: Vec<ToolResult>) -> str {
         std.json.push_str(mut out, calls[i].id)
         if results[i].error { out.push_str(",\"is_error\":true") }
         out.push_str(",\"content\":")
-        std.json.push_str(mut out, results[i].text)
+        out.push_str(result_content(results[i]))
         out.push_str("}")
     }
     out.push_str("]}")
     out.to_str() ?? ""
 }
+
+priv fn result_content(result: ToolResult) -> str { if result.pictures.is_empty() { quoted(result.text) } else { content_with(result.text, result.pictures) } }
 
 /// The reply as the message to keep, or `None` when the model said nothing.
 pub fn Reply.message(r: Reply) -> Option<str> {
@@ -223,6 +229,8 @@ pub fn calls_in(message: str) -> Vec<ToolCall> fails { std.json.Bad } {
 /// What a person would want to see of a saved message.
 pub enum Part {
     User { text: str },
+    /// An image that the person sent, after what they wrote.
+    Picture { picture: Picture },
     Model { text: str },
     Call { call: ToolCall },
     Result { id: str, result: ToolResult },
@@ -238,8 +246,18 @@ pub fn parts_in(message: str) -> Vec<Part> fails { std.json.Bad } {
             return out
         }
         while content.next_elem()? is .Some(item) {
+            if picture_in(item)? is .Some(picture) {
+                // A message of nothing but images is one of the person's too.
+                if out.is_empty() { out.push(Part.User { text: "" }) }
+                out.push(Part.Picture { picture })
+                continue
+            }
+            if item.str_or("type", "")? == "text" {
+                out.push(Part.User { text: item.str_or("text", "")? })
+                continue
+            }
             let error = if item.opt_field("is_error")? is .Some(flag) { flag.as_bool()? } else { false }
-            out.push(Part.Result { id: item.str_or("tool_use_id", "")?, result: ToolResult { text: item.str_or("content", "")?, error } })
+            out.push(Part.Result { id: item.str_or("tool_use_id", "")?, result: result_in(item, error)? })
         }
         return out
     }
@@ -254,6 +272,17 @@ pub fn parts_in(message: str) -> Vec<Part> fails { std.json.Bad } {
             _ => (),
         }
     }
+    out
+}
+
+priv fn result_in(item: std.json.Cursor, error: bool) -> ToolResult fails { std.json.Bad } {
+    let out = ToolResult { text: "", error }
+    let .Some(content) = item.opt_field("content")? else { return out }
+    if content.kind()? is .Str {
+        out.text = content.as_str()?
+        return out
+    }
+    while content.next_elem()? is .Some(block) { if picture_in(block)? is .Some(picture) { out.pictures.push(picture.clone()) } else { out.text.push(text_at(block, "text")) } }
     out
 }
 

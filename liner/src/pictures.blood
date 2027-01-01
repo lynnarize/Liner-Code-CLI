@@ -1,0 +1,427 @@
+/// Images in messages: what is kept of them, and how they reach a model.
+///
+/// A conversation holds only the name of each image. The image itself is a file in `~/.liner-code-cli/images`, named after
+/// what is in it, and goes into a request as that is sent. So a long conversation with many images needs no more memory
+/// than one without, its session file stays small, and a fork shares the files.
+namespace liner
+
+pub struct Picture {
+    /// Its file in `picture_folder`.
+    pub id: str,
+    /// What the person calls it.
+    pub name: str,
+    pub size: u64,
+}
+
+/// What a block of an image begins with in a conversation. Inside a JSON string the quotes would have backslashes.
+pub const PICTURE_MARK: str = "{\"type\":\"liner_image\","
+
+/// The largest file that is looked at, and the largest image that is sent. Anything larger is made smaller first.
+priv const MAX_PICTURE_FILE: u64 = 20_000_000
+priv const MAX_SIZE: u64 = 1_000_000
+/// No model looks closer than this, in pixels. Above 20 images, Claude refuses larger ones.
+priv const MAX_SIDE: u32 = 2576
+/// The most that the images of one request have together, in bytes before encoding. Fireworks takes 10 MB encoded.
+priv const MOST_SENT: u64 = 7_000_000
+/// How long the clipboard may take.
+priv const CLIPBOARD_NS: u64 = 5_000_000_000
+priv const PIECE: u64 = 48_000
+
+@derive(Copy, Eq)
+pub enum Sight { Sees, Blind, Unknown }
+
+/// Whether a model takes images. Services don't say so in the same way, or at all, so this goes by the name.
+pub fn sight_of(model: str) -> Sight {
+    let name = std.text.ascii_lower_str(model)
+    for blind in ["gpt-oss", "qwen3-coder", "qwen3p8-2p4t", "nemotron-3-ultra", "nemotron-lightning", "deepseek-v4-flash", "glm-5p2", "glm-5.2"] { if name.contains(blind) { return Sight.Blind } }
+    for family in ["glm-5p3", "glm-5.3", "minimax-m3"] {
+        // Of these, only the later ones see: `glm-5p3-flash` and `minimax-m3p1-flash`.
+        if name.contains(family) { return if name.contains("$family-flash") || name.contains("minimax-m3p1") || name.contains("minimax-m3.1") { Sight.Sees } else { Sight.Blind } }
+    }
+    for seeing in ["claude-", "gpt-5", "gpt-6", "gemini-", "grok-4", "deepseek-v4p1-flash", "deepseek-v4.1-flash", "deepseek-flash", "glm-5p4", "glm-5.4", "kimi-k3", "qwen3.8-27b"] { if name.contains(seeing) { return Sight.Sees } }
+    Sight.Unknown
+}
+
+/// What the images of one request may have together. Claude takes far more than the others, and its thinking may not fit
+/// after a change to what came before it, so its conversations should not lose images one by one.
+priv fn most_sent(provider: Provider) -> u64 { if provider.asks_for_caching { 3 * MOST_SENT } else { MOST_SENT } }
+
+/// Above this, a conversation is replaced by notes for its images, so that the next ones still fit.
+pub fn most_kept(provider: Provider) -> u64 { most_sent(provider) / 7 * 5 }
+
+/// How many images a service takes in one request.
+priv fn most_pictures(provider: Provider) -> u64 { if provider.name == "groq" { 3 } else { 100 } }
+
+pub fn picture_folder() -> str needs { std.sys.Env } { joined(home_folder(), "images") }
+
+/// Whether a path ends like that of an image that models can see.
+pub fn is_picture_path(path: str) -> bool {
+    let name = std.text.ascii_lower_str(path)
+    for end in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"] { if name.ends_with(end) { return true } }
+    false
+}
+
+/// A name that fits in the brackets of `mark_of`.
+priv fn plain_name(name: str) -> str {
+    let out = one_line(name.replace("[", "(").replace("]", ")"))
+    if out.is_empty() { "image" } else { out }
+}
+
+/// How a message names an image that goes with it.
+pub fn mark_of(name: str) -> str { "[image $name]" }
+
+/// Keeps an image, smaller if it has to be.
+pub fn keep_picture(bytes: [u8], name: str) -> Picture needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Stop } {
+    let called = plain_name(name)
+    let header = image.inspect(bytes, image.Caps.default()) catch {
+        image.Error.PixelLimit { .. } => fail Stop { why: "$called has too many pixels" },
+        _ => fail Stop { why: "$called is not a PNG, JPEG, GIF or WebP image" },
+    }
+    let mime = header.format.mime()
+    let plain = mime == "image/png" || mime == "image/jpeg" || mime == "image/gif" || mime == "image/webp"
+    if plain && header.w <= MAX_SIDE && header.h <= MAX_SIDE && bytes.len() <= MAX_SIZE { return keep_file(bytes, mime, called)? }
+    let limits = image.Limits { max_width: MAX_SIDE, max_height: MAX_SIDE, max_base64_bytes: std.enc.base64_encoded_len(MAX_SIZE, .Standard) }
+    // A limit that it does not meet makes it a JPEG or a PNG.
+    if !plain { limits.max_width = std.num.min(MAX_SIDE, std.num.max(header.w - 1, 1)) }
+    match image.normalize(bytes, limits) {
+        image.NormalizeResult.Content { bytes: smaller, mime: new_mime } => keep_file(smaller.view_of(), new_mime, called)?,
+        image.NormalizeResult.Unchanged => keep_file(bytes, mime, called)?,
+        _ => fail Stop { why: "$called could not be read" },
+    }
+}
+
+priv fn keep_file(bytes: [u8], mime: str, name: str) -> Picture needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Stop } {
+    let hash = std.crypto.Sha256.new()
+    hash.update(bytes)
+    let id = "${std.enc.hex_32(hash.finish())}.${picture_ending(mime)}"
+    let folder = picture_folder()
+    let path = joined(folder, id)
+    try {
+        if !std.sys.Fs.exists(path)? {
+            std.sys.Fs.make_dir_all(folder)?
+            std.os.replace_file_bytes_with_mode(std.bytes.of_str(path).view_of(), bytes, std.os.Durability.RenameOnly, 384)?
+        }
+    } catch { _ => fail Stop { why: "could not save $name in $folder" } }
+    Picture { id, name: name.clone(), size: bytes.len() }
+}
+
+priv fn picture_ending(mime: str) -> str {
+    match mime {
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "png",
+    }
+}
+
+priv fn mime_of(id: str) -> str { if id.ends_with(".jpg") { "image/jpeg" } else if id.ends_with(".gif") { "image/gif" } else if id.ends_with(".webp") { "image/webp" } else { "image/png" } }
+
+/// Keeps the image at `path`.
+pub fn picture_at(path: str, name: str) -> Picture needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Stop } {
+    let bytes: std.bytes.Bytes = try { std.sys.Fs.read_regular_bounded(path, MAX_PICTURE_FILE)? } catch {
+        std.sys.IoError { kind, .. } => fail Stop { why: "could not read $name: $kind" },
+    }
+    keep_picture(bytes.view_of(), name)?
+}
+
+// In a conversation
+
+pub fn Picture.block(p: Picture) -> str { "${PICTURE_MARK}\"id\":${quoted(p.id)},\"name\":${quoted(p.name)},\"size\":${p.size}}" }
+
+/// The image that a block of a conversation stands for, if it does.
+pub fn picture_in(block: std.json.Cursor) -> Option<Picture> fails { std.json.Bad } {
+    if block.str_or("type", "")? != "liner_image" { return .None }
+    .Some(Picture { id: block.field("id")?.as_str()?, name: block.str_or("name", "image")?, size: block.u64_or("size", 0)? })
+}
+
+/// A message of the person with its images behind it.
+pub fn message_with(text: str, pictures: Vec<Picture>) -> str {
+    if pictures.is_empty() { return user_message(text) }
+    "{\"role\":\"user\",\"content\":${content_with(text, pictures)}}"
+}
+
+/// Text and images as the blocks of a message or of a result. Services refuse an empty text.
+pub fn content_with(text: str, pictures: Vec<Picture>) -> str {
+    let blocks: Vec<str> = []
+    if !text.trim().is_empty() { blocks.push("{\"type\":\"text\",\"text\":${quoted(text)}}") }
+    for p in pictures { blocks.push(p.block()) }
+    "[${std.text.join(blocks, ",")}]"
+}
+
+/// Where an image is named in a conversation or a request, and the image.
+priv struct Place {
+    from: u64,
+    to: u64,
+    picture: Picture,
+}
+
+priv fn places_in(text: str) -> Vec<Place> {
+    let out: Vec<Place> = []
+    let at: u64 = 0
+    while (try text.find_from(PICTURE_MARK, at)) is .Ok(from) {
+        at = from + PICTURE_MARK.len()
+        let found: Option<Place> = try {
+            let cursor = std.json.Cursor.new(text[from..text.len()])
+            // A tool of another program could have such an object in its input.
+            if picture_in(cursor)? is .Some(picture) { if is_picture_id(picture.id) { .Some(Place { from, to: from + cursor.raw()?.len(), picture }) } else { .None } } else { .None }
+        } catch { std.json.Bad { .. } => .None }
+        if found is .Some(place) {
+            at = place.to
+            out.push(place.clone())
+        }
+    }
+    out
+}
+
+/// Whether `id` can only be the name of a file that `keep_picture` made.
+priv fn is_picture_id(id: str) -> bool {
+    if id.len() < 68 || id.byte(64) != '.' { return false }
+    for i in 0..64 {
+        let b = id.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    for end in [".png", ".jpg", ".gif", ".webp"] { if id[64..id.len()] == end { return true } }
+    false
+}
+
+/// The images that the person sent with a message, and not those that tools showed.
+pub fn person_pictures(message: str) -> Vec<Picture> {
+    let out: Vec<Picture> = []
+    if !message.contains(PICTURE_MARK) { return out }
+    for part in parts_in(message) ?? [] { if part is Part.Picture { picture } { out.push(picture.clone()) } }
+    out
+}
+
+pub fn pictures_in(text: str) -> Vec<Picture> { if text.contains(PICTURE_MARK) { places_in(text).map { place => place.picture.clone() } } else { [] } }
+
+/// What the images in a message have together, in bytes.
+pub fn size_of_pictures(message: str) -> u64 {
+    if !message.contains(PICTURE_MARK) { return 0 }
+    let sum: u64 = 0
+    for place in places_in(message) { sum += place.picture.size }
+    sum
+}
+
+// In a request
+
+/// Puts the images in a request, in the service's format. A model that can't see gets a word about each instead, and so
+/// does any model for the oldest, if they are too many for one request.
+pub fn with_pictures(move body: str, provider: Provider, sees: bool) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !body.contains(PICTURE_MARK) { return body }
+    let places = places_in(body)
+    let first = places.len()
+    let sum: u64 = 0
+    let most = most_sent(provider)
+    while sees && first > 0 && places.len() - first < most_pictures(provider) && sum + places[first - 1].picture.size <= most {
+        first -= 1
+        sum += places[first].picture.size
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + std.enc.base64_encoded_len(sum, .Standard) + 200 * places.len())
+    let done: u64 = 0
+    for i in 0..places.len() {
+        out.push_str(body[done..places[i].from])
+        done = places[i].to
+        let p = places[i].picture
+        if i >= first && push_picture(mut out, p, provider.format) { continue }
+        let why = if !sees { "you can't see images" } else if i < first { "left out, since there are newer ones" } else { "no longer on this computer" }
+        out.push_str(if provider.format == Format.Responses { "{\"type\":\"input_text\",\"text\":" } else { "{\"type\":\"text\",\"text\":" })
+        std.json.push_str(mut out, "(The image ${p.name}: $why.)")
+        out.push_str("}")
+    }
+    out.push_str(body[done..body.len()])
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Adds an image as the service wants it. Returns whether it is still there.
+priv fn push_picture(mut out: std.bytes.Bytes, p: Picture, format: Format) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(joined(picture_folder(), p.id), std.sys.OpenHow.Read)
+    let .Ok(fd) = move opened else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    // One that someone changed would not have its name.
+    let size = std.sys.Fs.stat(joined(picture_folder(), p.id)) catch { _ => return false }
+    if size.len != p.size { return false }
+    let before = out.len()
+    let mime = mime_of(p.id)
+    out.push_str(match format {
+        Format.Claude => "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"$mime\",\"data\":\"",
+        Format.Responses => "{\"type\":\"input_image\",\"image_url\":\"data:$mime;base64,",
+        Format.Chat => "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:$mime;base64,",
+    })
+    // In pieces of whole groups of three bytes, which go together without a gap.
+    let encoded = Vec.filled<u8>(std.enc.base64_encoded_len(PIECE, .Standard), 0)
+    let at: u64 = 0
+    while at < p.size {
+        let piece = std.sys.Fs.read_exact_at(fd, at, std.num.min(PIECE, p.size - at)) catch {
+            _ => {
+                out.truncate(before)
+                return false
+            },
+        }
+        let n = std.enc.base64_encode_into(piece.view_of(), .Standard, mut encoded)
+        out.push_bytes(encoded.view_of()[0..n])
+        at += piece.len()
+    }
+    out.push_str(match format {
+        Format.Claude => "\"}}",
+        Format.Responses => "\"}",
+        Format.Chat => "\"}}",
+    })
+    true
+}
+
+// From the person
+
+/// The image files that `@name` or `@"name"` in a message names.
+pub fn mentioned_pictures(folder: str, text: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while (try text.find_from("@", at)) is .Ok(from) {
+        at = from + 1
+        if from > 0 && !" \n\t(".contains(text[from - 1..from]) { continue }
+        let name = ""
+        if at < text.len() && text.byte(at) == '"' {
+            let to = text.find_from("\"", at + 1) ?? text.len()
+            name = text[at + 1..to].clone()
+        } else {
+            let to = at
+            while to < text.len() && text.byte(to) != ' ' && text.byte(to) != '\n' && text.byte(to) != '\t' { to += 1 }
+            // A sentence can end behind it.
+            while to > at && ",.;:!?)'".contains(text[text.floor_char_boundary(to - 1)..to]) { to = text.floor_char_boundary(to - 1) }
+            name = text[at..to].clone()
+        }
+        if is_picture_path(name) && !out.contains(name) && is_file(within(folder, name)) { out.push(name) }
+    }
+    out
+}
+
+/// How a message names an image file. The space keeps what comes next out of the name.
+pub fn mention_of(folder: str, path: str) -> str needs { std.sys.Fs } {
+    let inside = if folder.ends_with("/") { folder.clone() } else { "$folder/" }
+    // The path can lead into the folder through a link.
+    let near = std.text.strip_prefix(path, inside) ?? std.text.strip_prefix(std.sys.Fs.resolve(within(folder, path)) ?? path, inside) ?? path
+    if near.contains(" ") { "@\"$near\" " } else { "@$near " }
+}
+
+/// The images of a message that names files, for a model with this `sight`, and what the person should know about them.
+pub fn shown_to(folder: str, text: str, sight: Sight, model: str) -> (Vec<Picture>, Vec<str>) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let out: Vec<Picture> = []
+    let news: Vec<str> = []
+    let paths = mentioned_pictures(folder, text)
+    if sight == Sight.Blind && !paths.is_empty() { return (out, ["${short_name(model)} can't see images, so it only gets the name of ${std.text.join(paths, ", ")}."]) }
+    for path in paths {
+        match (try picture_at(within(folder, path), std.path.file_name(path) ?? path)) {
+            .Ok(picture) => out.push(picture),
+            .Err(e) => news.push("The model only gets the name of an image: ${e.why}."),
+        }
+    }
+    (out, news)
+}
+
+/// A message as the chat shows it, with the images that its text does not name by their mark.
+pub fn with_marks(text: str, pictures: Vec<Picture>) -> str {
+    let out = text.clone()
+    for p in pictures { if !text.contains(mark_of(p.name)) { out.push("${if out.is_empty() { "" } else { "\n" }}${mark_of(p.name)}") } }
+    out
+}
+
+/// Whether the images of one message fit in a request.
+pub fn fits(provider: Provider, pictures: Vec<Picture>) -> bool {
+    let sum: u64 = 0
+    for p in pictures { sum += p.size }
+    sum <= most_sent(provider) && pictures.len() <= most_pictures(provider)
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(std.sys.Fs.resolve(path) catch { _ => return false }) catch { _ => return false }
+    stat.kind is .File
+}
+
+/// The image files that pasted text consists of. Terminals paste the path of a file that is dropped on them, with quotes or
+/// backslashes around what a shell would trip over.
+pub fn dropped_pictures(folder: str, pasted: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = pasted.trim().clone()
+    if text.is_empty() || text.len() > 8_000 { return [] }
+    let whole = plain_path(text)
+    if is_picture_path(whole) && is_file(within(folder, whole)) { return [whole] }
+    let out: Vec<str> = []
+    for word in shell_words(text, on_windows()) {
+        let path = plain_path(word)
+        if !is_picture_path(path) || !is_file(within(folder, path)) { return [] }
+        out.push(path)
+    }
+    out
+}
+
+/// A path without what some programs put around it.
+priv fn plain_path(text: str) -> str {
+    let .Ok(rest) = try std.text.strip_prefix(text, "file://") else { return text.clone() }
+    let out = ""
+    std.url.decode_component(rest, mut out) catch { _ => return text.clone() }
+    // `file:///C:/a.png`
+    if on_windows() && out.starts_with("/") { out[1..out.len()].clone() } else { out }
+}
+
+/// The words of a line as a shell reads them. In Windows' paths a backslash is no more than that.
+pub fn shell_words(text: str, windows: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let begun = false
+    let bytes = std.bytes.of_str(text)
+    let b = bytes.view_of()
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == '\\' && !windows && quote != '\'' && i < b.len() {
+            word.push_byte(b[i])
+            i += 1
+            begun = true
+        } else if quote != 0 {
+            if c == quote { quote = 0 } else { word.push_byte(c) }
+        } else if c == '\'' || c == '"' {
+            quote = c
+            begun = true
+        } else if c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+            if begun { out.push(word.to_str() ?? "") }
+            word.clear()
+            begun = false
+        } else {
+            word.push_byte(c)
+            begun = true
+        }
+    }
+    if begun { out.push(word.to_str() ?? "") }
+    out
+}
+
+/// The image on the clipboard. Terminals only paste text, so the system's own programs have to fetch it.
+pub fn clipboard_picture() -> Picture needs { std.sys.Host, std.os.Libc } fails { Stop } {
+    let none = "There is no image on the clipboard."
+    let path = joined(std.sys.temp_dir(), "liner-${(std.Uuid.v7() catch { _ => fail Stop { why: none } }).text()}.png")
+    defer { let _ = try std.sys.Fs.remove(path) }
+    let command = std.sys.command("")
+    if std.os.target_os() == 1u8 {
+        command = std.sys.command("/usr/bin/osascript")
+        command.args = ["-e", "set image to the clipboard as «class PNGf»", "-e", "set f to open for access POSIX file \"$path\" with write permission", "-e", "write image to f", "-e", "close access f"]
+    } else if on_windows() {
+        command = std.sys.command("powershell.exe")
+        command.args = ["-NoProfile", "-STA", "-Command", "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $$i = [Windows.Forms.Clipboard]::GetImage(); if (!$$i) { exit 1 }; $$i.Save('${path.replace("'", "''")}', [Drawing.Imaging.ImageFormat]::Png)"]
+    } else {
+        // `umask`, since what is on a clipboard is nobody else's business.
+        command = std.sys.command("/bin/sh")
+        command.args = ["-c", "umask 077; if [ -n \"$$WAYLAND_DISPLAY\" ] && command -v wl-paste >/dev/null; then wl-paste -t image/png; elif command -v xclip >/dev/null; then xclip -selection clipboard -t image/png -o; else exit 7; fi >\"$$1\"", "sh", path.clone()]
+    }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = std.sys.StdinMode.Null
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(command, options)
+    let .Ok(child) = move started else { fail Stop { why: "could not ask for the clipboard" } }
+    let ended = child.wait_within(CLIPBOARD_NS) catch { _ => .None }
+    child.abort()
+    if ended is .Some(std.sys.Exit.Code { code: 7 }) { fail Stop { why: "To paste images, install wl-clipboard or xclip. You can also write @ and the name of an image file." } }
+    if !(ended is .Some(std.sys.Exit.Code { code: 0 })) { fail Stop { why: none } }
+    let picture = picture_at(path, "pasted") catch { _ => fail Stop { why: none } }
+    // The name says which one it is, in every conversation.
+    picture.name = "pasted-${picture.id[0..6]}"
+    picture
+}

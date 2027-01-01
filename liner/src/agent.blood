@@ -30,6 +30,10 @@ pub struct Agent {
     pub state: State = State.Working,
     /// Its messages as JSON, separated by commas, so a turn only ever appends.
     pub history: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// What the images in it have together, in bytes.
+    pub pictures: u64 = 0,
+    /// Where in it the messages begin that the model has not answered.
+    priv answered_to: u64 = 0,
     pub turns: u64 = 0,
     /// Failed tries at the current turn.
     pub tries: u64 = 0,
@@ -124,6 +128,18 @@ pub fn Agent.is_settled(a: Agent) -> bool { a.state != State.Working }
 pub fn Agent.add_message(mut a: Agent, message: str) {
     if !a.history.is_empty() { a.history.push_str(",") }
     a.history.push_str(message)
+    a.pictures += size_of_pictures(message)
+    if message.starts_with(FROM_MODEL) { a.answered_to = a.history.len() }
+}
+
+/// The messages since the model's last reply, separated by commas.
+pub fn Agent.unanswered(a: Agent) -> str { if a.pictures == 0 { "" } else { std.bytes.to_str(a.history.view_of()[a.answered_to..a.history.len()]) ?? "" } }
+
+/// Takes the conversation away.
+pub fn Agent.forget(mut a: Agent) {
+    a.history = std.bytes.Bytes.new()
+    a.pictures = 0
+    a.answered_to = 0
 }
 
 /// Forgets a failed or finished request, ready for the next one.

@@ -32,10 +32,13 @@ pub const MOVED: str = "The working folder is now"
 /// Asks an agent whose conversation has grown too long for the notes it will go on with.
 pub const NOTES_PLEASE: str = "This conversation is getting too long. It will now be replaced by your notes and the messages you were given, and you will go on from those alone. Write the notes, in this order: what you have done, with the files you changed; what you found out that you still need, such as paths, commands, names and exact error messages; decisions and the reasons for them; agents you started, with their ids and what each is for; what is left, and the very next step. Be exact and leave out what no longer matters. Reply with only the notes and call no tools."
 
+/// What to add when the conversation has images.
+pub const NOTES_ON_PICTURES: str = "You won't see the images in this conversation again either, so write down what matters of what they show."
+
 priv const MAX_SAID: u64 = 40_000
 
-/// The message that a shortened conversation begins with.
-pub fn notes_message(said: Vec<str>, notes: str) -> str {
+/// The message that a shortened conversation begins with. `pictures` are those that the model has not answered to.
+pub fn notes_message(said: Vec<str>, notes: str, pictures: Vec<Picture> = []) -> str {
     // The latest messages matter most, so the oldest are left out first.
     let from = said.len()
     let size: u64 = 0
@@ -48,7 +51,7 @@ pub fn notes_message(said: Vec<str>, notes: str) -> str {
     text.push(if from > 0 { " (the first $from are left out):" } else { ":" })
     for i in from..said.len() { text.push("\n\n<message>\n${said[i]}\n</message>") }
     text.push("\n\nThese are your own notes on the work so far:\n\n<notes>\n$notes\n</notes>\n\nGo on from here.")
-    user_message(text)
+    message_with(text, pictures)
 }
 
 /// `folder` is where the agent works.

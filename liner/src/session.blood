@@ -12,8 +12,11 @@ pub struct Session {
     /// How many bytes were added since it was opened.
     pub written: u64 = 0,
     priv broken: bool = false,
-    /// The first line, until there is something to save after it.
-    priv header: str = "",
+    /// The first line, until there is something to save after it. A copy of another session has more of them.
+    header: str = "",
+    /// The session that this one is a copy of, or empty, and how many of the person's messages both have.
+    pub fork_of: str = "",
+    pub fork_at: u64 = 0,
 }
 
 pub struct Saved {
@@ -69,19 +72,30 @@ pub fn list_sessions(folder: str, most: u64) -> Vec<SessionInfo> needs { std.sys
     out
 }
 
+/// How the line of a message to or from the main agent begins.
+pub const FROM_LEAD: str = "{\"type\":\"message\",\"agent\":0,"
+
+/// At most `most` bytes of a file from `from` on.
+pub fn start_of(path: str, from: u64, most: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.stat(path)?.len
+    std.sys.decode_utf8_lossy(std.sys.Fs.read_exact_at(fd, from, std.num.min(size - std.num.min(from, size), most))?)
+}
+
 /// The name the person gave a session, or how its first message begins.
 pub fn title_of(folder: str, id: str) -> str needs { std.sys.Fs } {
     let named: Option<str> = try std.sys.Fs.read_text(joined(folder, "$id.name"))
     if named is .Some(name) { return name.trim().clone() }
     try {
-        let fd = std.sys.Fs.open(joined(folder, "$id.jsonl"), std.sys.OpenHow.Read)?
-        defer std.sys.Fs.close_quiet(move fd)
-        let size = std.sys.Fs.stat(joined(folder, "$id.jsonl"))?.len
-        let head = std.sys.decode_utf8_lossy(std.sys.Fs.read_exact_at(fd, 0, std.num.min(size, HEAD))?)
+        let head = start_of(joined(folder, "$id.jsonl"), 0, HEAD)?
+        // A copy is known by what is new in it.
+        if origin_in(head) is .Some(origin) { head = start_of(joined(folder, "$id.jsonl"), (head.find("\n") ?? 0) + origin.common, HEAD)? }
         for line in head.split("\n") {
-            if !line.starts_with("{\"type\":\"message\",\"agent\":0,") { continue }
-            for part in parts_in(std.bytes.to_str(std.json.Cursor.new(line).field("message")?.raw()?) ?? "")? {
-                if part is Part.User { text } { return text.trim().split("\n")[0].clone() }
+            if !line.starts_with(FROM_LEAD) { continue }
+            let message = std.bytes.to_str(std.json.Cursor.new(line).field("message")?.raw()?) ?? ""
+            for part in parts_in(message)? {
+                if part is Part.User { text } { return with_marks(text.trim(), if text.trim().is_empty() { person_pictures(message) } else { [] }).split("\n")[0].clone() }
             }
         }
         "(no message yet)"
@@ -212,12 +226,25 @@ priv fn find_in(kind: str, id: str) -> Saved needs { std.sys.Env, std.sys.Fs } f
     fail SessionError { why: "there is no session $id" }
 }
 
-pub fn load_session(folder: str, id: str) -> Saved needs { std.sys.Fs } fails { SessionError } {
+pub fn text_of_session(folder: str, id: str) -> str needs { std.sys.Fs } fails { SessionError } {
     if is_path(id) { fail SessionError { why: "$id is not a session id" } }
-    let path = joined(folder, "$id.jsonl")
-    let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => fail SessionError { why: "could not read session $id" } }
+    try { std.sys.Fs.read_text(joined(folder, "$id.jsonl"))? } catch { _ => fail SessionError { why: "could not read session $id" } }
+}
+
+pub fn load_session(folder: str, id: str) -> Saved needs { std.sys.Fs } fails { SessionError } {
+    let text = text_of_session(folder, id)?
+    let origin = origin_in(text[0..text.floor_char_boundary(std.num.min(text.len(), 300))]) ?? Origin { of: "", at: 0, common: 0 }
+    let session = Session { id: id.clone(), path: joined(folder, "$id.jsonl"), fork_of: origin.of.clone(), fork_at: origin.at }
+    if !text.ends_with("\n") {
+        try { std.sys.write_text(session.path, "$text\n")? } catch { e => fail SessionError { why: "$e" } }
+    }
+    saved_from(text, session)?
+}
+
+/// What `text`, the content of a session file, says.
+pub fn saved_from(text: str, session: Session) -> Saved fails { SessionError } {
     let lines = text.lines()
-    let setup: Setup = try { read_setup(lines[0])? } catch { std.json.Bad { .. } => fail SessionError { why: "session $id is damaged" } }
+    let setup: Setup = try { read_setup(lines[0])? } catch { std.json.Bad { .. } => fail SessionError { why: "session ${session.id} is damaged" } }
     let messages: Vec<str> = []
     let shown: Vec<str> = []
     let said: Vec<str> = []
@@ -250,15 +277,14 @@ pub fn load_session(folder: str, id: str) -> Saved needs { std.sys.Fs } fails { 
                 shown.push(message)
             }
             if agent == 0 && root.str_or("type", "")? == "compacted" {
-                messages = [notes_message(said, root.field("notes")?.as_str()?)]
+                // What `Swarm.compact` did then.
+                let from = messages.len()
+                while from > 0 && !messages[from - 1].starts_with(FROM_MODEL) { from -= 1 }
+                messages = [notes_message(said, root.field("notes")?.as_str()?, pictures_in(std.text.join(messages.slice(from, messages.len()), ",")))]
             }
         } catch { std.json.Bad { .. } => continue }
     }
-    let session = Session { id: id.clone(), path }
-    if !text.ends_with("\n") {
-        try { std.sys.write_text(session.path, "$text\n")? } catch { e => fail SessionError { why: "$e" } }
-    }
-    Saved { session, setup, messages, shown, said, next_id }
+    Saved { session: session.clone(), setup, messages, shown, said, next_id }
 }
 
 priv fn read_setup(line: str) -> Setup fails { std.json.Bad } {
