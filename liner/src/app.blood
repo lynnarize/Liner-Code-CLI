@@ -23,7 +23,7 @@ priv fn item(value: str, note: str) -> Item { Item { value: value.clone(), label
 
 /// What the menu chooses, when it does not follow the editor.
 @derive(Copy, Eq)
-priv enum Picking { Nothing, LeadModel, AgentModel, Fusion, Effort, Service, Login, Session }
+priv enum Picking { Nothing, LeadModel, AgentModel, Fusion, Effort, Service, Login, Session, Server }
 
 @derive(Copy, Eq)
 priv enum After { GoOn, Quit }
@@ -90,6 +90,7 @@ priv fn commands() -> Vec<Item> {
         item("/compact", "shorten this conversation now"),
         item("/copy", "copy the last answer"),
         item("/export", "save this conversation as Markdown: /export notes.md"),
+        item("/mcp", "show, add and switch the servers with more tools"),
         item("/session", "show this conversation's file, size and tokens"),
         item("/provider", "start a new conversation with another service"),
         item("/login", "save an API key"),
@@ -201,6 +202,8 @@ priv fn App.show_question(mut a: App, s: Swarm) needs { std.sys.Clock } {
             for c in changes { detail.push("\n\nreplace:\n${c.old}\nwith:\n${c.new}") }
             a.question.ask("$who wants to change a file outside this folder, or one of Git's:", detail)
         },
+        Tool.Fetch { url, .. } => a.question.ask("$who wants to read a web page. Anything in its address reaches that site:", url),
+        Tool.Remote { tool: remote, input } => a.question.ask("$who wants to use ${remote.spec.name}:", input),
         _ => (),
     }
     a.chosen = 0
@@ -262,6 +265,8 @@ priv fn answers(q: Question, plans: bool) -> Vec<(Answer, Item)> {
             out.push((Answer.YesToPrograms, item("Yes to ${std.text.join(programs, ", ")}", "don't ask about ${if programs.len() == 1 { "it" } else { "them" }} again until you quit")))
         }
     }
+    if q.tool is Tool.Fetch { url, .. } { out.push((Answer.YesToPrograms, item("Yes to ${site_of(url)}", "don't ask about this site again until you quit"))) }
+    if q.tool is Tool.Remote { tool: remote, .. } { out.push((Answer.YesToPrograms, item("Yes to ${remote.spec.name}", "don't ask about this tool again until you quit"))) }
     out.push((Answer.YesToAll, item("Yes to everything", "stop asking until you quit, but for forced pushes and the like")))
     out.push((Answer.No, item("No", "the agent goes on without it")))
     out
@@ -533,6 +538,7 @@ priv fn App.on_key_letter(mut a: App, mut s: Swarm, event: terminal.Event, code:
         return
     }
     a.transcript.add(Kind.Info, "Saved the key for ${provider.name}, in a file that only you can read.")
+    if provider.name == SEARCH_NAME { return }
     if s.fusion.endpoint.clone() is .Some(other) {
         if other.provider.name == provider.name {
             let _ = s.reach_sidekick()
@@ -641,7 +647,7 @@ priv fn App.pick(mut a: App, mut s: Swarm, value: str) needs { std.sys.Host, tls
             a.save_choice(s)
         },
         Picking.Service | Picking.Login => {
-            let provider = provider_named(a.settings, value) catch {
+            let provider = try { if picking == Picking.Login && value == SEARCH_NAME { search_service() } else { provider_named(a.settings, value)? } } catch {
                 e => {
                     a.transcript.add(Kind.Trouble, e.why)
                     return
@@ -650,6 +656,7 @@ priv fn App.pick(mut a: App, mut s: Swarm, value: str) needs { std.sys.Host, tls
             if picking == Picking.Login { a.key_for = .Some(provider) } else { a.use_provider(mut s, provider) }
         },
         Picking.Session => a.resume(mut s, value),
+        Picking.Server => a.switch_server(mut s, value),
         Picking.Nothing => (),
     }
 }
@@ -724,10 +731,15 @@ priv fn App.run_command(mut a: App, mut s: Swarm, text: str) -> After needs { st
             a.offer(mut s, Picking.Effort, levels, rest)
         },
         "/provider" => a.offer(mut s, Picking.Service, a.services(true), rest),
-        "/login" => a.offer(mut s, Picking.Login, a.services(false), rest),
+        "/mcp" => a.tend_servers(mut s, rest),
+        "/login" => {
+            let services = a.services(false)
+            services.push(item(SEARCH_NAME, if saved_key(SEARCH_NAME, SEARCH_KEY).is_empty() { "web search, which also works without a key" } else { "web search, has a key" }))
+            a.offer(mut s, Picking.Login, services, rest)
+        },
         "/logout" => {
             let removed: Result<(), Stop> = try {
-                let provider = provider_named(a.settings, if rest.is_empty() { s.endpoint.provider.name } else { rest })?
+                let provider = if rest == SEARCH_NAME { search_service() } else { provider_named(a.settings, if rest.is_empty() { s.endpoint.provider.name } else { rest })? }
                 save_key(provider.name, "")?
                 .Ok(())
             } catch { e => .Err(e) }
@@ -827,6 +839,74 @@ Disk, without what commands did: ${s.disk_use()}")
         _ => a.use_extra(mut s, name, rest),
     }
     After.GoOn
+}
+
+/// `/mcp`: shows the servers with tools, or adds, allows or forgets one.
+priv fn App.tend_servers(mut a: App, mut s: Swarm, rest: str) needs { std.sys.Host, tls.Tls, std.os.Libc, http.HostLookup } {
+    let words = rest.split(" ")
+    let name = if words.len() > 1 { words[1].clone() } else { "" }
+    let done: Result<(), Stop> = try {
+        let servers = load_servers(s.folder)?
+        match words[0] {
+            "" => {
+                let options: Vec<Item> = []
+                for known in servers { options.push(item(known.spec.name, if !known.trouble.is_empty() { known.trouble.clone() } else if known.on { s.mcp.state_of(known.spec.name) } else if known.from_project { "off, from this project: Enter shows what it runs" } else { "off" })) }
+                if options.is_empty() { a.transcript.add(Kind.Info, "No servers yet. They give agents more tools, over the Model Context Protocol:\n/mcp add docs npx -y some-server adds one that runs here.\n/mcp add docs https://example.com/mcp adds one on the web.") } else { a.start_picking(Picking.Server, move options) }
+            },
+            "add" => {
+                if name.is_empty() || plain_id(name) != name { fail Stop { why: "give it a name of letters, digits, - and _, such as /mcp add docs npx -y some-server" } }
+                let definition = definition_of(std.text.join(words.slice(2, words.len()), " "))?
+                save_server(name, definition)?
+                a.start_server(mut s, name)?
+            },
+            "remove" => {
+                let known = server_named(servers, name)?
+                if known.from_project { fail Stop { why: "$name is in this project's $PROJECT_SERVERS. Choose it under /mcp to switch it off" } }
+                save_server(name, "")?
+                s.mcp.drop(name)
+                a.transcript.add(Kind.Info, "Forgot $name.")
+            },
+            "allow" => {
+                let known = server_named(servers, name)?
+                if known.from_project { allow_server(s.folder, known, true)? } else { save_server(name, switched(known.definition, true))? }
+                a.start_server(mut s, name)?
+            },
+            _ => a.switch_server(mut s, words[0]),
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    if done is .Err(e) { a.transcript.add(Kind.Trouble, e.why) }
+}
+
+priv fn server_named(servers: Vec<KnownServer>, name: str) -> KnownServer fails { Stop } {
+    for known in servers { if known.spec.name == name { return known.clone() } }
+    fail Stop { why: if name.is_empty() { "say which server, such as /mcp remove docs" } else { "there is no server $name" } }
+}
+
+priv fn App.start_server(mut a: App, mut s: Swarm, name: str) needs { std.sys.Host } fails { Stop } {
+    let known = server_named(load_servers(s.folder)?, name)?
+    if !known.trouble.is_empty() { fail Stop { why: "the tools of $name can't be used: ${known.trouble}" } }
+    s.mcp.add(known.spec, s.folder)
+    a.transcript.add(Kind.Info, "Starting $name. The main agent gets its tools with your next message${if known.spec.trusted { "" } else { ", and asks before it uses one" }}.")
+}
+
+/// Switches a server on or off. One of the project is only shown first, since the person has to know what it runs.
+priv fn App.switch_server(mut a: App, mut s: Swarm, name: str) needs { std.sys.Host, std.os.Libc } {
+    let done: Result<(), Stop> = try {
+        let known = server_named(load_servers(s.folder)?, name)?
+        if !known.on && known.from_project {
+            a.transcript.add(Kind.Info, "This project's $PROJECT_SERVERS says of $name:\n${known.definition}\nIt runs with your rights. Type /mcp allow $name if you trust it.")
+        } else if known.on {
+            if known.from_project { allow_server(s.folder, known, false)? } else { save_server(name, switched(known.definition, false))? }
+            s.mcp.drop(name)
+            a.transcript.add(Kind.Info, "$name is off.")
+        } else {
+            save_server(name, switched(known.definition, true))?
+            a.start_server(mut s, name)?
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    if done is .Err(e) { a.transcript.add(Kind.Trouble, e.why) }
 }
 
 /// Opens a menu, or takes what came with the command.
@@ -978,6 +1058,7 @@ priv fn App.hint(a: App, s: Swarm) -> str {
         Picking.Service => "Choose the service: Up, Down, Enter",
         Picking.Login => "Whose key do you want to save? Up, Down, Enter",
         Picking.Session => "Choose the conversation: Up, Down, Enter, or type to search",
+        Picking.Server => "Choose the server to switch on or off: Up, Down, Enter. Esc leaves",
         Picking.Nothing => if a.offers_plan(s) {
             "Go ahead with this plan? Up, Down and Enter answer. You can also type a message"
         } else if s.guard.plan && !a.is_asking(s) {
@@ -1137,7 +1218,7 @@ priv fn draw_status(a: App, s: Swarm, th: tui.Theme, now: u64, mut v: tui.View<u
 
 /// Shows the interface until the person leaves.
 pub fn run_app(mut s: Swarm, mut a: App) -> u8
-    needs { std.sys.Host, tls.Tls, std.os.Libc, http.HostLookup, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
+    needs { std.sys.Host, std.sys.Threads, tls.Tls, std.os.Libc, http.HostLookup, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
     fails { std.sys.IoError }
 {
     // Without mouse reports the terminal's own text selection keeps working.
@@ -1160,7 +1241,9 @@ pub fn run_app(mut s: Swarm, mut a: App) -> u8
     defer { let _ = try signals.close() }
     while host.is_tty() && std.sys.Signals.try_recv(signals)? is .None {
         s.tend()
-        if s.is_active() { s.step(BUSY_WAIT_NS)? }
+        // Servers with tools also start while nobody works.
+        let steps = s.is_active() || s.mcp.is_waiting()
+        if steps { s.step(BUSY_WAIT_NS)? }
         if a.take_notes(mut s) || s.is_active() { rt.mark_dirty() }
         a.show_question(s)
         a.notice_plan(s)
@@ -1178,7 +1261,7 @@ pub fn run_app(mut s: Swarm, mut a: App) -> u8
         }
         rt.compact_rx()
         // While agents work, `step` does the waiting.
-        let until: u64 = if s.is_active() { 1 } else if rt.is_dirty() { next_frame } else { s.tend_at() ?? 0 }
+        let until: u64 = if steps { 1 } else if rt.is_dirty() { next_frame } else { s.tend_at() ?? 0 }
         let ready = rt.poll_host(mut host, wake, rt.keys.wait_deadline(until), mut scratch)
         if ready < 0 { return 1 }
         events.clear()

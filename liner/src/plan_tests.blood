@@ -23,6 +23,21 @@ test "in plan mode only commands that can't change anything pass" {
     }
 }
 
+test "in plan mode web pages pass as before, and a server's tool only if the server says that it changes nothing" {
+    let tool = RemoteTool { server: 0, name: "x", trusted: true, only_looks: false, spec: ToolSpec { name: "s_x", description: "", schema: "{}" } }
+    provide { std.sys.Host } {
+        let g = Guard.new(Rule.Allow, "/tmp")
+        g.plan = true
+        assert !g.allows(Tool.Remote { tool: tool.clone(), input: "{}" }) && g.allows(Tool.Fetch { url: "https://a.com/", from: 0 }) && g.allows(Tool.Find { query: "x" })
+        tool.only_looks = true
+        assert g.allows(Tool.Remote { tool: tool.clone(), input: "{}" })
+        // A tool that only looks is still asked about where others are.
+        tool.trusted = false
+        g.rule = Rule.Ask
+        assert !g.allows(Tool.Remote { tool, input: "{}" })
+    }
+}
+
 test "only a reply with a plan asks for a yes" {
     assert has_plan("I looked.\n\n## Plan\n1. x") && has_plan("# The plan for login") && !has_plan("Which plan do you want?\n# Question")
 }

@@ -449,7 +449,7 @@ priv fn restart_news(id: str, lost: Vec<TaskLine>) -> str {
 
 /// Does the work named `id`. It returns once there is nothing left to do, and dies only of accidents.
 pub fn do_work(id: str, settings: Settings) -> u8
-    needs { std.sys.Host, http.HostLookup, tls.Tls, std.os.Libc } fails { Stop, SessionError, std.sys.IoError }
+    needs { std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls, std.os.Libc } fails { Stop, SessionError, std.sys.IoError }
 {
     let plan = load_plan(id)?
     let got: Result<Option<std.sys.Fs.Lock>, std.sys.IoError> = try std.sys.Fs.try_lock_path(joined(home_of(id), "run"))
@@ -490,7 +490,7 @@ priv fn asked_to_stop(id: str) -> bool needs { std.sys.Env, std.sys.Fs } { std.s
 
 /// Works until the goal is met or something ends it, and writes into `progress` how.
 priv fn pursue(plan: Plan, mut progress: Progress, settings: Settings)
-    needs { std.sys.Host, http.HostLookup, tls.Tls, std.os.Libc } fails { Stop, SessionError, std.sys.IoError }
+    needs { std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls, std.os.Libc } fails { Stop, SessionError, std.sys.IoError }
 {
     let id = plan.id.clone()
     let provider = provider_named(settings, plan.provider)?

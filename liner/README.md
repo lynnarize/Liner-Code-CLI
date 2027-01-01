@@ -42,6 +42,7 @@ In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up 
 | `/fusion`, `/fusion off` | let a fast model do the work while the main one leads it ([Fusion](#fusion)) |
 | `/provider`, `/login`, `/logout` | choose a service, and save or forget its key |
 | `/show 3`, `/stop 3` | read what agent 3 said, or stop it |
+| `/mcp` | show, add and switch the servers that give agents more tools |
 | `/ask off`, `/ask on` | stop or start the questions before commands |
 | `/plan`, `/plan off`, or Shift+Tab | turn [plan mode](#plan-mode) on or off; `/plan add a login page` also sends the message |
 | `/undo`, `/redo` | [take back](#undo) what agents wrote and edited after your last message, or bring it back |
@@ -232,6 +233,53 @@ Conversations are shortened at `compact_at` tokens, or at three quarters of the 
 - **Skills:** folders with a `SKILL.md` that has a `name` and a `description`, in `.liner-code/skills` or `.agents/skills` of the project, `~/.liner-code-cli/skills` or `~/.agents/skills`. The agent reads one when a task calls for it, and `/skill:name` uses it at once.
 - **Saved prompts:** `name.md` in `.liner-code/prompts` or `~/.liner-code-cli/prompts`, used as `/name words`. `$1` to `$9` stand for the words and `$@` for all of them.
 
+## The web
+
+Agents have two tools for it, and need no browser and no key:
+
+- **`web_search`** uses [Exa](https://exa.ai). Without a key it answers a limited number of searches a day, and the search service sees the words that are searched for and your address, as any site does. A key of your own lifts the limit: `/login exa`, or `EXA_API_KEY`. `"search": "off"` in `settings.json` switches it off.
+- **`web_fetch`** reads one page as text, with its headings, lists, code, tables and links. It runs no scripts and doesn't sign in, so a page that only works in a browser comes out empty. Long pages come in parts.
+
+An address can carry away what an agent has read, so each new site is asked about, and "Yes to `example.com`" covers the site until you quit. A page that leads on to another site is asked about again. `"sites": ["docs.python.org", "example.com"]` in `settings.json` allows some for good, also with `--prompt`, where nobody can answer.
+
+`web_fetch` always uses HTTPS, and refuses this computer and addresses inside your network. What it reads is marked as a stranger's text, and agents are told that it is information and not instructions. That helps, but it is no guarantee.
+
+## More tools, with MCP
+
+Servers that speak the [Model Context Protocol](https://modelcontextprotocol.io) give the main agent more tools, in the chat and with `--prompt`. Add one that runs on your computer, or one on the web:
+
+```
+/mcp add docs npx -y some-server
+/mcp add tracker API_KEY=... npx -y other-server
+/mcp add wiki https://example.com/mcp
+```
+
+`/mcp` lists them with their state, and Enter switches one on or off. `/mcp remove docs` forgets it. They are in `settings.json`, in the form that other agents use too:
+
+```json
+{
+  "mcpServers": {
+    "docs": { "command": "npx", "args": ["-y", "some-server"], "env": { "API_KEY": "${DOCS_KEY}" } },
+    "wiki": { "type": "http", "url": "https://example.com/mcp", "headers": { "Authorization": "Bearer ${WIKI_KEY}" }, "trusted": true }
+  }
+}
+```
+
+`${NAME}` stands for a variable of your environment, and `${NAME:-usual}` has a value for when it is missing. The first message waits up to 15 seconds for servers that are still starting.
+
+- Each tool is asked about, and "Yes to `docs_search`" covers it until you quit. A server with `"trusted": true` never asks. In [plan mode](#plan-mode) a tool is asked about each time, unless its server says that it only reads (`readOnlyHint`).
+- **A project's `.mcp.json`** can name servers as well. Since a project can come from anyone, none of them starts before you have seen what it runs, under `/mcp`, and allowed it with `/mcp allow NAME`. If its entry changes, you are asked again.
+- A server runs with your rights, and every tool takes up room in each request, so add only what you use.
+- Servers that want you to sign in with a browser, and those of the older type `sse`, don't work.
+
+`liner-code acp` uses the servers that the app names, and `liner-code work` uses none.
+
+## Behind a company's proxy
+
+Liner Code Cli uses the proxy in `HTTPS_PROXY` or `ALL_PROXY`, and goes straight to the hosts in `NO_PROXY`, like most other programs. `"proxy": "http://proxy.example.com:8080"` in `settings.json` takes the place of those, and `"proxy": "none"` uses no proxy. A name and password go in front of the host: `http://name:password@proxy.example.com:8080`. The AI services, web search, pages and MCP servers on the web all go through it.
+
+If the proxy opens HTTPS, give its certificate with `--ca-file`, or in `SSL_CERT_FILE`. Proxies that are reached over HTTPS or SOCKS, or that want a Windows sign-in (NTLM or Kerberos), don't work.
+
 ## Use it from another app
 
 `liner-code acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com) on standard input and output. In the Liner Code app, add an agent with the command `/path/to/liner-code acp`. Save the key with `/login` first, since an app that was not started from a terminal does not see its variables.
@@ -267,11 +315,13 @@ These rules read the command, also inside quotes and after `sudo` or `bash -c`. 
 
 One answer also settles the same question from other agents. `--allow-commands` never asks, but for those Git commands. With `--prompt` nobody is there to answer, so without that option such commands are refused.
 
+Reading a web page and using a tool of an MCP server are asked about as well: see [The web](#the-web) and [More tools, with MCP](#more-tools-with-mcp).
+
 This is not a sandbox. What you allow runs with your permissions, and a program such as `python3` can do anything you can. In the chat, reading files never asks, and what agents read goes to the provider.
 
 ## Design
 
-- **One process, one thread.** An event loop owns every model stream and every running command. An agent that is waiting costs its conversation and a socket, not a process.
+- **One process, one thread.** A second one starts only behind a proxy, or once an agent uses the web: it passes on the bytes of those connections. An event loop owns every model stream and every running command. An agent that is waiting costs its conversation and a socket, not a process.
 - **Conversations are stored as ready-to-send JSON.** Each turn appends to that text and nothing is encoded twice. A started agent's conversation is freed when it finishes.
 - **Nothing waits for a clock.** A reply is handled when it arrives, every agent keeps its connection for the next request, and a command is looked at again after a twentieth of the time that it has been quiet: half a millisecond at first, and at most 50.
 - **Commands are limited.** `--max-commands` (default 4) shell commands run at once, and the rest wait in a queue. Their memory is not Liner Code Cli's, so this limit protects the computer.
@@ -289,7 +339,9 @@ This is not a sandbox. What you allow runs with your permissions, and a program 
 | `src/welcome.blood` | What an empty chat shows |
 | `src/acp.blood` | Being driven by another app |
 | `src/door.blood` | `liner-code agents`, and the socket behind it |
-| `src/mcp.blood` | Tools of other programs |
+| `src/mcp.blood`, `src/servers.blood` | Tools of other programs, and which of them the chat starts |
+| `src/web.blood`, `src/page.blood` | Web pages, searches and servers on the web, and web pages as text |
+| `src/tunnel.blood` | Connections through a proxy |
 | `src/work.blood` | `liner-code work`: starting, limits, the program in the background, the report |
 | `src/trial.blood` | The copies, checks and combining behind it |
 | `src/once.blood` | Running one prompt and printing what happens |
@@ -343,12 +395,14 @@ A model that writes 400 tokens per turn, 2 ms apart, takes 19% of one core with 
 
 `node bench/work.mjs` runs `liner-code work` against agents that are wrong at first, change the same line or try to push, and through a crash, a spent budget and a service that goes away. 60 agents that each write one file take 13 seconds with 4 commands at once, most of it in Git.
 
+`node bench/web.mjs` runs it behind a proxy against a fake web: pages that are huge, endless, broken or lead inside the network, searches, a proxy with a password, and MCP servers that are good, silent, broken or not allowed.
+
 On the real Fireworks API, one agent that ran ten quick commands one after another took 5.5 seconds, model included, over four runs. Version 0.3.0 took 8.3.
 
-A chat with 100 agents on that API that each wrote and ran a small script peaked at 8 MB. Its HTTPS was not part of that run, because the test machine only allows traffic through a proxy.
+A chat with 100 agents on that API that each wrote and ran a small script peaked at 8 MB. Its HTTPS was not part of that run.
 
 ## Not in it
 
 From Pi: images, themes, branching a conversation (`/tree`, `/fork`), TypeScript extensions and packages, updating itself, signing in with a subscription, and its services that are not in the list above.
 
-Also missing: a sandbox, HTTP proxies, MCP servers in the chat, continuing started agents after a restart, streaming tool input early (`eager_input_streaming`), and switching to another model when Claude declines a request (`fallbacks`).
+Also missing: a sandbox, signing in to MCP servers with a browser, continuing started agents after a restart, streaming tool input early (`eager_input_streaming`), and switching to another model when Claude declines a request (`fallbacks`).

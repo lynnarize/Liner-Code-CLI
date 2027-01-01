@@ -46,7 +46,9 @@ priv const GIT_READERS: [str; 9] = ["status", "log", "diff", "show", "blame", "l
 pub fn looks_only(tool: Tool) -> bool {
     match tool {
         Tool.Bash { command } => only_reads(command),
-        Tool.Remote { .. } | Tool.Write { .. } | Tool.Edit { .. } => false,
+        // The server itself says which of its tools change nothing.
+        Tool.Remote { tool: remote, .. } => remote.only_looks,
+        Tool.Write { .. } | Tool.Edit { .. } => false,
         _ => true,
     }
 }

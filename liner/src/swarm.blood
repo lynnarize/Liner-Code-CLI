@@ -17,6 +17,8 @@ priv const GATHER_NS: u64 = 25_000_000
 priv const CROWD: u64 = 12
 /// A read that takes longer than this had to wait for the server.
 priv const AT_ONCE_NS: u64 = 500_000
+/// How long a message waits for servers with tools that are still starting.
+priv const TOOLS_NS: u64 = 15_000_000_000
 /// The smallest conversation worth shortening, in tokens.
 pub const LEAST_COMPACT_AT: u64 = 10_000
 
@@ -37,6 +39,8 @@ pub struct Endpoint {
     pub config: http.ClientReactorConfig,
     /// Why it can't take requests, or empty.
     pub trouble: str = "",
+    /// The proxy that leads to it. Then `addrs` is empty.
+    pub proxy: Option<Proxy> = .None,
 }
 
 /// An agent that waits before it asks the model again.
@@ -111,12 +115,18 @@ pub linear struct Swarm {
     /// Trusted certificates, shared by every connection.
     priv roots: std.sync.Shared<tls.TrustStore>,
     priv core: http.ClientReactorCore,
+    priv tunnels: Tunnels,
     /// Each agent's open response.
     priv bodies: Vec<Option<http.BodyHandle>>,
     /// Which agent each reactor slot works for.
     priv owners: Map<u32, u64>,
     priv pool: CommandPool,
     pub jobs: Vec<Job>,
+    /// Requests that are not for a model, those of them that were not sent yet, their open responses, and what they found.
+    priv visits: Vec<Visit>,
+    priv waiting_visits: Vec<Visit>,
+    priv visit_bodies: Vec<Option<http.BodyHandle>>,
+    priv visited: Vec<Finished>,
     pub mcp: Connections,
     priv door: Door,
     /// Agents whose next request is due.
@@ -132,6 +142,8 @@ pub linear struct Swarm {
     /// Commands of the person that still run.
     priv own_running: u64,
     priv searches: Vec<Search>,
+    /// When the person's message came that the main agent has not begun with, or 0.
+    priv fresh_ns: u64,
     /// Whether the main agent rests once its conversation is shorter.
     priv rests: bool,
     /// No request starts before this time, after the server asked for a pause.
@@ -176,6 +188,7 @@ pub fn Swarm.open(move start: Start, endpoint: Endpoint, limits: Limits, rule: R
         heard: [],
         own_running: 0,
         searches: [],
+        fresh_ns: 0,
         rests: false,
         session: start.session.clone(),
         folder: folder.clone(),
@@ -196,10 +209,12 @@ pub fn Swarm.open(move start: Start, endpoint: Endpoint, limits: Limits, rule: R
         limits,
         roots: std.sync.Shared.new<tls.TrustStore>(move roots),
         core: move core,
+        tunnels: Tunnels.none(),
         bodies: Vec.new_linear<Option<http.BodyHandle>>(),
         owners: Map.new(),
         pool: CommandPool.new(std.num.max(limits.max_commands, 1)),
         jobs: [],
+        visits: [], waiting_visits: [], visit_bodies: Vec.new_linear<Option<http.BodyHandle>>(), visited: [],
         mcp: Connections.open([], folder),
         door: Door.closed(),
         ready: std.VecDeque.new<u64>(),
@@ -262,6 +277,7 @@ pub fn Swarm.take_notes(mut s: Swarm) -> Vec<Note> {
         s.tell(Note.Trouble { text: s.session.trouble.clone() })
         s.session.trouble = ""
     }
+    for why in std.mem.replace<Vec<str>>(mut s.mcp.troubles, []) { s.tell(Note.Trouble { text: why.clone() }) }
     if !s.undo.trouble.is_empty() {
         s.tell(Note.Trouble { text: s.undo.trouble.clone() })
         s.undo.trouble = ""
@@ -331,7 +347,9 @@ priv fn Swarm.make_portable(mut s: Swarm) {
 /// Works in another folder. Only before `begin`.
 pub fn Swarm.move_to(mut s: Swarm, folder: str) {
     s.folder = folder.clone()
+    let sites = s.guard.sites.clone()
     s.guard = Guard.new(s.guard.rule, folder)
+    s.guard.sites = sites
 }
 
 /// Starts these servers in place of the ones before. `offer_tools` gives their tools to the main agent.
@@ -386,6 +404,7 @@ pub fn Swarm.say(mut s: Swarm, text: str) needs { std.sys.Host } {
     s.agents[LEAD].revive()
     if s.requests == 0 { s.speed = Speed {} }
     s.rests = false
+    s.fresh_ns = std.sys.Clock.now()
     if todo_done(s.todo) == s.todo.len() { s.todo = [] }
     s.todo_is_new = false
     s.undo.hear(text)
@@ -438,14 +457,18 @@ pub fn Swarm.interrupt(mut s: Swarm) -> Vec<str> needs { std.sys.Host, tls.Tls }
 }
 
 pub fn Swarm.close(move s: Swarm) needs { std.sys.Host, tls.Tls } {
-    let Swarm { roots, core, bodies, pool, mcp, door, .. } = move s
+    let Swarm { roots, core, tunnels, bodies, visit_bodies, pool, mcp, door, .. } = move s
     door.discard()
     pool.stop()
     mcp.close()
     Vec.drain_with<Option<http.BodyHandle>>(move bodies) { move held =>
         if move held is .Some(body) { let _ = try core.submit_close(move body, .Abort, std.sys.Clock.now()) }
     }
+    Vec.drain_with<Option<http.BodyHandle>>(move visit_bodies) { move held =>
+        if move held is .Some(body) { let _ = try core.submit_close(move body, .Abort, std.sys.Clock.now()) }
+    }
     core.shutdown()
+    tunnels.close()
     std.sync.Shared.release<tls.TrustStore>(move roots)
 }
 
@@ -476,16 +499,17 @@ pub fn Swarm.hear(mut s: Swarm, i: u64, text: str) needs { std.sys.Host } {
 }
 
 /// Does what is due and waits at most `max_wait_ns` for more.
-pub fn Swarm.step(mut s: Swarm, max_wait_ns: u64) needs { std.sys.Host, tls.Tls, std.os.Libc } fails { std.sys.IoError } {
+pub fn Swarm.step(mut s: Swarm, max_wait_ns: u64) needs { std.sys.Host, tls.Tls, std.os.Libc, std.sys.Threads } fails { std.sys.IoError } {
     let now = std.sys.Clock.now()
     s.wake(now)
     s.read_gathered(now)
     if s.door.look(now) is .Some(request) { s.answer_door(request) }
     while s.ready.pop_front() is .Some(i) {
         let hold = if i != LEAD && s.has_two_services() { s.fusion.hold_ns } else { s.hold_ns }
-        if now < hold { s.naps.push(Nap { id: i, until_ns: hold }) } else { s.ask(i) }
+        if now < hold { s.naps.push(Nap { id: i, until_ns: hold }) } else if i != LEAD || s.has_tools(now) { s.ask(i) }
     }
     s.pool.start_waiting(mut s.jobs)
+    s.visit()
     // An answer that was already read waits in the queue, and nothing else would wake the loop for it.
     let wait = if s.core.has_events() { 0 } else { std.num.min(max_wait_ns, s.next_wait(std.sys.Clock.now())) }
     let _ = s.core.poll_once(.Some(wait))?
@@ -515,8 +539,24 @@ pub fn Swarm.step(mut s: Swarm, max_wait_ns: u64) needs { std.sys.Host, tls.Tls,
     s.search()
 }
 
+/// Whether the main agent can begin with a new message. Servers that are still starting get a little time first.
+priv fn Swarm.has_tools(mut s: Swarm, now: u64) -> bool needs { std.sys.Host } {
+    if s.fresh_ns == 0 || s.trial.on || s.agents[LEAD].is_settled() { return true }
+    if !s.mcp.is_settled() {
+        if now < s.fresh_ns + TOOLS_NS {
+            s.agents[LEAD].activity = "waiting for its tools"
+            s.naps.push(Nap { id: LEAD, until_ns: now + SERVER_TICK_NS })
+            return false
+        }
+        s.tell(Note.Trouble { text: "${std.text.join(s.mcp.starting(), " and ")} takes long to start, so this message goes without its tools" })
+    }
+    s.fresh_ns = 0
+    s.offer_tools()
+    true
+}
+
 /// Gives an agent the result of a call. `shown` is what the person sees of it.
-priv fn Swarm.give(mut s: Swarm, i: u64, at: u64, result: ToolResult, shown: str) {
+pub fn Swarm.give(mut s: Swarm, i: u64, at: u64, result: ToolResult, shown: str) {
     if i == LEAD { s.tell(Note.Result { at, result: result.clone(), shown: if result.error { result.text.clone() } else { shown.clone() } }) }
     s.agents[i].end_step(at, result.error)
     let told = result.clone()
@@ -543,7 +583,7 @@ priv fn Swarm.search(mut s: Swarm) needs { std.sys.Host } {
 
 /// How long the loop may sleep when nothing arrives.
 priv fn Swarm.next_wait(s: Swarm, now: u64) -> u64 needs { std.sys.Clock } {
-    if s.searches.len() > 0 { return 0 }
+    if s.searches.len() > 0 || !s.visited.is_empty() || !s.waiting_visits.is_empty() { return 0 }
     let wait: u64 = std.u64.MAX
     if s.pool.busy > 0 { wait = s.pool.next_look(now) }
     if s.mcp.is_waiting() { wait = std.num.min(wait, SERVER_TICK_NS) }
@@ -566,7 +606,7 @@ priv fn Swarm.wake(mut s: Swarm, now: u64) {
 }
 
 /// Sends an agent's whole conversation as its next request.
-priv fn Swarm.ask(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
+priv fn Swarm.ask(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.sys.Threads } {
     // An agent that was stopped and told to go on can be in the queue twice.
     if s.agents[i].is_settled() || s.agents[i].ticket.is_some() { return }
     if s.agents[i].tries == 0 {
@@ -599,9 +639,23 @@ priv fn Swarm.ask(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
         s.settle(i, State.Failed, "${endpoint.provider.key_name} has characters that a header can't hold")
         return
     }
+    s.agents[i].address = ""
+    let addrs = endpoint.addrs.clone()
+    if endpoint.proxy.is_some() {
+        match (try s.way_to(endpoint.url, endpoint.proxy, false)) {
+            .Ok(address) => {
+                s.agents[i].address = address.clone()
+                addrs = [address]
+            },
+            .Err(e) => {
+                s.settle(i, State.Failed, e.why)
+                return
+            },
+        }
+    }
     let sent: Result<http.ReactorTicket, http.ClientError> = try {
-        let prep = endpoint.config.prepare_request_shared(move req, .Some(s.roots.share()), endpoint.addrs)?
-        .Ok(s.core.submit_open(move prep, std.sys.Clock.now())?)
+        let prep = endpoint.config.prepare_request_shared(move req, .Some(s.roots.share()), addrs)?
+        .Ok(s.open_request(move prep)?)
     } catch { e => .Err(e) }
     match move sent {
         .Ok(ticket) => {
@@ -612,6 +666,16 @@ priv fn Swarm.ask(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
         },
         .Err(e) => s.settle(i, State.Failed, e.describe()),
     }
+}
+
+pub fn Swarm.open_request(mut s: Swarm, move prep: http.PreparedOpen) -> http.ReactorTicket needs { std.sys.Host, tls.Tls } fails { http.ClientError } {
+    provide { std.sys.Net.Tunneled } { s.core.submit_open(move prep, std.sys.Clock.now())? }
+}
+
+/// The address that leads to `url` through a tunnel.
+pub fn Swarm.way_to(mut s: Swarm, url: str, proxy: Option<Proxy>, outside: bool) -> str needs { std.sys.Host, std.sys.Threads } fails { Stop } {
+    let to = http.parse_url(url) catch { http.BadUrl { .. } => fail Stop { why: "$url is not a web address" } }
+    s.tunnels.to(to.host, if to.port == 0 { http.default_port(to.scheme) } else { to.port }, proxy, outside)?
 }
 
 /// The agent an event is for, unless that agent has moved on.
@@ -647,7 +711,7 @@ priv fn Swarm.on_event(mut s: Swarm, move event: http.ReactorEvent) needs { std.
         .Opened { slot, gen, response } => {
             let (status, headers, body) = http.OpenedResponse.into_parts(move response)
             let .Some(i) = s.owner(slot, gen) else {
-                let _ = try s.core.submit_close(move body, .Abort, std.sys.Clock.now())
+                s.visit_opened(slot, gen, status, headers, move body)
                 return
             }
             s.agents[i].status = status
@@ -659,7 +723,10 @@ priv fn Swarm.on_event(mut s: Swarm, move event: http.ReactorEvent) needs { std.
             if reading is .Err(e) { s.request_failed(i, e) }
         },
         .ReadDone { slot, gen, chunk } => {
-            let .Some(i) = s.owner(slot, gen) else { return }
+            let .Some(i) = s.owner(slot, gen) else {
+                s.visit_read(slot, gen, chunk.data.view_of(), chunk.done)
+                return
+            }
             let before = s.agents[i].reply.written
             let text = s.agents[i].feed(chunk.data.view_of())
             let written = s.agents[i].reply.written
@@ -681,7 +748,7 @@ priv fn Swarm.on_event(mut s: Swarm, move event: http.ReactorEvent) needs { std.
             } else { s.read_on(i) }
         },
         .ReadFailed { slot, gen, err } | .OpenFailed { slot, gen, err, .. } => {
-            if s.owner(slot, gen) is .Some(i) { s.request_failed(i, err) }
+            if s.owner(slot, gen) is .Some(i) { s.request_failed(i, err) } else { s.visit_failed(slot, gen, err) }
         },
         .Closed { .. } => (),
     }
@@ -717,7 +784,9 @@ priv fn Swarm.request_failed(mut s: Swarm, i: u64, e: http.ClientError) needs { 
         _ => false,
     }
     s.drop_request(i, .Abort)
-    if lasting { s.settle(i, State.Failed, e.describe()) } else { s.retry(i, e.describe()) }
+    let (trouble, for_good) = s.tunnels.trouble_at(s.agents[i].address)
+    let why = if trouble.is_empty() { e.describe() } else { trouble }
+    if lasting || for_good { s.settle(i, State.Failed, why) } else { s.retry(i, why) }
 }
 
 priv fn Swarm.finish_reply(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Libc } {
@@ -850,6 +919,7 @@ priv fn Swarm.release(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
     s.drop_request(i, .Abort)
     s.pool.cancel(i)
     s.mcp.cancel(i)
+    s.forget_visits(i)
     s.questions.retain { q => q.agent != i }
     s.jobs.retain { job => job.agent != i }
     s.searches.retain { search => search.agent != i }
@@ -952,6 +1022,14 @@ priv fn Swarm.act(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Li
             },
             Tool.Read { path, offset, limit } => read_file(mut s.disk, folder, path, offset, limit),
             Tool.Write { .. } | Tool.Edit { .. } => s.change_file(folder, tool),
+            Tool.Fetch { url, from } => {
+                s.read_page_for(i, at, url, from)
+                continue
+            },
+            Tool.Find { query } => {
+                s.search_web_for(i, at, query)
+                continue
+            },
             Tool.Bad { why } => failed(why),
             _ if i != LEAD => failed("only the main agent has ${calls[at].name}"),
             Tool.StartAgents { tasks, background } => {
@@ -1060,6 +1138,10 @@ priv fn Swarm.carry_out(mut s: Swarm, q: Question) needs { std.sys.Host, std.os.
                 .Err(e) => failed(e.why),
             }
         },
+        Tool.Fetch { url, from } => {
+            s.read_page_for(q.agent, q.call, url, from)
+            return
+        },
         Tool.Read { path, offset, limit } => read_file(mut s.disk, s.folder, path, offset, limit),
         // The rule may have changed while this waited.
         Tool.Write { .. } | Tool.Edit { .. } if s.guard.read_only || s.guard.plan => failed(if s.guard.read_only { READ_ONLY } else { PLANNING }),
@@ -1072,7 +1154,7 @@ priv fn Swarm.carry_out(mut s: Swarm, q: Question) needs { std.sys.Host, std.os.
 }
 
 /// Continues an agent once every tool result is in.
-priv fn Swarm.resume(mut s: Swarm, i: u64) needs { std.sys.Host } {
+pub fn Swarm.resume(mut s: Swarm, i: u64) needs { std.sys.Host } {
     if s.agents[i].is_settled() { return }
     let .Some(message) = s.agents[i].take_results() else { return }
     s.record(i, message)
@@ -1090,6 +1172,8 @@ pub fn headline(tool: Tool) -> str {
             let place = if path.is_empty() || path == "." { "" } else { " in $path" }
             if pattern.is_empty() { "find $glob$place" } else { "grep $pattern$place${if glob.is_empty() { "" } else { " ($glob)" }}" }
         },
+        Tool.Fetch { url, .. } => "read $url",
+        Tool.Find { query } => "search the web: ${one_line(query)}",
         Tool.StartAgents { tasks, .. } => "starting ${agent_count(tasks.len())}",
         Tool.WaitAgents { .. } => "waiting for agents",
         Tool.Todo { items } => todo_headline(items),

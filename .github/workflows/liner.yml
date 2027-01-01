@@ -64,6 +64,8 @@ jobs:
         run: TLS=1 PROVIDER=fireworks node bench/run.mjs 100 4
       - name: Trying to break it
         run: node bench/break.mjs
+      - name: The web, a proxy and servers with tools
+        run: node bench/web.mjs
       - name: Working on its own
         run: node bench/work.mjs
       - name: Fusion
@@ -131,6 +133,10 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 8
         run: node bench/break.mjs
+      - name: The web, a proxy and servers with tools
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        run: node bench/web.mjs
       - name: The installer, in Windows PowerShell and in PowerShell 7
         if: ${{ !cancelled() }}
         timeout-minutes: 4

@@ -24,6 +24,12 @@ pub struct Settings {
     pub own: Vec<Provider> = [],
     /// What models cost that Liner has no price for.
     pub prices: Vec<(str, Price)> = [],
+    /// The company's proxy, `none` to use none, or empty for what the environment says.
+    pub proxy: str = "",
+    /// `off` switches web search off.
+    pub search: str = "",
+    /// Sites whose pages agents may read without asking.
+    pub sites: Vec<str> = [],
 }
 
 /// `~/.liner-code-cli`, or `LINER_CODE_CLI_HOME`.
@@ -31,11 +37,11 @@ pub fn home_folder() -> str needs { std.sys.Env } {
     std.sys.Env.var("LINER_CODE_CLI_HOME") ?? joined(person_folder(), ".liner-code-cli")
 }
 
-priv fn settings_path() -> str needs { std.sys.Env } { joined(home_folder(), "settings.json") }
+pub fn settings_path() -> str needs { std.sys.Env } { joined(home_folder(), "settings.json") }
 priv fn keys_path() -> str needs { std.sys.Env } { joined(home_folder(), "auth.json") }
 
 /// The text of a file, or `fallback` when there is none.
-priv fn text_or(path: str, fallback: str) -> str needs { std.sys.Fs } fails { Stop } {
+pub fn text_or(path: str, fallback: str) -> str needs { std.sys.Fs } fails { Stop } {
     if !(std.sys.Fs.exists(path) ?? false) { return fallback.clone() }
     let found: Option<str> = try std.sys.Fs.read_text(path)
     found ?? fail Stop { why: "could not read $path" }
@@ -111,7 +117,20 @@ pub fn settings_from(text: str) -> Settings fails { std.json.Bad, Stop } {
         compact_at: root.u64_or("compact_at", usual.compact_at)?,
         own,
         prices,
+        proxy: root.str_or("proxy", "")?,
+        search: root.str_or("search", "")?,
+        sites: sites_in(root)?,
     }
+}
+
+priv fn sites_in(root: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(listed) = root.opt_field("sites")? else { return out }
+    while listed.next_elem()? is .Some(site) {
+        let name = site.as_str()?
+        out.push(site_of(if name.contains("://") { name } else { "https://$name" }))
+    }
+    out
 }
 
 /// Saves the choice of service, models and effort, and leaves the rest of the file as it is.
@@ -137,10 +156,15 @@ pub fn save_choice(choice: Choice) needs { std.sys.Env, std.sys.Fs, std.os.Libc 
 
 /// The key for a service: the environment's, or else the saved one.
 pub fn key_of(provider: Provider) -> str needs { std.sys.Env, std.sys.Fs } {
-    let set = if provider.key_name.is_empty() { "" } else { std.sys.Env.var(provider.key_name) ?? "" }
+    saved_key(provider.name, provider.key_name)
+}
+
+/// The key that the environment has as `variable`, or else the one saved as `name`.
+pub fn saved_key(name: str, variable: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let set = if variable.is_empty() { "" } else { std.sys.Env.var(variable) ?? "" }
     if !set.is_empty() { return set }
     let text = text_or(keys_path(), "{}") ?? "{}"
-    try { std.json.Cursor.new(text).str_or(provider.name, "")? } catch { std.json.Bad { .. } => "" }
+    try { std.json.Cursor.new(text).str_or(name, "")? } catch { std.json.Bad { .. } => "" }
 }
 
 /// Saves a key. An empty one is forgotten.
@@ -151,7 +175,7 @@ pub fn save_key(name: str, key: str) needs { std.sys.Env, std.sys.Fs, std.os.Lib
     save_private(path, changed)?
 }
 
-priv fn save_private(path: str, text: str) needs { std.sys.Fs, std.os.Libc } fails { Stop } {
+pub fn save_private(path: str, text: str) needs { std.sys.Fs, std.os.Libc } fails { Stop } {
     try {
         std.sys.Fs.make_dir_all(parent_of(path) ?? ".")?
         save(path, text, 384)?
@@ -160,7 +184,10 @@ priv fn save_private(path: str, text: str) needs { std.sys.Fs, std.os.Libc } fai
 
 /// The JSON object `text` with `value` as its `name`, or without `name` when `value` is empty. Other fields stay as
 /// they are, also those that Liner does not know.
-pub fn with_text(text: str, name: str, value: str) -> str fails { std.json.Bad } {
+pub fn with_text(text: str, name: str, value: str) -> str fails { std.json.Bad } { with_raw(text, name, if value.is_empty() { "" } else { quoted(value) })? }
+
+/// The same with JSON as the value.
+pub fn with_raw(text: str, name: str, value: str) -> str fails { std.json.Bad } {
     let _ = std.json.Value.parse(text)?
     let root = std.json.Cursor.new(text)
     let fields: Vec<str> = []
@@ -173,7 +200,7 @@ pub fn with_text(text: str, name: str, value: str) -> str fails { std.json.Bad }
         line.push_str("  ")
         std.json.push_str(mut line, name)
         line.push_str(": ")
-        std.json.push_str(mut line, value)
+        line.push_str(value)
         fields.push(line.to_str() ?? "")
     }
     if fields.is_empty() { "{}\n" } else { "{\n${std.text.join(fields, ",\n")}\n}\n" }

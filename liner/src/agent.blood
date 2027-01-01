@@ -38,6 +38,8 @@ pub struct Agent {
     /// The request in progress, if any.
     pub ticket: Option<http.ReactorTicket> = .None,
     pub status: u16 = 0,
+    /// The address of the tunnel that its request goes through, or empty.
+    pub address: str = "",
     /// The server's `retry-after`, in seconds.
     pub retry_after: Option<u64> = .None,
     /// The server's `x-should-retry`.
