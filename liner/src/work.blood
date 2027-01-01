@@ -9,6 +9,8 @@ priv const SAVE_NS: u64 = 2_000_000_000
 /// How often it looks up the service's address again while there is no answer.
 priv const LOOKUP_NS: u64 = 60_000_000_000
 priv const LAST_CHECK_NS: u64 = 3_600_000_000_000
+/// How long work that has ended may take to put its things away.
+priv const CLEARING_NS: u64 = 10_000_000_000
 priv const NS: i64 = 1_000_000_000
 
 /// What the person asked for. Nothing here changes later but the limits.
@@ -237,6 +239,9 @@ pub fn tend_work(words: Vec<str>, args: WorkArgs, folder: str) -> u8 needs { std
                 return 0
             }
             let (plan, progress) = chosen(id, folder)?
+            // Work that has ended says so a moment before its program is gone.
+            let until = std.sys.Clock.now() + CLEARING_NS
+            while progress.state != "working" && is_running(plan.id) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(20)) }
             if is_running(plan.id) { fail Stop { why: "work ${plan.id} is running already" } }
             let more = amount(args.budget, "--budget")?
             // New limits count from here on.
