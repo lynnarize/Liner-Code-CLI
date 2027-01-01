@@ -87,9 +87,11 @@ test "on Fireworks, what differs between projects comes after the tools, so that
     let claude = provider_named(Settings {}, "anthropic") ?? default_of_all()
     let fireworks = provider_named(Settings {}, "fireworks") ?? default_of_all()
     let own = "You are Liner Code Cli, a coding agent.\n\nWorking folder: /a\n\nInstructions from /a/AGENTS.md:\n\nUse tabs."
-    assert body_under(fireworks, own).contains(r#""system":"You are Liner Code Cli, a coding agent.","tools":[],"messages":[{"role":"user","content":"Working folder: /a\n\nInstructions from /a/AGENTS.md:\n\nUse tabs."},{"role":"user","content":"go"}]"#)
+    assert body_under(fireworks, own).contains(r#""system":"You are Liner Code Cli, a coding agent.","tools":[],"messages":[{"role":"user","content":"Instructions from /a/AGENTS.md:\n\nUse tabs.\n\nWorking folder: /a"},{"role":"user","content":"go"}]"#)
+    assert body_under(fireworks, "You are Liner Code Cli.\n\nWorking folder: /a").contains(r#""system":"You are Liner Code Cli.","tools":[],"messages":[{"role":"user","content":"Working folder: /a"}"#)
     // Work that nobody watches names no folder.
     assert body_under(fireworks, "You are Liner Code Cli.\n\nInstructions from /a/AGENTS.md:\n\nUse tabs.").contains(r#""system":"You are Liner Code Cli.","tools""#)
+    assert body_under(fireworks, "You are Liner Code Cli.\n\nSkills are instructions for certain tasks.\n- a: b (/a/SKILL.md)").contains(r#""system":"You are Liner Code Cli.","tools""#)
     // An app's prompt stays as it is, and so does everything for Claude, which reads the tools first.
     assert body_under(fireworks, "Bot\n\nWorking folder: /a").contains(r#""system":"Bot\n\nWorking folder: /a""#)
     assert body_under(claude, own).contains(r#"Use tabs.","tools":[],"messages":[{"role":"user","content":"go"}]"#)
