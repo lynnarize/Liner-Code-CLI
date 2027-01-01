@@ -46,6 +46,7 @@ In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up 
 | `/plan`, `/plan off`, or Shift+Tab | turn [plan mode](#plan-mode) on or off; `/plan add a login page` also sends the message |
 | `/undo`, `/redo` | [take back](#undo) what agents wrote and edited after your last message, or bring it back |
 | `/new`, `/resume`, `/name` | start a conversation, go back to one, or name this one |
+| `/init` | have the agent write an `AGENTS.md`, which every later conversation in this project starts with, or improve the one that is there |
 | `/compact` | replace a long conversation by notes |
 | `/copy`, `/export`, `/session` | copy the last reply, save the conversation as Markdown, or see what it has used |
 

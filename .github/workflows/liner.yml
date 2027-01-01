@@ -52,6 +52,8 @@ jobs:
         run: ./package.sh
       - name: The installer
         run: ./bench/install.sh
+      - name: An update
+        run: node bench/update.mjs
       # The benchmark needs OpenSSL 3 for its certificates, and macOS comes with LibreSSL.
       - name: Install tools for the benchmark
         if: runner.os == 'macOS'
@@ -135,6 +137,10 @@ jobs:
         run: |
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File bench/install.ps1
           pwsh -NoProfile -File bench/install.ps1
+      - name: An update
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        run: node bench/update.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
