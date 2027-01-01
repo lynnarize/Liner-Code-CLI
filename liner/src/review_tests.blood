@@ -1,0 +1,32 @@
+namespace liner
+
+test "a second look that found nothing is told from one that did" {
+    assert found_nothing("Nothing to change.") && found_nothing("\n Nothing to change. All tests pass.")
+    assert !found_nothing("Nothing to change, except the check for zero") && !found_nothing("The coupon is used twice")
+    assert !found_nothing("Nothing to change in the first file. In the second one, a coupon that was already used is taken again when the order is paid twice.")
+}
+
+test "a second look repeats the latest messages, and the last one always" {
+    assert asked_text(["first", "second"]) == "first\n\nsecond"
+    let long = "x".repeat(7000)
+    assert asked_text(["y".repeat(2000), long.clone()]) == long
+    assert asked_text(["first", "z".repeat(9000)]).starts_with("zzz") && asked_text(["z".repeat(9000)]).contains("[cut here")
+    assert asked_text([]) == ""
+}
+
+test "an agent is told once of each file that it changed" {
+    let text = look_again(["do it"], ["a.js\n+1", "b.js\n+2", "a.js\n+3"], false)
+    assert text.contains("You changed: a.js, b.js.") && text.starts_with(FROM_LINER) && !text.contains("run nothing since")
+    assert look_again(["do it"], ["a.js\n+1"], true).contains("run nothing since")
+}
+
+test "a reviewer sees the change, and of a very long one the names of the rest" {
+    let text = review_task(["do it"], ["a.js\n+${"1".repeat(23_000)}", "b.js\n+${"2".repeat(5000)}", "c.js\n+3"])
+    assert text.contains("do it") && text.contains("a.js\n+111") && text.contains("And 2 more in: b.js, c.js") && !text.contains("222")
+}
+
+test "only known names choose a review" {
+    assert review_named("")? == Review.Off && review_named("self")? == Review.Own && review_named("agent")? == Review.Other
+    let wrong: Result<Review, Stop> = try review_named("twice")
+    assert wrong is .Err(_)
+}

@@ -79,7 +79,7 @@ jobs:
           node bench/box.mjs
           SANDBOX=on node bench/work.mjs
       - name: The score counts right
-        run: node bench/score.mjs
+        run: node bench/score.mjs && node bench/score.mjs --hard
       - name: Fusion
         run: node bench/fusion.mjs
       - name: The chat

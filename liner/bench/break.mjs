@@ -124,6 +124,29 @@ const cases = {
 	},
 	"a change that nobody tried": { turns: [[write("a.js", "1")], "I am done", [bash("node --version")], "END"], within: 5, check: ({ asked, requests }) => requests === 4 && asked[2].at(-1).content.includes("have run nothing since") },
 	"a change that was tried": { turns: [[write("a.js", "1")], [bash("echo fine")], "END"], within: 5, check: ({ requests }) => requests === 3 },
+	"a second look that finds nothing": {
+		args: ["--review", "self"],
+		turns: [[write("a.js", "1")], "I am done END", "Nothing to change."],
+		within: 5,
+		check: ({ asked, requests }) => requests === 3 && ["<task>\nbegin\n</task>", "You changed: a.js.", "have run nothing since"].every((words) => asked[2].at(-1).content.includes(words)),
+	},
+	"a second look that repairs": { args: ["--review", "self"], turns: [[write("a.js", "1")], "I am done END", [write("a.js", "2")], "Better now END"], within: 5, check: ({ requests, out }) => requests === 4 && out.trim().endsWith("Better now END") },
+	"a reviewer that finds a mistake": {
+		args: ["--review", "agent"],
+		turns: [[write("a.js", "1")], "I am done END", [write("a.js", "3")], "a.js has 1 and should have 2", [write("a.js", "2")], "Repaired END"],
+		within: 5,
+		check: ({ asked, requests, results, out }) => requests === 6 && asked[2].length === 1 && asked[2][0].content.includes("a.js\n+1") && results[1].includes("only to look") && asked[4].length === 5 && asked[4].at(-1).content.includes("should have 2") && out.trim().endsWith("Repaired END"),
+	},
+	"a reviewer that finds nothing": { args: ["--review", "agent"], turns: [[write("a.js", "1")], "I am done END", [bash("echo tried")], "Nothing to change."], within: 5, check: ({ requests }) => requests === 4 },
+	"a reviewer that fails": { args: ["--review", "agent"], turns: [[write("a.js", "1")], "I am done END", refuse(400)], within: 5, check: ({ requests }) => requests === 3 },
+	"a reviewer of a started agent": {
+		args: ["--review", "agent"],
+		turns: [[["start_agents", { agents: [{ name: "part", task: "write a.js" }] }], ["wait_agents", {}]], [write("a.js", "1")], "The part is done", "Nothing to change.", "END"],
+		within: 5,
+		check: ({ asked, requests, results }) => requests === 5 && asked[3][0].content.includes("write a.js") && results.at(-1).includes("The part is done") && !results.at(-1).includes("Nothing to change"),
+	},
+	"a polite stop during a review": { args: ["--review", "agent"], kill: "SIGTERM", turns: [[write("a.js", "1")], "I am done", [bash("sleep 65")], "END"], within: 10, resumes: true },
+	"a question with a review on": { args: ["--review", "agent"], turns: [[bash("echo fine")], "END"], within: 5, check: ({ requests }) => requests === 2 },
 	"a change of words only": { turns: [[write("a.md", "1")], "END"], within: 5, check: ({ requests }) => requests === 2 },
 	"a folder that is gone": { turns: [[bash("rm -rf \"$PWD\"")], [bash("echo fine"), ["write", { path: "new.txt", content: "x" }], ["grep", { pattern: "x" }]], "END"], within: 8, check: ({ results }) => results.length === 4 },
 	"a full disk": { full: true, turns: [[["write", { path: "/dev/full", content: "x" }]], "END"], within: 5, check: ({ err }) => err.includes("no longer being saved") },
@@ -143,7 +166,7 @@ if (windows) {
 		check: ({ results }) => /^Windows_NT\r?\n.*commands-without/.test(results[0]) && results[1].startsWith('"a b"'),
 	};
 }
-if (windows) for (const name of ["a named pipe", "an endless file", "a folder that is gone", "a full disk", "a closed terminal", "a polite stop"]) delete cases[name];
+if (windows) for (const name of ["a named pipe", "an endless file", "a folder that is gone", "a full disk", "a closed terminal", "a polite stop", "a polite stop during a review"]) delete cases[name];
 
 const states = new Map();
 const server = createServer(async (req, res) => {

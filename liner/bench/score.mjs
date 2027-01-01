@@ -4,6 +4,7 @@
 // Usage: node bench/score.mjs [NUMBER...]                       with a scripted model, free: tests the score itself
 //        node bench/score.mjs --real [NUMBER...] -- [OPTIONS]   with a real model, which costs money. OPTIONS go to Liner
 // For example: node bench/score.mjs --real -- --provider fireworks --effort low
+// --hard gives ten harder tasks instead, which ask for about ten things each. Each of those counts on its own.
 // AT_ONCE is how many run at once (10), RUNS how often each task is done (1), and LINER another program to compare with.
 // Two runs of the same program differ by a few tasks, so a small difference says nothing before some RUNS.
 import { execFile, spawn } from "node:child_process";
@@ -12,7 +13,8 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { filesOf, finished, make } from "./score/project.mjs";
+import { hard } from "./score/hard.mjs";
+import { filesOf, finished, make, makeHard, solved } from "./score/project.mjs";
 import { tasks } from "./score/tasks.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -21,8 +23,10 @@ const split = process.argv.indexOf("--");
 const own = process.argv.slice(2, split < 0 ? undefined : split);
 const options = split < 0 ? [] : process.argv.slice(split + 1);
 const real = own.includes("--real");
-const numbers = own.filter((word) => word !== "--real").map(Number);
-if (numbers.some((n) => !tasks[n - 1])) throw new Error(`tasks are numbers from 1 to ${tasks.length}`);
+const isHard = own.includes("--hard");
+const list = isHard ? hard : tasks;
+const numbers = own.filter((word) => !word.startsWith("--")).map(Number);
+if (numbers.some((n) => !list[n - 1])) throw new Error(`tasks are numbers from 1 to ${list.length}`);
 if (options.length && !real) throw new Error("options for Liner go with --real");
 const atOnce = Number(process.env.AT_ONCE ?? 10);
 const runs = Number(process.env.RUNS ?? 1);
@@ -30,7 +34,7 @@ const LIMIT_MS = real ? 900_000 : 60_000;
 const scratch = mkdtempSync(join(tmpdir(), "liner-score-"));
 process.on("exit", () => rmSync(scratch, { recursive: true, force: true, maxRetries: 5 }));
 
-const ask = (task) => `${task.title}\n\nFile: src/${task.file}.js\n\n${task.text}\n\ndocs/ARCHITECTURE.md says how the project is built, and docs/RULES.md what the shop has to do.`;
+const ask = (task) => `${task.title}\n\n${isHard ? "" : `File: src/${task.file}.js\n\n`}${task.text}\n\ndocs/ARCHITECTURE.md says how the project is built, and docs/RULES.md what the shop has to do.`;
 
 /** A model that knows the answers, or that does nothing. It tells tasks apart by their address. */
 const scripted = createServer(async (req, res) => {
@@ -38,9 +42,9 @@ const scripted = createServer(async (req, res) => {
 	const parts = [];
 	for await (const part of req) parts.push(part);
 	const turn = JSON.parse(Buffer.concat(parts)).messages.filter((message) => message.role === "assistant").length;
-	const files = filesOf(tasks[number - 1]);
-	const write = (file) => ["write", { path: `src/${file}.js`, content: finished(file) }];
-	const turns = kind === "idle" ? [] : [files.map((file) => ["read", { path: `src/${file}.js` }]), files.map(write), [["bash", { command: "npm test" }]]];
+	const task = list[number - 1];
+	const files = isHard ? solved(task) : Object.fromEntries(filesOf(task).map((file) => [`src/${file}.js`, finished(file)]));
+	const turns = kind === "idle" ? [] : [Object.keys(files).map((path) => ["read", { path }]), Object.entries(files).map(([path, content]) => ["write", { path, content }]), [["bash", { command: "npm test" }]]];
 	const calls = turns[turn] ?? [];
 	res.writeHead(200, { "content-type": "text/event-stream" });
 	const send = (data) => res.write(`event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -58,10 +62,11 @@ const scripted = createServer(async (req, res) => {
 
 /** Lets Liner do one task in a new copy of the shop, and looks at what came of it. */
 async function attempt(number, kind, run) {
-	const task = tasks[number - 1];
+	const task = list[number - 1];
 	const folder = join(scratch, `${kind}-${run}-${number}`);
 	const work = join(folder, "shop");
-	make(work, task);
+	if (isHard) makeHard(work);
+	else make(work, task);
 	mkdirSync(join(folder, "home"));
 	const args = real ? options : ["--base-url", `http://127.0.0.1:${scripted.address().port}/${kind}/${number}`];
 	const env = real ? process.env : { ...process.env, ANTHROPIC_API_KEY: "test-key", LINER_CODE_CLI_HOME: join(folder, "home") };
@@ -74,10 +79,15 @@ async function attempt(number, kind, run) {
 	clearTimeout(timer);
 	const seconds = (performance.now() - began) / 1000;
 	// In a program of its own, since what an agent wrote may never end.
-	const open = await new Promise((done) => execFile(process.execPath, [join(here, "score", "project.mjs"), "check", work], { timeout: 30_000 }, (error, out) => done(error ? { "the check": "it did not end" } : JSON.parse(out))));
+	const found = await new Promise((done) => execFile(process.execPath, [join(here, "score", "project.mjs"), "check", work, ...(isHard ? [number] : [])], { timeout: 60_000 }, (error, out) => done(error ? null : JSON.parse(out))));
+	const never = { "the check": "it did not end" };
+	const open = isHard ? { ...(found?.failed ?? never), ...Object.fromEntries(Object.entries(found?.broken ?? {}).map(([name, why]) => [`before: ${name}`, why])) } : (found ?? never);
+	// How much of what a hard task asks for is there.
+	const asked = isHard ? Object.keys(task.checks) : [];
+	const met = found ? asked.filter((name) => !(name in found.failed)).length : 0;
 	const counts = /tokens: (\d+) in, (\d+) cached, (\d+) out/.exec(err)?.slice(1).map(Number) ?? [0, 0, 0];
 	const cost = Number(/Cost: about \$([\d.]+)/.exec(err)?.[1] ?? 0);
-	return { number, task, code, seconds, open, counts, cost, passed: !Object.keys(open).length, err };
+	return { number, task, code, seconds, open, counts, cost, passed: !Object.keys(open).length, met, asked: asked.length, broke: Object.keys(found?.broken ?? {}).length, tested: !!found?.tested, lines: found?.lines ?? 0, err };
 }
 
 async function score(kind, run, chosen) {
@@ -88,15 +98,16 @@ async function score(kind, run, chosen) {
 }
 
 const sum = (list) => list.reduce((a, b) => a + b, 0);
-const chosen = numbers.length ? numbers : tasks.map((_, i) => i + 1);
+const chosen = numbers.length ? numbers : list.map((_, i) => i + 1);
 if (real) {
 	const all = [];
 	for (let run = 1; run <= runs; run++) {
 		const results = await score("real", run, chosen);
 		all.push(...results);
-		for (const { number, task, code, open, err } of results.filter((result) => !result.passed)) console.log(`${number}. ${task.title}: ${Object.entries(open)[0].join(": ")}${code ? `\n   Liner ended with ${code}: ${err.trim().split("\n").at(-1)}` : ""}`);
+		for (const { number, task, code, open, err } of results.filter((result) => !result.passed)) console.log(`${number}. ${task.title}: ${Object.entries(open).map((part) => part.join(": ")).slice(0, isHard ? 20 : 1).join("\n   ")}${code ? `\n   Liner ended with ${code}: ${err.trim().split("\n").at(-1)}` : ""}`);
 		console.log(`Run ${run}: ${results.filter((result) => result.passed).length} of ${results.length} right`);
 	}
+	if (isHard) console.log(`Of what was asked: ${((sum(all.map((r) => r.met)) / sum(all.map((r) => r.asked))) * 100).toFixed(1)}% (${sum(all.map((r) => r.met))} of ${sum(all.map((r) => r.asked))}). Broke ${sum(all.map((r) => r.broke))} things that worked. ${all.filter((r) => r.tested).length} of ${all.length} left a test that catches their change. Lines added: ${(sum(all.map((r) => r.lines)) / all.length).toFixed(0)} a task.`);
 	const passed = all.filter((result) => result.passed).length;
 	const seconds = all.map((result) => result.seconds).sort((a, b) => a - b);
 	const [input, cached, output] = [0, 1, 2].map((i) => sum(all.map((result) => result.counts[i])));
@@ -107,7 +118,7 @@ if (real) {
 	let wrong = 0;
 	for (const [kind, want] of [["idle", false], ["right", true]]) {
 		const results = await score(kind, 1, chosen);
-		const odd = results.filter(({ code, passed, open, task }) => code !== 0 || passed !== want || (!want && !open[task.title]));
+		const odd = results.filter(({ code, passed, open, task }) => code !== 0 || passed !== want || (!want && !isHard && !open[task.title]));
 		for (const { number, task, code, open, err } of odd) console.log(`FAIL ${kind} ${number}. ${task.title}: ended with ${code}, ${JSON.stringify(open).slice(0, 300)}\n  ${err.trim().split("\n").slice(-3).join("\n  ")}`);
 		console.log(`${odd.length ? "FAIL" : "PASS"} a model that ${want ? "does every task" : "does nothing"} scores ${results.filter((result) => result.passed).length} of ${results.length}`);
 		wrong += odd.length;

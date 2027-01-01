@@ -1,0 +1,129 @@
+/// A second look at a change before its agent ends: by the agent itself, or by another one that did not write it.
+namespace liner
+
+@derive(Copy, Eq)
+pub enum Review {
+    Off,
+    /// The agent goes through the task once more. That costs one more request or a few.
+    Own,
+    /// An agent with a conversation of its own tries the change and reports, and the first one repairs it.
+    Other,
+}
+
+pub fn review_named(name: str) -> Review fails { Stop } {
+    match name {
+        "" | "off" => Review.Off,
+        "self" => Review.Own,
+        "agent" => Review.Other,
+        _ => fail Stop { why: "the review can be self (an agent looks at its change again), agent (another agent tries it) or off, not $name" },
+    }
+}
+
+/// How much of what was asked a second look repeats, and how much of the change a reviewer is shown.
+priv const ASKED_AGAIN: u64 = 8_000
+priv const CHANGE_TOLD: u64 = 24_000
+
+/// What both kinds of a second look say when all is well.
+priv const ALL_WELL: str = "Nothing to change"
+
+/// Whether a second look found nothing. A longer text that only begins so can still say what is wrong.
+pub fn found_nothing(words: str) -> bool {
+    let text = words.trim()
+    text.starts_with(ALL_WELL) && text.len() < ALL_WELL.len() + 80 && !std.text.ascii_lower_str(text).contains("except") && !std.text.ascii_lower_str(text).contains(" but ")
+}
+
+/// The latest of `said` that fit, oldest first. The very latest is always there, if need be cut.
+pub fn asked_text(said: Vec<str>) -> str {
+    let from = said.len()
+    let size: u64 = 0
+    while from > 0 && size + said[from - 1].len() <= ASKED_AGAIN {
+        from -= 1
+        size += said[from].len()
+    }
+    if from < said.len() { return std.text.join(said.slice(from, said.len()), "\n\n") }
+    if said.is_empty() { return "" }
+    let last = said[said.len() - 1].clone()
+    "${last[0..last.floor_char_boundary(ASKED_AGAIN)]}\n[cut here; the rest is in your conversation]"
+}
+
+/// The files of `changes`, each once. Every change has its file on the first line.
+priv fn files_of(changes: Vec<str>) -> str {
+    let names: Vec<str> = []
+    for change in changes {
+        let name = change[0..change.find("\n") ?? change.len()].clone()
+        if !names.contains(name) { names.push(name) }
+    }
+    std.text.join(names, ", ")
+}
+
+/// Asks an agent to look at its own change again. `untried` says that nothing ran since.
+pub fn look_again(said: Vec<str>, changes: Vec<str>, untried: bool) -> str {
+    "[Liner: before you end, look at your change as someone who has to find what is wrong with it. This is what was asked:\n\n<task>\n${asked_text(said)}\n</task>\n\nYou changed: ${files_of(changes)}. Read those parts again as they are now, and the project's rules that they touch. Go through the task sentence by sentence and find the code that does each thing it asks for. Then think of what breaks it: zero, nothing or something missing, the same thing twice, a failure halfway that leaves something half done, another order, and the other code that uses what you changed. Try what you are not sure of with a short script.${if untried { " You have run nothing since your last change, so also run the project's tests or its check." } else { "" }} Repair what is wrong or missing, and take out what nobody asked for. If you then changed something, give your whole final answer again. If all was right, reply with only: $ALL_WELL.]"
+}
+
+/// Asks another agent to try a change.
+pub fn review_task(said: Vec<str>, changes: Vec<str>) -> str {
+    let shown = ""
+    for at in 0..changes.len() {
+        if !shown.is_empty() && shown.len() + changes[at].len() > CHANGE_TOLD {
+            shown.push("\n\nAnd ${changes.len() - at} more in: ${files_of(changes.slice(at, changes.len()))}")
+            break
+        }
+        shown.push("\n\n${changes[at]}")
+    }
+    "Review a change that another agent has just made in this folder. This is what it was asked to do:\n\n<task>\n${asked_text(said)}\n</task>\n\nThese are its writes and edits, in order (+ added, - removed):$shown\n\nFind out whether the change does all that the task asks, by trying it. Read the changed files as they are now, what uses them, and the project's rules that they touch. Then try every single thing that the task asks for with short scripts, and what may break it: zero, nothing or something missing, the same thing twice, a failure halfway that leaves something half done, another order, and what worked before. Run the project's tests too. You can't change files of the project, and your scripts must not either: run them without a file, or keep them in the temporary folder.\n\nReport only what you have seen go wrong, what the task asks for and is not there, and code that does nothing for the task. For each: the file, what you did, what came and what should come, and by which words of the task or rule of the project. Leave out matters of taste and ideas for more. If there is nothing to report, reply with only: $ALL_WELL."
+}
+
+/// What the agent hears of the review.
+pub fn review_message(report: str) -> str {
+    "[Liner: another agent has tried your change, and reports what follows. It can be wrong, so check each point against the task and the code. Repair what is true, with the smallest change, and run what shows that it works now. Then give your whole final answer again. If no point is true, reply with only: $ALL_WELL.]\n\n$report"
+}
+
+/// Whether an agent is about to end with a change that had no second look. Work that nobody watches and the agents of Fusion have
+/// checks of their own.
+pub fn Swarm.should_review(s: Swarm, i: u64) -> bool {
+    if s.review == Review.Off || s.trial.on || (s.fusion.on && i != LEAD) || s.guard.plan || s.guard.read_only { return false }
+    let a = s.agents[i]
+    !a.reviewed && a.reviews.is_none() && !a.changes.is_empty()
+}
+
+/// Gives the change of an agent that wants to end its second look.
+pub fn Swarm.review_change(mut s: Swarm, i: u64) needs { std.sys.Host } {
+    s.agents[i].draft = s.agents[i].take_words()
+    s.agents[i].reviewed = true
+    // The second look has the reminder to run something in it.
+    s.agents[i].reminded = true
+    let changes = std.mem.replace<Vec<str>>(mut s.agents[i].changes, [])
+    // The agents of Fusion have a model that the main one is meant to check, not the other way round.
+    if s.review == Review.Own || s.fusion.on {
+        if i == LEAD { s.tell(Note.Did { text: "looking at the change again before it ends" }) }
+        s.record(i, user_message(look_again(s.agents[i].said, changes, s.agents[i].unchecked)))
+        s.ready.push_back(i)
+        return
+    }
+    if i == LEAD { s.tell(Note.Did { text: "another agent tries the change" }) }
+    s.agents[i].activity = "its change is reviewed"
+    let task = review_task(s.agents[i].said, changes)
+    let other = s.add_reviewer(i, if i == LEAD { "review" } else { "review of ${s.agents[i].name}" })
+    s.hear(other, task)
+    s.ready.push_back(other)
+}
+
+/// Goes on with an agent whose reviewer has ended, in whatever way.
+pub fn Swarm.hear_review(mut s: Swarm, reviewer: u64) needs { std.sys.Host, tls.Tls } {
+    let .Some(i) = s.agents[reviewer].reviews else { return }
+    if s.agents[i].is_settled() || s.agents[i].reviewer != .Some(reviewer) { return }
+    s.agents[i].reviewer = .None
+    let report = s.agents[reviewer].outcome.clone()
+    if s.agents[reviewer].state == State.Done && !report.trim().is_empty() && !found_nothing(report) {
+        if i == LEAD { s.tell(Note.Did { text: "going through what the review found" }) }
+        s.record(i, user_message(review_message(report)))
+    } else if i != LEAD || !s.has_pending() {
+        // A review that failed is no reason to lose the work.
+        let words = s.last_words(i)
+        s.settle(i, State.Done, words)
+        return
+    }
+    if i == LEAD { s.send_pending() }
+    s.ready.push_back(i)
+}

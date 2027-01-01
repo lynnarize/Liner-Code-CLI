@@ -98,6 +98,8 @@ pub linear struct Swarm {
     /// What agents did to files, for `/undo`, and whether that is kept.
     pub undo: Undo,
     pub can_undo: bool,
+    /// Who looks at a change again before its agent ends.
+    pub review: Review,
     /// The main agent's list for the person, and whether it is of the latest message.
     pub todo: Vec<Todo>,
     priv todo_is_new: bool,
@@ -209,6 +211,7 @@ pub fn Swarm.open(move start: Start, endpoint: Endpoint, limits: Limits, rule: R
         guard: Guard.new(rule, folder),
         undo: Undo {},
         can_undo: false,
+        review: Review.Off,
         todo: [],
         todo_is_new: false,
         questions: [],
@@ -501,6 +504,17 @@ pub fn Swarm.close(move s: Swarm) needs { std.sys.Host, tls.Tls } {
 /// The id people and the model see. Only the main agent's is 0.
 pub fn Swarm.public_id(s: Swarm, i: u64) -> u64 { if i == LEAD { 0 } else { s.first_id + i - 1 } }
 
+/// What an agent's model is asked with. A reviewer has the main agent's model, since finding mistakes takes the better one.
+priv fn Swarm.setup_of(s: Swarm, i: u64) -> Setup {
+    if i == LEAD { return s.lead.clone() }
+    let setup = s.worker.clone()
+    if s.agents[i].reviews.is_some() {
+        setup.model = s.lead.model.clone()
+        setup.effort = s.lead.effort.clone()
+    }
+    setup
+}
+
 priv fn Swarm.index_of(s: Swarm, id: u64) -> Option<u64> {
     if id < s.first_id || id - s.first_id + 1 >= s.agents.len() { .None } else { .Some(id - s.first_id + 1) }
 }
@@ -511,6 +525,27 @@ priv fn Swarm.add_agent(mut s: Swarm, name: str) -> u64 {
     s.bodies.push_linear(.None)
     i
 }
+
+/// Adds an agent that tries the change of agent `i`. Nobody else hears of what it says.
+pub fn Swarm.add_reviewer(mut s: Swarm, i: u64, name: str) -> u64 needs { std.sys.Host } {
+    let other = s.add_agent(name)
+    s.session.agent_started(s.public_id(other), name)
+    s.agents[other].reviews = .Some(i)
+    s.agents[other].reads_only = true
+    s.agents[other].reported = true
+    s.agents[i].reviewer = .Some(other)
+    other
+}
+
+/// What an agent said last. When its second look found nothing, that is what it had said before.
+pub fn Swarm.last_words(mut s: Swarm, i: u64) -> str {
+    let words = s.agents[i].take_words()
+    let draft = std.mem.replace<str>(mut s.agents[i].draft, "")
+    if !draft.trim().is_empty() && (words.trim().is_empty() || found_nothing(words)) { draft } else { words }
+}
+
+/// Whether the person has said something that the main agent has not heard.
+pub fn Swarm.has_pending(s: Swarm) -> bool { !s.pending.is_empty() }
 
 /// Adds `message` to an agent's conversation and to the session file.
 pub fn Swarm.record(mut s: Swarm, i: u64, message: str) needs { std.sys.Host } {
@@ -528,7 +563,7 @@ priv fn Swarm.hear_with(mut s: Swarm, i: u64, text: str, pictures: Vec<Picture>)
 
 /// Whether an agent's model takes images, as far as anyone can tell.
 pub fn Swarm.sight(s: Swarm, i: u64) -> Sight {
-    let model = if i == LEAD { s.lead.model.clone() } else { s.worker.model.clone() }
+    let model = s.setup_of(i).model
     if s.blind.contains(model) { Sight.Blind } else { sight_of(model) }
 }
 
@@ -539,7 +574,7 @@ priv fn Swarm.turns_blind(mut s: Swarm, i: u64, why: str) -> bool needs { std.sy
     if a.pictures == 0 || sight == Sight.Blind || !(a.status == 400 || a.status == 404 || a.status == 415 || a.status == 422) { return false }
     // A model that is known to see has another reason, unless the service names the images.
     if sight == Sight.Sees && !std.text.ascii_lower_str(why).contains("image") { return false }
-    let model = if i == LEAD { s.lead.model.clone() } else { s.worker.model.clone() }
+    let model = s.setup_of(i).model
     s.blind.push(model.clone())
     s.tell(Note.Trouble { text: "${short_name(model)} did not take the images, so it goes on without them: $why" })
     s.ready.push_back(i)
@@ -679,7 +714,7 @@ priv fn Swarm.ask(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.sys.T
     }
     s.agents[i].begin_request(endpoint.provider.format)
     s.agents[i].activity = if s.agents[i].compacting { "shortening its conversation" } else { "thinking" }
-    let setup = if i == LEAD { s.lead.clone() } else { s.worker.clone() }
+    let setup = s.setup_of(i)
     let conversation = "${s.session.id}-${s.public_id(i)}"
     let body = if s.agents[i].compacting && s.agents[i].too_long > 0 {
         // The whole conversation would be too long again, so the agent gets its text, cut more each time that it still does not fit.
@@ -859,7 +894,7 @@ priv fn Swarm.finish_reply(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, 
         s.agents_usage.cached += s.agents[i].reply.usage.cached
         s.agents_usage.output += s.agents[i].reply.usage.output
     }
-    add_use(mut s.by_model, if i == LEAD { s.lead.model } else { s.worker.model }, s.agents[i].reply.usage)
+    add_use(mut s.by_model, s.setup_of(i).model, s.agents[i].reply.usage)
     if s.agents[i].compacting {
         match s.agents[i].ending() {
             Ending.Retry { why } => s.retry(i, why),
@@ -889,6 +924,10 @@ priv fn Swarm.finish_reply(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, 
                 s.ready.push_back(i)
                 return
             }
+            if s.should_review(i) {
+                s.review_change(i)
+                return
+            }
             if s.should_check(i) {
                 let _ = s.agents[i].take_words()
                 s.agents[i].reminded = true
@@ -905,7 +944,7 @@ priv fn Swarm.finish_reply(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, 
                 s.check_work(i)
                 return
             }
-            let last = s.agents[i].take_words()
+            let last = s.last_words(i)
             s.settle(i, State.Done, last)
         },
         Ending.Tools => {
@@ -959,7 +998,7 @@ priv fn Swarm.go_on(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.
 /// Whether an agent is about to end without having tried what it changed. Work that nobody watches and the agents of Fusion have
 /// checks of their own.
 priv fn Swarm.should_check(s: Swarm, i: u64) -> bool {
-    if s.trial.on || (s.fusion.on && i != LEAD) || s.guard.plan || s.guard.read_only || (s.guard.rule == Rule.Refuse && s.guard.boxing != Boxing.Closed) { return false }
+    if s.agents[i].reviews.is_some() || s.trial.on || (s.fusion.on && i != LEAD) || s.guard.plan || s.guard.read_only || (s.guard.rule == Rule.Refuse && s.guard.boxing != Boxing.Closed) { return false }
     s.agents[i].unchecked && !s.agents[i].reminded
 }
 
@@ -1031,12 +1070,14 @@ pub fn Swarm.settle(mut s: Swarm, i: u64, state: State, outcome: str) needs { st
     if s.fusion.on { s.agents[i].outcome.push(s.take_changes(i)) }
     // The session file still has it.
     s.agents[i].forget()
+    s.agents[i].changes = []
     // Nobody watches this work, so its log says why.
     let why = if s.trial.on && state == State.Failed { ", ${one_line(outcome)}" } else { "" }
     s.tell(Note.Agent { text: "agent ${s.agents[i].id} (${s.agents[i].name}): ${state_name(state)}$why" })
     if s.trial.on && state != State.Done { s.put_aside(i) }
     s.answer_waits()
     if s.trial.on { s.wake_lead() }
+    if s.agents[i].reviews.is_some() { s.hear_review(i) }
 }
 
 /// Takes back an agent's request, commands and pauses.
@@ -1049,6 +1090,11 @@ priv fn Swarm.release(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
     s.jobs.retain { job => job.agent != i }
     s.searches.retain { search => search.agent != i }
     s.naps.retain { nap => nap.id != i }
+    if s.agents[i].reviewer is .Some(other) {
+        // First forgotten, so that its end does not wake the agent that is being stopped.
+        s.agents[i].reviewer = .None
+        s.stop(other)
+    }
 }
 
 priv fn Swarm.stop(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
@@ -1090,7 +1136,7 @@ pub fn Swarm.outcome_of(s: Swarm, id: u64) -> Option<str> {
 }
 
 /// Adds what the person said meanwhile to the main agent's conversation.
-priv fn Swarm.send_pending(mut s: Swarm) needs { std.sys.Host } {
+pub fn Swarm.send_pending(mut s: Swarm) needs { std.sys.Host } {
     s.send_heard()
     for said in std.mem.replace<Vec<Said>>(mut s.pending, []) { s.hear_with(LEAD, said.text, said.pictures) }
 }
@@ -1337,7 +1383,8 @@ priv fn first_line(text: str) -> str {
 priv fn Swarm.start_agents(mut s: Swarm, tasks: Vec<Task>) -> ToolResult needs { std.sys.Host } {
     if tasks.is_empty() { return failed("agents is empty") }
     let running: u64 = 0
-    for i in 1..s.agents.len() { if !s.agents[i].is_settled() { running += 1 } }
+    // An agent rests while another one reviews it, so the two count as one.
+    for i in 1..s.agents.len() { if !s.agents[i].is_settled() && s.agents[i].reviews.is_none() { running += 1 } }
     if running + tasks.len() > s.limits.max_agents {
         return failed("at most ${s.limits.max_agents} agents can run at once and $running are running; none were started")
     }

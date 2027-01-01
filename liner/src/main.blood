@@ -21,6 +21,7 @@ priv struct Args {
     @cli.Command(last_wins: true, value_name: "N", help: "model turns each agent may take (default: 200)") max_turns: Option<u64>,
     @cli.Command(help: "run commands and change files anywhere without asking") allow_commands: bool,
     @cli.Command(last_wins: true, value_name: "MODE", help: "on runs the commands of agents in a sandbox, without asking: they write only in this folder, find no keys and have no network. net leaves them the network, and they ask as usual. off is the default. Mac and Linux only, and Linux needs bubblewrap") sandbox: Option<str>,
+    @cli.Command(last_wins: true, value_name: "WHO", help: "who looks at a change again before its agent ends: self is the agent itself, agent is another one that tries the change, and off is the default. Both cost more requests. Not for work and the agents of Fusion, which have checks of their own") review: Option<str>,
     @cli.Command(help: "plan mode: agents only look and propose a plan. In the chat, you then say whether they go ahead") plan: bool,
     @cli.Command(last_wins: true, value_name: "TOKENS", help: "shorten a conversation once it is this long, or 0 for never (default: 150000)") compact_at: Option<u64>,
     @cli.Command(last_wins: true, value_name: "URL", help: "server to use instead of the provider's") base_url: Option<str>,
@@ -85,6 +86,9 @@ priv fn run(args: Args) -> u8
     if args.plan && (works || for_app) { fail Stop { why: "--plan is for the chat and for --prompt" } }
     settings.sandbox = args.sandbox.clone() ?? settings.sandbox
     let boxing = boxing_named(settings.sandbox)?
+    settings.review = args.review.clone() ?? settings.review
+    let review = review_named(settings.review)?
+    if works && args.review.is_some() { fail Stop { why: "--review is for the chat, for --prompt and for acp: work checks its changes itself" } }
     if args.chat && !for_app { fail Stop { why: "--chat goes with acp: liner-code acp --chat" } }
     if for_app { return serve(args, settings, limits, folder, move roots)? }
     let sessions = session_folder(folder)
@@ -128,6 +132,7 @@ priv fn run(args: Args) -> u8
         if args.effort is .Some(effort) { if effort != swarm.effort() { swarm.set_effort(effort) } }
     }
     swarm.can_undo = true
+    swarm.review = review
     swarm.box_in(boxing, folder, [], [folder.clone()])?
     swarm.guard.plan = args.plan
     if choice.sidekick.is_some() { swarm.fuse(choice.sidekick, agents_at) }
@@ -189,6 +194,7 @@ priv fn serve(args: Args, settings: Settings, limits: Limits, folder: str, move 
     let swarm = Swarm.open(move start, unconnected(provider), limits, if args.allow_commands { Rule.Allow } else { Rule.Each }, folder, move roots)?
     defer swarm.close()
     swarm.talks_only = args.chat
+    swarm.review = review_named(settings.review)?
     if !args.chat { swarm.box_in(boxing_named(settings.sandbox)?, folder, [], [folder.clone()])? }
     swarm.guard.sites = settings.sites.clone()
     if args.fusion is .Some(wanted) {
