@@ -1,7 +1,7 @@
 // Runs `liner-code work` against a small scripted model: agents that are wrong at first, that change the same line, that
 // try to push, a Liner that is killed, a budget that runs out, a service that goes away. All cases run at once.
 // Usage: node bench/work.mjs [CASE...], and with SANDBOX=on or net in front, the same in the sandbox
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -89,8 +89,13 @@ const cases = {
 			main: [[start(["part", "test -f part.txt"])], [["wait_agents", {}]], ...Array(20).fill((last) => (last.includes("Liner was started again") ? [write("end.txt", "x\n")] : last.startsWith("Wrote") ? "RESUMED" : [bash("sleep 0.1")]))],
 			part: [[write("part.txt", "x\n")], "PART"],
 		},
-		verify: async ({ status, git, run, wait }) => {
+		verify: async ({ status, home, git, run, wait }) => {
 			const wrong = [!status.includes("stopped at its limit: it has used its 6000 tokens") && `it did not stop at its limit: ${status}`, !status.includes("(still fails)") && "it does not say how the check goes", git("show", "BRANCH:part.txt") !== "x" && "finished work was lost"];
+			// Work that says it has stopped can still be ending, and then holds on to its lock for a moment.
+			if (process.platform === "linux") {
+				spawn("flock", [join(home, "work", /Work (\w+)/.exec(status)[1], ".run.lock"), "sleep", "0.5"]);
+				await sleep(100);
+			}
 			const refused = run("work", "resume", /Work (\w+)/.exec(status)[1]);
 			if (!refused.stderr.includes("say how much more")) wrong.push("it went on without a new limit");
 			run("work", "resume", /Work (\w+)/.exec(status)[1], "--max-tokens", "9000");
@@ -191,7 +196,7 @@ async function attempt(name, { check, setup, budget = ["--budget", "1"], agents,
 		const status = await wait();
 		const id = /Work (\w+)/.exec(status)?.[1];
 		const git = (...args) => { try { return plain(...args.map((arg) => arg.replace("BRANCH", `liner/${id}`).replace("ID", id))); } catch (error) { return `git failed: ${error.message}`; } };
-		wrong.push(...(await verify({ status, git, repo, remote, run, wait })).filter(Boolean));
+		wrong.push(...(await verify({ status, home, git, repo, remote, run, wait })).filter(Boolean));
 		if (existsSync(join(home, "work", id, "repo.git"))) wrong.push("the copy of the repository was left");
 		if (wrong.length) wrong.push(`\n${status}\n${readFileSync(join(home, "work", id, "log"), "utf8").replaceAll(/^.*: done\n/gm, "").slice(-3000)}`);
 	}
