@@ -23,6 +23,8 @@ pub struct Guard {
     pub rule: Rule,
     /// Whether no file may change, whatever the rule.
     pub read_only: bool = false,
+    /// Whether agents only plan. What may change something is asked about each time, whatever the rule.
+    pub plan: bool = false,
     /// Whether somebody is there to ask.
     pub attended: bool = true,
     /// The working folder, with every link resolved.
@@ -44,6 +46,7 @@ pub struct Question {
 pub fn Guard.new(rule: Rule, folder: str) -> Guard { Guard { rule, folder: folder.clone() } }
 
 pub fn Guard.allows(g: Guard, tool: Tool) -> bool needs { std.sys.Fs } {
+    if g.plan && !looks_only(tool) { return false }
     if tool is Tool.Bash { command } {
         let harm = harm_in(command)
         if g.rule == Rule.Alone { return harm == Harm.None || harm == Harm.OwnWork }

@@ -18,6 +18,7 @@ priv struct Args {
     @cli.Command(last_wins: true, value_name: "N", help: "shell commands that may run at once (default: 4)") max_commands: Option<u64>,
     @cli.Command(last_wins: true, value_name: "N", help: "model turns each agent may take (default: 200)") max_turns: Option<u64>,
     @cli.Command(help: "run commands and change files anywhere without asking") allow_commands: bool,
+    @cli.Command(help: "plan mode: agents only look and propose a plan. In the chat, you then say whether they go ahead") plan: bool,
     @cli.Command(last_wins: true, value_name: "TOKENS", help: "shorten a conversation once it is this long, or 0 for never (default: 150000)") compact_at: Option<u64>,
     @cli.Command(last_wins: true, value_name: "URL", help: "server to use instead of the provider's") base_url: Option<str>,
     @cli.Command(last_wins: true, value_name: "FILE", help: "PEM certificates to trust instead of the system's") ca_file: Option<str>,
@@ -72,6 +73,7 @@ priv fn run(args: Args) -> u8
     let asked = WorkArgs { check: args.check.clone() ?? "", setup: args.setup.clone() ?? "", budget: args.budget.clone() ?? "", max_tokens: args.max_tokens ?? 0, hours: args.hours.clone() ?? "", ca_file: args.ca_file.clone() ?? "" }
     if works && is_about_work(args.message) { return tend_work(args.message, asked, folder)? }
     let for_app = args.message.len() == 1 && args.message[0] == "acp" && args.prompt.is_none()
+    if args.plan && (works || for_app) { fail Stop { why: "--plan is for the chat and for --prompt" } }
     if args.chat && !for_app { fail Stop { why: "--chat goes with acp: liner-code acp --chat" } }
     if for_app { return serve(args, settings, limits, folder, move roots)? }
     let sessions = session_folder(folder)
@@ -109,13 +111,19 @@ priv fn run(args: Args) -> u8
         if args.model is .Some(model) { if model != swarm.lead_model() { swarm.set_lead_model(model) } }
         if args.effort is .Some(effort) { if effort != swarm.effort() { swarm.set_effort(effort) } }
     }
+    swarm.can_undo = true
+    swarm.guard.plan = args.plan
     if !chat {
         swarm.guard.attended = false
-        swarm.say(prompt)
+        swarm.say(with_plan_note(prompt, args.plan, swarm.agents[0].said))
         return run_once(mut swarm)?
     }
     let app = App.new(settings, extras)
-    if saved is .Some(old) { app.replay(old) }
+    if saved is .Some(old) {
+        app.replay(old)
+        // A plan that nobody agreed to still holds.
+        if was_planning(old.said) { swarm.guard.plan = true }
+    }
     if !args.message.is_empty() { app.send(mut swarm, std.text.join(args.message, " ")) }
     let status = run_app(mut swarm, mut app)?
     if !swarm.session.is_empty() { let _ = try std.sys.Stdio.write_out("Continue with: liner-code --resume ${swarm.session.id}\n") }

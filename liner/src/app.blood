@@ -10,6 +10,7 @@ priv const READ_FIRST_NS: u64 = 400_000_000
 priv const AGENT_LIST_WIDTH: u16 = 38
 priv const MAX_EDITOR_LINES: u64 = 8
 priv const MAX_MENU_LINES: u64 = 8
+priv const MAX_TODO_LINES: u64 = 6
 
 /// A line of a menu.
 priv struct Item {
@@ -63,6 +64,10 @@ pub struct App {
     /// The service whose key is being typed, and the key so far.
     priv key_for: Option<Provider> = .None,
     priv key: str = "",
+    /// Whether the main agent worked when the chat last looked.
+    priv was_busy: bool = false,
+    /// From when on the plan that the main agent proposed can be agreed to, or 0 without one.
+    priv plan_from_ns: u64 = 0,
     /// Text on its way to the clipboard.
     priv clip: str = "",
 }
@@ -75,6 +80,9 @@ priv fn commands() -> Vec<Item> {
         item("/show", "show an agent's last words: /show 3"),
         item("/stop", "stop an agent, or everything: /stop 3"),
         item("/ask", "ask before commands, or stop asking: /ask on, /ask off"),
+        item("/plan", "only plan until you agree: /plan add a login page, /plan off"),
+        item("/undo", "take back what agents wrote and edited after your last message"),
+        item("/redo", "bring back what /undo took back"),
         item("/new", "start a new conversation"),
         item("/resume", "go on with an earlier conversation"),
         item("/name", "name this conversation: /name fix the login"),
@@ -93,6 +101,8 @@ priv fn commands() -> Vec<Item> {
 priv const HELP: str = "Enter sends, Alt+Enter or Ctrl+J starts a new line.
 Up and Down recall your messages. Page Up and Page Down scroll the chat.
 Ctrl+O shows all of every output and change, or only a few lines.
+Shift+Tab turns plan mode on or off. In it, nothing changes until you agree to the plan.
+/undo takes back what agents wrote and edited, but not what commands did.
 Esc stops the agents. Ctrl+C clears the message, then stops the agents, then quits.
 @ finds a file to mention. !command runs a command of yours and tells the agent what it printed. !!command only runs it.
 A message sent while the main agent works reaches it with its next request.
@@ -116,11 +126,12 @@ pub fn App.replay(mut a: App, saved: Saved) {
                     if text.starts_with(OWN_COMMAND) {
                         let entry = a.transcript.add_call("you ran a command")
                         a.transcript.attach(entry, text[OWN_COMMAND.len()..text.len()].trim(), false)
-                    } else { a.transcript.add(Kind.User, short_form(text)) }
+                    } else if is_note(text) { a.transcript.add(Kind.Info, text.split("\n")[0]) } else { a.transcript.add(Kind.User, short_form(text)) }
                 },
                 Part.Model { text } => a.transcript.add(Kind.Model, text),
                 Part.Call { call } => {
                     let tool = tool_of(call)
+                    if tool is Tool.Todo { .. } { continue }
                     // Another app may have offered tools that this chat does not have.
                     let entry = a.transcript.add_call(if tool is Tool.Bad { .. } { call.name.clone() } else { headline(tool) })
                     a.transcript.attach(entry, diff_of(tool), true)
@@ -149,6 +160,11 @@ priv fn App.take_notes(mut a: App, mut s: Swarm) -> bool {
             Note.Did { text } => a.transcript.add(Kind.Did, text),
             Note.Call { at, tool, change, .. } => {
                 if at == 0 { a.calls.clear() }
+                // The list has a place of its own.
+                if tool is Tool.Todo { .. } {
+                    a.calls.push(std.u64.MAX)
+                    continue
+                }
                 let entry = a.transcript.add_call(headline(tool))
                 a.transcript.attach(entry, change, true)
                 a.calls.push(entry)
@@ -173,11 +189,11 @@ priv fn App.show_question(mut a: App, s: Swarm) needs { std.sys.Clock } {
     let agent = s.agents[q.agent].clone()
     let who = if q.agent == 0 { "The main agent" } else { "Agent ${agent.id} (${agent.name})" }
     match q.tool {
-        Tool.Bash { command } => a.question.ask(match harm_in(command) {
+        Tool.Bash { command } => a.question.ask(if s.guard.plan && harm_in(command) == Harm.None && !looks_only(q.tool) { "$who only plans, but this may change something:" } else { match harm_in(command) {
             Harm.Shared => "$who wants to overwrite or delete something that others see:",
             Harm.OwnWork => "$who wants to throw work away:",
             _ => "$who wants to run:",
-        }, command),
+        } }, command),
         Tool.Write { path, content } => a.question.ask("$who wants to write a file outside this folder, or one of Git's:", "$path\n\n$content"),
         Tool.Edit { path, changes } => {
             let detail = path.clone()
@@ -191,8 +207,52 @@ priv fn App.show_question(mut a: App, s: Swarm) needs { std.sys.Clock } {
     a.shown = Shown { number: q.number, from_ns: std.sys.Clock.now() + READ_FIRST_NS }
 }
 
-priv fn answers(q: Question) -> Vec<(Answer, Item)> {
+/// Shows that the main agent has proposed a plan, once it has ended with one.
+priv fn App.notice_plan(mut a: App, s: Swarm) needs { std.sys.Clock } {
+    let busy = s.is_busy()
+    if busy { a.plan_from_ns = 0 }
+    if a.was_busy && !busy && s.guard.plan && s.agents[0].state == State.Done && has_plan(s.agents[0].outcome) {
+        a.plan_from_ns = std.sys.Clock.now() + READ_FIRST_NS
+        a.chosen = 0
+    }
+    a.was_busy = busy
+}
+
+/// Whether the menu asks if the plan is good. A message being typed comes first.
+priv fn App.offers_plan(a: App, s: Swarm) -> bool {
+    a.plan_from_ns > 0 && s.guard.plan && a.picking == Picking.Nothing && a.key_for.is_none() && a.editor.is_empty() && !a.is_asking(s)
+}
+
+priv fn plan_answers(s: Swarm) -> Vec<Item> {
+    let no = item("No", "keep planning, and say what to change")
+    if s.guard.rule == Rule.Allow { return [item(YES, "go ahead"), no] }
+    [item(YES, "go ahead, and ask before commands"), item("Yes to everything", "go ahead, and run commands without asking until you quit"), no]
+}
+priv const YES: str = "Yes"
+
+priv fn App.answer_plan(mut a: App, mut s: Swarm, value: str) needs { std.sys.Host, tls.Tls, std.os.Libc, http.HostLookup } {
+    a.plan_from_ns = 0
+    a.chosen = 0
+    if value == "No" { return }
+    a.set_plan(mut s, false)
+    if value != YES {
+        s.guard.rule = Rule.Allow
+        s.release_allowed()
+    }
+    a.send(mut s, GO_AHEAD)
+}
+
+/// Turns plan mode on or off.
+priv fn App.set_plan(mut a: App, mut s: Swarm, on: bool) needs { std.sys.Host, std.os.Libc } {
+    a.plan_from_ns = 0
+    s.guard.plan = on
+    if !on { s.release_allowed() }
+}
+
+priv fn answers(q: Question, plans: bool) -> Vec<(Answer, Item)> {
     let out: Vec<(Answer, Item)> = [(Answer.Yes, item("Yes", "just this once"))]
+    // No other yes would count while agents only plan.
+    if plans && !looks_only(q.tool) { return [(Answer.Yes, item("Yes", "just this once")), (Answer.No, item("No", "the agent goes on without it"))] }
     if q.tool is Tool.Bash { command } {
         let harm = harm_in(command)
         // A yes to everything does not cover what others would suffer from, and a yes to git does not cover lost work either.
@@ -229,7 +289,9 @@ priv fn App.update_menu(mut a: App, s: Swarm) needs { std.sys.Host } {
         let wanted = std.text.ascii_lower_str(text.trim())
         for i in a.options { if std.text.ascii_lower_str("${i.label} ${i.note}").contains(wanted) { a.menu.push(i.clone()) } }
     } else if a.is_asking(s) {
-        for (_, i) in answers(s.questions[0]) { a.menu.push(i.clone()) }
+        for (_, i) in answers(s.questions[0], s.guard.plan) { a.menu.push(i.clone()) }
+    } else if a.offers_plan(s) {
+        a.menu = plan_answers(s)
     } else if text.starts_with("/") && !text.contains(" ") && !text.contains("\n") {
         for i in commands() { if i.value.starts_with(text) { a.menu.push(i.clone()) } }
         for t in a.extras.templates { if "/${t.name}".starts_with(text) { a.menu.push(item("/${t.name}", t.description)) } }
@@ -291,6 +353,10 @@ priv fn App.on_key(mut a: App, mut s: Swarm, event: terminal.Event, code: u32, m
         a.transcript.toggle_fold()
         return After.GoOn
     }
+    if code == terminal.KEY_TAB && mods == terminal.MOD_SHIFT && a.picking == Picking.Nothing {
+        a.set_plan(mut s, !s.guard.plan)
+        return After.GoOn
+    }
     if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), event) {
         if a.picking != Picking.Nothing {
             a.stop_picking()
@@ -317,7 +383,7 @@ priv fn App.on_key(mut a: App, mut s: Swarm, event: terminal.Event, code: u32, m
             a.stop_picking()
         } else if s.is_active() {
             a.interrupt(mut s)
-        } else if !a.menu.is_empty() { a.editor.clear() }
+        } else if a.offers_plan(s) { a.plan_from_ns = 0 } else if !a.menu.is_empty() { a.editor.clear() }
         return After.GoOn
     }
     if !a.menu.is_empty() {
@@ -332,7 +398,7 @@ priv fn App.on_key(mut a: App, mut s: Swarm, event: terminal.Event, code: u32, m
         }
         if a.is_asking(s) && code == terminal.KEY_ENTER {
             if kind == terminal.KEY_REPEAT || std.sys.Clock.now() < a.shown.from_ns { return After.GoOn }
-            let (answer, choice) = answers(s.questions[0])[a.chosen].clone()
+            let (answer, choice) = answers(s.questions[0], s.guard.plan)[a.chosen].clone()
             a.chosen = 0
             let q = s.questions[0].clone()
             let who = if q.agent == 0 { "the main agent" } else { "agent ${s.agents[q.agent].id}" }
@@ -340,7 +406,11 @@ priv fn App.on_key(mut a: App, mut s: Swarm, event: terminal.Event, code: u32, m
             s.answer(answer)
             return After.GoOn
         }
-        if !a.is_asking(s) && (code == terminal.KEY_TAB || (code == terminal.KEY_ENTER && mods == 0)) {
+        if a.offers_plan(s) && code == terminal.KEY_ENTER {
+            if kind != terminal.KEY_REPEAT && std.sys.Clock.now() >= a.plan_from_ns { a.answer_plan(mut s, a.menu[a.chosen].value.clone()) }
+            return After.GoOn
+        }
+        if !a.is_asking(s) && !a.offers_plan(s) && (code == terminal.KEY_TAB || (code == terminal.KEY_ENTER && mods == 0)) {
             let value = a.menu[a.chosen].value.clone()
             a.chosen = 0
             if a.picking != Picking.Nothing {
@@ -425,7 +495,8 @@ pub fn App.send(mut a: App, mut s: Swarm, text: str) needs { std.sys.Host, tls.T
         return
     }
     a.transcript.add(Kind.User, short_form(text))
-    s.say(text)
+    a.plan_from_ns = 0
+    s.say(with_plan_note(text, s.guard.plan, s.agents[0].said))
 }
 
 /// Keys while an API key is typed. It is never shown, and never part of the conversation.
@@ -465,7 +536,9 @@ priv fn App.interrupt(mut a: App, mut s: Swarm) needs { std.sys.Host, tls.Tls } 
     a.take_notes(mut s)
     a.transcript.add(Kind.Info, "Stopped. Your next message continues from here.")
     // Messages that never reached the model go back to the editor.
-    if !unsent.is_empty() && a.editor.is_empty() { a.editor.set_text(std.text.join(unsent, "\n")) }
+    let typed: Vec<str> = []
+    for text in unsent { typed.push(without_plan_note(text)) }
+    if !typed.is_empty() && a.editor.is_empty() { a.editor.set_text(std.text.join(typed, "\n")) }
 }
 
 priv fn App.stop_picking(mut a: App) {
@@ -513,12 +586,13 @@ priv fn App.begin(mut a: App, mut s: Swarm, choice: Choice) needs { std.sys.Host
     }
 }
 
-priv fn App.resume(mut a: App, mut s: Swarm, id: str) needs { std.sys.Host, tls.Tls, http.HostLookup } {
+priv fn App.resume(mut a: App, mut s: Swarm, id: str) needs { std.sys.Host, tls.Tls, std.os.Libc, http.HostLookup } {
     try {
         let saved = load_session(session_folder(s.folder), id)?
         let provider = provider_named(a.settings, saved.setup.provider)?
         let endpoint = connect(provider)?
         s.begin(saved_start(s.folder, saved, .None), endpoint)
+        a.set_plan(mut s, was_planning(saved.said))
         a.transcript.clear()
         a.calls.clear()
         a.replay(saved)
@@ -682,6 +756,23 @@ Disk, without what commands did: ${s.disk_use()}")
             },
             _ => a.transcript.add(Kind.Trouble, "say /ask on or /ask off"),
         },
+        "/plan" => match rest {
+            "off" => {
+                a.set_plan(mut s, false)
+                a.transcript.add(Kind.Info, "Plan mode is off. Agents can change files.")
+            },
+            _ => {
+                a.set_plan(mut s, true)
+                if rest.is_empty() || rest == "on" { a.transcript.add(Kind.Info, "Plan mode is on. Nothing changes until you agree to a plan.") } else { a.send(mut s, rest) }
+            },
+        },
+        "/undo" | "/redo" => {
+            let moved: Result<str, Stop> = if s.is_active() { .Err(Stop { why: "stop the agents first, with Esc" }) } else { try s.move_files(name == "/undo", rest == "anyway") }
+            match moved {
+                .Ok(text) => a.transcript.add(Kind.Info, text),
+                .Err(e) => a.transcript.add(Kind.Trouble, e.why),
+            }
+        },
         "/new" => a.begin(mut s, choice_of(s)),
         _ => a.use_extra(mut s, name, rest),
     }
@@ -738,7 +829,7 @@ pub fn as_markdown(messages: Vec<str>) -> str {
     for message in messages {
         for part in parts_in(message) ?? [] {
             match part {
-                Part.User { text } => out.push("\n## You\n\n$text\n"),
+                Part.User { text } => out.push("\n## You\n\n${without_plan_note(text)}\n"),
                 Part.Model { text } => out.push("\n$text\n"),
                 Part.Call { call } => out.push("\n- ${headline(tool_of(call))}\n"),
                 Part.Result { result, .. } => if !result.text.trim().is_empty() {
@@ -780,7 +871,9 @@ pub fn App.draw(mut a: App, s: Swarm, now: u64, mut v: tui.View<u8>) {
     // A long question starts at its beginning.
     if asking && a.question_height == 0 { a.question.scroll(true, a.question.height(), question_rows) }
     if asking { a.question_height = question_rows }
-    let used = menu_rows + editor_lines + 2 + 2 + below + question_rows
+    // Once all is done, one line is enough.
+    let todo_rows = if s.todo.is_empty() { 0 } else if todo_done(s.todo) == s.todo.len() { 1 } else { 1 + std.num.min(std.num.min(s.todo.len(), MAX_TODO_LINES), rows / 5) }
+    let used = menu_rows + editor_lines + 2 + 2 + below + question_rows + todo_rows
     let height = if rows > used + 1 { rows - used } else { 1 }
     let chat_cols = if beside { cols - AGENT_LIST_WIDTH.to_u64() } else { cols }
     a.chat_height = height
@@ -798,6 +891,9 @@ pub fn App.draw(mut a: App, s: Swarm, now: u64, mut v: tui.View<u8>) {
         }
         if below > 0 {
             v.col(tui.Box { width: .Fill, height: .Fixed { cells: below.to_u16() }, clip: true }) { mut v => draw_agents(s, th, below, mut v) }
+        }
+        if todo_rows > 0 {
+            v.col(tui.Box { width: .Fill, height: .Fixed { cells: todo_rows.to_u16() }, clip: true }) { mut v => draw_todo(s.todo, todo_rows, th, mut v) }
         }
         if question_rows > 0 {
             v.col(tui.Box { width: .Fill, height: .Fixed { cells: question_rows.to_u16() }, clip: true }) { mut v => draw_lines(a.question.visible(question_rows), th, mut v) }
@@ -831,7 +927,11 @@ priv fn App.hint(a: App, s: Swarm) -> str {
         Picking.Service => "Choose the service: Up, Down, Enter",
         Picking.Login => "Whose key do you want to save? Up, Down, Enter",
         Picking.Session => "Choose the conversation: Up, Down, Enter, or type to search",
-        Picking.Nothing => if !a.is_asking(s) {
+        Picking.Nothing => if a.offers_plan(s) {
+            "Go ahead with this plan? Up, Down and Enter answer. You can also type a message"
+        } else if s.guard.plan && !a.is_asking(s) {
+            "Say what to plan. Shift+Tab leaves plan mode"
+        } else if !a.is_asking(s) {
             "Say what to do, or / for commands"
         } else if more == 0 { "Up, Down and Enter answer. You can also type a message" } else { "Up, Down and Enter answer. $more more waiting. You can also type a message" },
     }
@@ -898,6 +998,19 @@ priv fn draw_lines(lines: Vec<ShownLine>, th: tui.Theme, mut v: tui.View<u8>) {
     }
 }
 
+/// The to-do list in `height` lines, of which the first counts.
+priv fn draw_todo(list: Vec<Todo>, height: u64, th: tui.Theme, mut v: tui.View<u8>) {
+    v.text(" To do: ${todo_done(list)} of ${list.len()} done", tui.TextOptions { width: .Fill, height: .Fixed { cells: 1 }, foreground: th.title.foreground, bold: true })
+    for (line, state) in todo_lines(list, height - 1) {
+        let color = match state {
+            TodoState.Done => th.faint.foreground,
+            TodoState.Active => th.text.foreground,
+            TodoState.Pending => th.quiet.foreground,
+        }
+        v.text_untrusted(" $line", tui.TextOptions { width: .Fill, height: .Fixed { cells: 1 }, foreground: color, bold: state == TodoState.Active })
+    }
+}
+
 /// The agents of this conversation in `height` lines: a summary, then those that work, went wrong and finished.
 priv fn draw_agents(s: Swarm, th: tui.Theme, height: u64, mut v: tui.View<u8>) {
     let total = s.agents.len() - 1
@@ -943,7 +1056,7 @@ priv fn rank(state: State) -> u64 {
 priv fn draw_status(a: App, s: Swarm, th: tui.Theme, now: u64, mut v: tui.View<u8>) {
     let left = " ${short_name(s.lead_model())} (${s.effort()})"
     if s.agent_model() != s.lead_model() { left.push(", agents ${short_name(s.agent_model())}") }
-    if s.guard.rule == Rule.Allow { left.push(", not asking") }
+    if s.guard.plan { left.push(", plan mode") } else if s.guard.rule == Rule.Allow { left.push(", not asking") }
     let u = s.usage
     // The part of the limit that the conversation has reached.
     let full = if s.agents[0].tokens > 0 && s.compact_at() > 0 { "${std.num.min(s.agents[0].tokens * 100 / s.compact_at(), 100)}% full, " } else { "" }
@@ -998,6 +1111,7 @@ pub fn run_app(mut s: Swarm, mut a: App) -> u8
         if s.is_active() { s.step(BUSY_WAIT_NS)? }
         if a.take_notes(mut s) || s.is_active() { rt.mark_dirty() }
         a.show_question(s)
+        a.notice_plan(s)
         if rt.is_dirty() { a.update_menu(s) }
         if !a.clip.is_empty() {
             copy(mut host, a.clip)

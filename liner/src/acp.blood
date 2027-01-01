@@ -492,6 +492,10 @@ priv fn Acp.show(mut a: Acp, s: Swarm, note: Note) needs { std.sys.Stdio } {
         Note.Text { text } => a.say(text),
         Note.Call { at, tool, .. } => {
             a.message = ""
+            if tool is Tool.Todo { items } {
+                a.update("plan", "\"entries\":${todo_json(items)}")
+                return
+            }
             // Each started agent has a row of its own.
             if tool is Tool.StartAgents { .. } || tool is Tool.WaitAgents { .. } || tool is Tool.StopAgents { .. } || tool is Tool.Subagent { .. } { return }
             // A bot's app stops at a call that it doesn't know, and this one is not run.

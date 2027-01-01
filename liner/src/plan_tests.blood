@@ -1,0 +1,42 @@
+namespace liner
+
+test "a plan note is for the model only, and tells once that plan mode ended" {
+    let asked = with_plan_note("add a login", true, [])
+    assert asked != "add a login" && short_form(asked) == "add a login" && was_planning([asked.clone()])
+    let after = with_plan_note("now do it", false, [asked.clone()])
+    assert short_form(after) == "now do it" && !was_planning([asked.clone(), after.clone()])
+    assert with_plan_note("more", false, [asked, after]) == "more" && with_plan_note("hi", false, []) == "hi"
+}
+
+test "in plan mode only commands that can't change anything pass" {
+    for command in ["ls -la src", "git status", "node --version", "git log --oneline | head -5", "cd a && cat b.txt 2>/dev/null", "grep -rn x . ; wc -l a", "find . -type f -not -path '*/.git/*' | sort -r | head"] { assert looks_only(Tool.Bash { command: command.clone() }) }
+    for command in [
+        "npm test", "ls > x", "cat a; rm b", "git checkout main", "git branch -D x", "git diff --output=a", "git log --outp=a", "git log --ext-diff", "git", "git -c a=b status", "find . -delete", "find . -execdir rm x",
+        "sort -o a b", "sort -ro a b", "./ls", "./x --version", "sed -i s/a/b/ c", "echo $(rm x)", "", "cat 'a;rm b'",
+    ] { assert !looks_only(Tool.Bash { command: command.clone() }) }
+    provide { std.sys.Host } {
+        let g = Guard.new(Rule.Allow, "/tmp")
+        assert g.allows(Tool.Bash { command: "npm test" })
+        g.plan = true
+        assert !g.allows(Tool.Bash { command: "npm test" }) && g.allows(Tool.Bash { command: "git diff" })
+        assert g.allows(Tool.Read { path: "a", offset: 1, limit: 1 })
+    }
+}
+
+test "only a reply with a plan asks for a yes" {
+    assert has_plan("I looked.\n\n## Plan\n1. x") && has_plan("# The plan for login") && !has_plan("Which plan do you want?\n# Question")
+}
+
+test "the to-do list shows the item that is worked on" {
+    let call = ToolCall { id: "t", name: "todo", input: r#"{"items":[{"text":"a","status":"done"},{"text":"b","status":"completed"},{"text":"c\nd","status":"in_progress"},{"text":"e","status":"pending"},{"text":"f"}]}"# }
+    let Tool.Todo { items } = tool_of(call) else {
+        assert false
+        return
+    }
+    assert headline(Tool.Todo { items: items.clone() }) == "to-do list: 2 of 5 done, now: c d"
+    let lines = todo_lines(items, 2)
+    assert lines.len() == 2 && lines[0].0 == "[x] b" && lines[1].0 == "[>] c d"
+    assert todo_lines(items, 9).len() == 5 && todo_lines(items, 4)[3].0 == "[ ] f"
+    assert todo_note(items).contains("[ ] e") && todo_note([items[0].clone()]).is_empty()
+    assert todo_json([items[2].clone()]) == r#"[{"content":"c d","priority":"medium","status":"in_progress"}]"#
+}
