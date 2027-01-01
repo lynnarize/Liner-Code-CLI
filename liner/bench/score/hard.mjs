@@ -39,7 +39,7 @@ export const hard = [
 	text: `Add \`orders.change(id, sku, quantity)\`. It sets how many of a product are in an order, and returns the order.
 
 - Only an order that is \`pending\` and has nothing paid yet can change. Otherwise it is a conflict.
-- Zero takes the line out. A product that is not in the order yet gets a new line. The last line can't be taken out, and zero for a product that is not in the order is invalid, like any quantity that is no whole number.
+- Zero takes the line out. A product that is not in the order yet gets a new line. Taking out the last line is invalid. So is zero for a product that is not in the order, and any quantity that is no whole number.
 - Everything is priced again the way a cart is. The order keeps its coupon, also when that has ended or is used up by now, and it does not count as one more use. An order that gets too small for the coupon is a conflict.
 - The stock that is held fits the new quantities, and what the order itself holds may be used for it. The time at which its holds end stays the same.
 - Either all of it happens or nothing. Afterwards \`order.changed\` is told, with the order's \`id\` and new \`total\`.
@@ -190,7 +190,7 @@ A shop that was loaded, also a new one from \`createShop\`, must go on exactly a
 - One hook never waits for another: \`run\` sends to different hooks at the same time, and a slow or broken one does not delay the others.
 - In one \`run\`, a hook gets everything that is due, one after another.
 - When \`run\` is called while a run is still going, nothing is sent twice. The second call ends when the first one does.
-- A hook with 3 deliveries that \`failed\` for good in a row is switched off: its \`active\` becomes false, events are no longer queued for it, and what waits for it stays waiting and is not tried. A delivery that arrives starts the count again.
+- A hook with 3 deliveries that \`failed\` for good in a row is switched off: its \`active\` becomes false, events are no longer queued for it, and what waits for it stays waiting and is not tried. A delivery that its hook accepts starts the count again.
 - \`enable(id)\` switches a hook on again, with a new count. Then \`run\` sends what was left waiting.
 
 The times between the tries stay as they are.`,
