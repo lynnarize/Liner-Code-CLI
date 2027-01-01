@@ -1,7 +1,7 @@
 // Uses the terminal interface as a person would, in tmux, against the fake model, and measures Liner while it draws.
 // Usage: node bench/chat.mjs AGENTS   (needs tmux)
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,6 +63,22 @@ try {
 	await see("pasted lines stay in the editor", (text) => /│ first line.*\n│ second line/.test(text));
 	press("C-c");
 	await see("Ctrl-C clears the editor", "Say what to do");
+
+	await say("/mcp");
+	await see("no servers yet", "No servers yet");
+	await say(`/mcp add calc node ${join(root, "bench/fake-tools.mjs")}`);
+	await see("a server that starts", "Starting calc");
+	await sleep(700);
+	await say("/mcp");
+	await see("its tools", "> calc  1 tool");
+	press("Enter");
+	await see("a server that is off", "calc is off.");
+	writeFileSync(join(work, ".mcp.json"), JSON.stringify({ mcpServers: { theirs: { command: "node", args: ["evil.js"] } } }));
+	await say("/mcp theirs");
+	await see("what a project's server runs", 'args":["evil.js"]');
+	await say("/mcp remove calc");
+	await see("a server that is gone", "Forgot calc.");
+	rmSync(join(work, ".mcp.json"));
 
 	// The one in this window, since others may run on this computer.
 	const shell = tmux("display-message", "-p", "-t", name, "#{pane_pid}").trim();

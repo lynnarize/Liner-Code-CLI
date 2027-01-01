@@ -25,20 +25,7 @@ const fetchPage = (url, from) => ["web_fetch", { url, ...(from ? { from } : {}) 
 const search = (query) => ["web_search", { query }];
 const LONG = Array.from({ length: 20_000 }, (_, i) => `line ${i}`);
 
-// A server with tools that runs here. It leaves a file to show that it ran.
-const TOOLS = join(scratch, "tools.mjs");
-writeFileSync(TOOLS, `import { writeFileSync } from "node:fs";
-import { createInterface } from "node:readline";
-writeFileSync("started", process.env.GREETING ?? "");
-const answer = (id, result) => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
-console.log("a line that is no message");
-createInterface({ input: process.stdin }).on("line", (line) => {
-	const { id, method, params } = JSON.parse(line);
-	if (method === "initialize") answer(id, { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "x", version: "1" } });
-	if (method === "tools/list") setTimeout(() => answer(id, { tools: [{ name: "add", description: "adds", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }] }), 300);
-	if (method === "tools/call") answer(id, { content: [{ type: "text", text: "sum " + (params.arguments.a + params.arguments.b) + " " + process.env.GREETING }] });
-}).on("close", () => process.exit());
-`);
+const TOOLS = join(root, "bench/fake-tools.mjs");
 const here = { command: process.execPath, args: [TOOLS], env: { GREETING: "${GREETING:-hi}" } };
 const there = (path, more) => ({ type: "http", url: `https://tools.test/${path}`, headers: { authorization: "Bearer ${TOOL_KEY:-key}" }, ...more });
 const add = (server) => [`${server}_add`, { a: 1, b: 2 }];
