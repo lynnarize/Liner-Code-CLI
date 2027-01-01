@@ -184,6 +184,7 @@ priv fn App.show_question(mut a: App, s: Swarm) needs { std.sys.Clock } {
             for c in changes { detail.push("\n\nreplace:\n${c.old}\nwith:\n${c.new}") }
             a.question.ask("$who wants to change a file outside this folder, or one of Git's:", detail)
         },
+        Tool.Fetch { url, .. } => a.question.ask("$who wants to read a web page. Anything in its address reaches that site:", url),
         _ => (),
     }
     a.chosen = 0
@@ -201,6 +202,7 @@ priv fn answers(q: Question) -> Vec<(Answer, Item)> {
             out.push((Answer.YesToPrograms, item("Yes to ${std.text.join(programs, ", ")}", "don't ask about ${if programs.len() == 1 { "it" } else { "them" }} again until you quit")))
         }
     }
+    if q.tool is Tool.Fetch { url, .. } { out.push((Answer.YesToPrograms, item("Yes to ${site_of(url)}", "don't ask about this site again until you quit"))) }
     out.push((Answer.YesToAll, item("Yes to everything", "stop asking until you quit, but for forced pushes and the like")))
     out.push((Answer.No, item("No", "the agent goes on without it")))
     out
@@ -453,6 +455,7 @@ priv fn App.on_key_letter(mut a: App, mut s: Swarm, event: terminal.Event, code:
         return
     }
     a.transcript.add(Kind.Info, "Saved the key for ${provider.name}, in a file that only you can read.")
+    if provider.name == SEARCH_NAME { return }
     if provider.name != s.endpoint.provider.name && !s.is_new() {
         a.transcript.add(Kind.Info, "/provider ${provider.name} starts a conversation with it.")
         return
@@ -551,7 +554,7 @@ priv fn App.pick(mut a: App, mut s: Swarm, value: str) needs { std.sys.Host, tls
             a.save_choice(s)
         },
         Picking.Service | Picking.Login => {
-            let provider = provider_named(a.settings, value) catch {
+            let provider = try { if picking == Picking.Login && value == SEARCH_NAME { search_service() } else { provider_named(a.settings, value)? } } catch {
                 e => {
                     a.transcript.add(Kind.Trouble, e.why)
                     return
@@ -602,10 +605,14 @@ priv fn App.run_command(mut a: App, mut s: Swarm, text: str) -> After needs { st
             a.offer(mut s, Picking.Effort, levels, rest)
         },
         "/provider" => a.offer(mut s, Picking.Service, a.services(true), rest),
-        "/login" => a.offer(mut s, Picking.Login, a.services(false), rest),
+        "/login" => {
+            let services = a.services(false)
+            services.push(item(SEARCH_NAME, if saved_key(SEARCH_NAME, SEARCH_KEY).is_empty() { "web search, which also works without a key" } else { "web search, has a key" }))
+            a.offer(mut s, Picking.Login, services, rest)
+        },
         "/logout" => {
             let removed: Result<(), Stop> = try {
-                let provider = provider_named(a.settings, if rest.is_empty() { s.endpoint.provider.name } else { rest })?
+                let provider = if rest == SEARCH_NAME { search_service() } else { provider_named(a.settings, if rest.is_empty() { s.endpoint.provider.name } else { rest })? }
                 save_key(provider.name, "")?
                 .Ok(())
             } catch { e => .Err(e) }

@@ -121,6 +121,13 @@ priv fn Connections.greet(mut c: Connections, at: u64) needs { std.sys.Process }
     c.servers[at].asked = id
 }
 
+/// A server on the web has given this conversation a name, which it wants to hear with every message.
+pub fn Connections.met(mut c: Connections, at: u64, session: str) { }
+/// Takes a message of a server on the web. `collect` reads it.
+pub fn Connections.hear_from(mut c: Connections, at: u64, message: str) { }
+pub fn Connections.ended(mut c: Connections, at: u64, id: u64) needs { std.sys.Process } { }
+pub fn Connections.unreached(mut c: Connections, at: u64, id: u64, status: u16, why: str) needs { std.sys.Process } { }
+
 /// Takes a message of the app's own tools. `collect` reads it.
 pub fn Connections.hear(mut c: Connections, message: str) {
     if c.servers.any({ s => s.piped && s.phase != Phase.Gone }) { c.from_app.push(message.clone()) }

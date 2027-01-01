@@ -530,6 +530,8 @@ pub fn step_name(tool: Tool) -> (str, str, str) {
         Tool.Read { path, .. } => ("Read $path", "read", path.clone()),
         Tool.Search { pattern, glob, .. } => (if pattern.is_empty() { "Find $glob" } else { "Search for $pattern" }, "search", ""),
         Tool.Remote { tool: remote, .. } => (remote.spec.name.clone(), "other", ""),
+        Tool.Fetch { url, .. } => ("Read $url", "fetch", ""),
+        Tool.Find { query } => ("Search for $query", "search", ""),
         _ => (headline(tool), "other", ""),
     }
 }
@@ -561,6 +563,8 @@ pub fn call_fields(folder: str, tool: Tool, who: str) -> str {
         Tool.Read { path, .. } => "\"title\":${quoted("Read $path")},\"kind\":\"read\",${place(folder, path)},\"rawInput\":{\"path\":${quoted(path)}}",
         Tool.Search { path, .. } => "\"title\":${quoted(headline(tool))},\"kind\":\"search\",${place(folder, path)}",
         Tool.Remote { tool: remote, input } => "${name_field(tool)}\"title\":${quoted(remote.spec.name)},\"kind\":\"other\",\"rawInput\":$input",
+        Tool.Fetch { url, .. } => "\"title\":${quoted("Read $url")},\"kind\":\"fetch\",\"rawInput\":{\"url\":${quoted(url)}}",
+        Tool.Find { query } => "\"title\":${quoted("Search for $query")},\"kind\":\"search\",\"rawInput\":{\"query\":${quoted(query)}}",
         _ => "\"title\":${quoted(headline(tool))},\"kind\":\"other\"",
     }
 }
@@ -592,6 +596,7 @@ pub fn topics(tool: Tool) -> Vec<str> {
         },
         Tool.Write { .. } | Tool.Edit { .. } => [" change"],
         Tool.Remote { tool: remote, .. } => [" ${remote.spec.name}"],
+        Tool.Fetch { url, .. } => [" ${site_of(url)}"],
         _ => [" read"],
     }
 }

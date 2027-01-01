@@ -108,6 +108,7 @@ priv fn run(args: Args) -> u8
     let rule = if args.allow_commands { Rule.Allow } else if !chat { Rule.Refuse } else if settings.ask { Rule.Ask } else { Rule.Allow }
     let swarm = Swarm.open(move start, endpoint, limits, rule, folder, move roots)?
     defer swarm.close()
+    swarm.guard.sites = settings.sites.clone()
     if saved.is_some() {
         if args.model is .Some(model) { if model != swarm.lead_model() { swarm.set_lead_model(model) } }
         if args.effort is .Some(effort) { if effort != swarm.effort() { swarm.set_effort(effort) } }
@@ -149,6 +150,7 @@ priv fn serve(args: Args, settings: Settings, limits: Limits, folder: str, move 
     let swarm = Swarm.open(move start, unconnected(provider), limits, if args.allow_commands { Rule.Allow } else { Rule.Each }, folder, move roots)?
     defer swarm.close()
     swarm.talks_only = args.chat
+    swarm.guard.sites = settings.sites.clone()
     run_acp(mut swarm, used)?
 }
 

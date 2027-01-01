@@ -17,7 +17,13 @@ pub enum Rule {
 
 /// What the person says to one question.
 @derive(Copy, Eq)
-pub enum Answer { Yes, YesToPrograms, YesToAll, No }
+pub enum Answer {
+    Yes,
+    /// Also to the same programs, or the same site, from now on.
+    YesToPrograms,
+    YesToAll,
+    No,
+}
 
 pub struct Guard {
     pub rule: Rule,
@@ -29,6 +35,8 @@ pub struct Guard {
     priv folder: str,
     /// Programs whose plain commands the person has allowed.
     priv programs: Vec<str> = [],
+    /// Sites whose pages agents may read, as `site_of` names them.
+    pub sites: Vec<str> = [],
 }
 
 /// Something that waits for the person's answer.
@@ -56,6 +64,7 @@ pub fn Guard.allows(g: Guard, tool: Tool) -> bool needs { std.sys.Fs } {
             Tool.Bash { .. } | Tool.Write { .. } | Tool.Edit { .. } => false,
             Tool.Read { path, .. } | Tool.Search { path, .. } => is_inside(g.folder, within(g.folder, path)) && !is_secret(std.sys.Fs.resolve(within(g.folder, path)) ?? path) && !is_secret(path),
             Tool.Remote { tool, .. } => tool.trusted,
+            Tool.Fetch { url, .. } => g.sites.contains(site_of(url)),
             _ => true,
         }
     }
@@ -66,6 +75,8 @@ pub fn Guard.allows(g: Guard, tool: Tool) -> bool needs { std.sys.Fs } {
         },
         Tool.Write { path, .. } | Tool.Edit { path, .. } => is_inside(g.folder, within(g.folder, path)),
         Tool.Remote { tool, .. } => tool.trusted,
+        // An address can carry away what an agent has read, so each site is the person's choice.
+        Tool.Fetch { url, .. } => g.sites.contains(site_of(url)),
         _ => true,
     }
 }
@@ -77,6 +88,7 @@ pub fn is_secret(path: str) -> bool { std.text.ascii_lower_str(leaf_of(path) ?? 
 pub fn Guard.learn(mut g: Guard, tool: Tool, answer: Answer) {
     if answer == Answer.YesToAll { g.rule = Rule.Allow }
     if answer != Answer.YesToPrograms { return }
+    if tool is Tool.Fetch { url, .. } { g.sites.push(site_of(url)) }
     if tool is Tool.Bash { command } {
         for program in programs_of(command) ?? [] { if !g.programs.contains(program) { g.programs.push(program.clone()) } }
     }
