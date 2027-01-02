@@ -224,7 +224,9 @@ try {
 	await say("/new");
 	await see("a new conversation", "powered by BLOOD");
 	const shell = tmux("display-message", "-p", "-t", name, "#{pane_pid}").trim();
-	const pid = execFileSync("pgrep", ["-P", shell, "-x", "liner-code"], { encoding: "utf8" }).trim();
+	const child = (parent) => execFileSync("pgrep", ["-P", parent, "-x", "liner-code"], { encoding: "utf8" }).trim();
+	// The one that the shell started only starts the chat, and starts it again after a crash.
+	const pid = child(child(shell));
 	const small = usageOf(pid).rssMb;
 	for (let i = 1; i <= 9; i++) {
 		writeFileSync(join(folder, `big${i}.png`), png(1100 + i, 800));

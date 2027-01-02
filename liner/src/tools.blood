@@ -23,6 +23,8 @@ pub struct Task {
     pub task: str,
     /// The command that says whether it is done, in Fusion and when nobody watches.
     pub check: str = "",
+    /// Whether it may only look.
+    pub reads_only: bool = false,
 }
 
 priv struct Change {
@@ -201,7 +203,7 @@ pub fn tool_of(call: ToolCall) -> Tool {
                 let name = if title.trim().is_empty() { shortened(one_line(task)) } else { title }
                 if !done_when.is_empty() { task.push("\n\nYou are done when: $done_when") }
                 if reads_only { task.push("\n\nOnly look and report. Change no files, also not with commands.") }
-                Tool.Subagent { task: Task { name, task }, reads_only }
+                Tool.Subagent { task: Task { name, task, reads_only }, reads_only }
             },
             _ => Tool.Bad { why: "there is no tool named ${call.name}" },
         }
