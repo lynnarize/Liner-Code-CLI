@@ -47,11 +47,12 @@ const startIn = (home, ...args) => {
 const start = (...args) => startIn(home, ...args);
 const start2 = (...args) => startIn(`${home}-chat`, ...args);
 const alive = (pid) => { try { return process.kill(Number(pid), 0); } catch { return false; } };
+const sessionFile = () => join(home, "sessions", readdirSync(join(home, "sessions"), { recursive: true }).find((name) => name.endsWith(".jsonl")));
 const sessionLines = () => {
-	const folder = join(home, "sessions");
-	const file = readdirSync(folder, { recursive: true }).find((name) => name.endsWith(".jsonl"));
-	return readFileSync(join(folder, file), "utf8").split("\n").filter(Boolean).map((line) => { try { return JSON.parse(line); } catch { return {}; } });
+	return readFileSync(sessionFile(), "utf8").split("\n").filter(Boolean).map((line) => { try { return JSON.parse(line); } catch { return {}; } });
 };
+/** Which line of the session holds an agent's call of a tool. */
+const callOf = (agent, tool) => readFileSync(sessionFile(), "utf8").split("\n").findIndex((line) => line.startsWith(`{"type":"message","agent":${agent},`) && line.includes(`"name":"${tool}"`));
 /** How many replies each agent had, so that one that begins again would show. */
 const replies = () => sessionLines().filter((line) => line.agent > 0 && line.message?.role === "assistant").length;
 
@@ -64,8 +65,21 @@ const had = replies();
 
 const second = start("--continue", "--prompt", "continue");
 await sleep(2500);
+// A slow computer needs longer until both of the agents below have come far enough.
+for (let tries = 0; tries < 100 && agents >= 8 && ![[6, "write"], [8, "edit"]].every(([agent, tool]) => callOf(agent, tool) > 0); tries++) await sleep(100);
 second.child.kill("SIGKILL");
 expect((await second.done) === "SIGKILL", `the second run ended by itself: ${second.out.slice(-200)} ${second.err.slice(-300)}`);
+
+// A kill between an agent's call and its result is rare, so two agents are put back to that moment: one whose write was
+// never done, and one whose edit was.
+for (const [agent, tool] of agents < 8 ? [] : [[6, "write"], [8, "edit"]]) {
+	const lines = readFileSync(sessionFile(), "utf8").split("\n");
+	const at = callOf(agent, tool);
+	expect(at > 0, `agent ${agent} had not come to its ${tool} at the second kill`);
+	if (at < 0) continue;
+	writeFileSync(sessionFile(), lines.filter((line, i) => i <= at || !["message", "result"].some((type) => line.startsWith(`{"type":"${type}","agent":${agent},`))).join("\n"));
+	if (tool === "write") rmSync(join(work, `out/agent-${agent}.txt`), { force: true });
+}
 
 const third = start("--continue", "--prompt", "continue");
 let rssMb = 0;
@@ -81,12 +95,13 @@ expect(right === agents, `${agents - right} of ${agents} agents never finished t
 const lines = sessionLines();
 const started = lines.filter((line) => line.type === "agent").length;
 expect(started === agents + 1, `${started} agents were started, not ${agents + 1}`);
-expect(replies() === agents * 8 + 1, `the agents needed ${replies()} replies, not ${agents * 8 + 1}`);
 expect(had > agents, `the first kill came too early: ${had} replies`);
 const waited = lines.filter((line) => line.agent === 0 && JSON.stringify(line.message ?? "").includes(`(agent ${agents}): done`)).length;
 expect(waited === 1, `the main agent heard of its agents ${waited} times`);
-const { bad } = await stats();
+const { bad, repeated } = await stats();
 expect(bad.length === 0, `refused requests: ${bad.slice(0, 5).join("; ")}`);
+// What was cut off in the middle is done again, and nothing else.
+expect(repeated >= (agents < 8 ? 0 : 2) && replies() === agents * 8 + 1 + repeated, `the agents needed ${replies()} replies, not ${agents * 8 + 1} and ${repeated} for what was cut off`);
 
 // As the Liner Code app uses it: each agent is a call of the main agent, and the app knows agents by their number.
 {

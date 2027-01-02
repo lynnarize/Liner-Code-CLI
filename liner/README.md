@@ -468,7 +468,7 @@ A model that writes 400 tokens per turn, 2 ms apart, takes 19% of one core with 
 
 `node bench/break.mjs` tries to break it in 50 ways at once: commands and files that never end, a server left in the background, a full disk, a folder that vanishes, a model that stalls, answers one agent far later than the others, refuses, sends nonsense, repeats itself or goes away, conversations and replies that are too long, and Liner being killed. The other work must go on, memory must stay low, and a stopped Liner must leave no command running. Only `kill -9` can leave some.
 
-`node bench/crash.mjs 100` kills Liner twice while 100 agents work, and checks that each one goes on where it was: all 100 finish, and none asks the model for anything twice. It does the same in the chat, as another app would, with Fusion and with a review. A start that goes on with 100 agents peaked at 13 MB. The process that watches over the chat takes 1 to 2 MB more.
+`node bench/crash.mjs 100` kills Liner twice while 100 agents work, and checks that each one goes on where it was: all 100 finish, and only a change that the kill cut off in the middle is asked for twice. It does the same in the chat, as another app would, with Fusion and with a review. A start that goes on with 100 agents peaked at 13 MB. The process that watches over the chat takes 1 to 2 MB more.
 
 `node bench/images.mjs` pastes, drops and names images in the chat, goes through copies of a conversation, and sends images as another app would. A chat that was sent 9 images of 2.6 MB each peaked at 18 MB.
 
