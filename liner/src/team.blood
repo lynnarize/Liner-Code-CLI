@@ -181,6 +181,18 @@ pub fn Swarm.start_next(mut s: Swarm) needs { std.sys.Host, tls.Tls } {
     }
 }
 
+/// What the line of an agent in the session file says of its place in the team, so that a crash loses none of it.
+pub fn Swarm.seat_fields(s: Swarm, i: u64) -> str {
+    let a = s.agents[i]
+    let out = ""
+    if !a.files.is_empty() { out.push(",\"files\":[${std.text.join(a.files.map({ path => quoted(path) }), ",")}]") }
+    if !a.after.is_empty() { out.push(",\"after\":[${std.text.join(a.after.map({ other => "${s.public_id(other)}" }), ",")}]") }
+    if !a.behind.is_empty() { out.push(",\"behind\":[${std.text.join(a.behind.map({ other => "${s.public_id(other)}" }), ",")}]") }
+    // The task of one that begins now is its first message.
+    if s.waits_for_others(i) && a.waiting is .Some(task) { out.push(",\"waiting\":${quoted(task)}") }
+    out
+}
+
 /// All that an agent waits for.
 pub fn Agent.before_it(a: Agent) -> Vec<u64> {
     let out = a.after.clone()
@@ -236,14 +248,20 @@ priv fn Swarm.is_at_work(s: Swarm, i: u64) -> bool {
 }
 
 /// Agent `i` says that its check fails because of somebody else. While others are changing the same folder that is often so, and
-/// then the check runs again once they have ended. Returns whether the agent waits for that.
-pub fn Swarm.check_later(mut s: Swarm, i: u64) -> bool {
+/// then the check runs once more when they have ended, or now if they have. Returns whether it does.
+pub fn Swarm.check_later(mut s: Swarm, i: u64) -> bool needs { std.sys.Host, tls.Tls } {
     if s.trial.on || s.agents[i].checks_late { return false }
-    let others = false
-    for other in 1..s.agents.len() { if other != i && s.is_at_work(other) { others = true } }
-    if !others { return false }
+    let at_work = false
+    let wrote = false
+    for other in 1..s.agents.len() {
+        if other == i { continue }
+        if s.is_at_work(other) { at_work = true }
+        if s.agents[other].wrote { wrote = true }
+    }
+    if !at_work && !wrote { return false }
     s.agents[i].checks_late = true
     s.agents[i].activity = "waits for the others to run its check again"
+    if !at_work { s.run_late_checks() }
     true
 }
 

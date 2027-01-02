@@ -50,7 +50,7 @@ pub fn forked(text: str, id: str, new_id: str, kept: u64) -> str fails { Session
     for i in 1..end {
         // Started agents don't go on in a copy. Their other lines keep their numbers from being given again.
         let whole = lines[i].starts_with("{") && lines[i].ends_with("}")
-        if !whole || ((lines[i].starts_with("{\"type\":\"message\",") || lines[i].starts_with("{\"type\":\"compacted\",")) && !lines[i].contains(",\"agent\":0,")) { continue }
+        if !whole || is_of_turn(lines[i]) || ((lines[i].starts_with("{\"type\":\"message\",") || lines[i].starts_with("{\"type\":\"compacted\",")) && !lines[i].contains(",\"agent\":0,")) { continue }
         common.push_str("\n")
         common.push_str(lines[i])
     }

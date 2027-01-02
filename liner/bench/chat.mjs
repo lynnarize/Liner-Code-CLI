@@ -90,7 +90,9 @@ try {
 
 	// The one in this window, since others may run on this computer.
 	const shell = tmux("display-message", "-p", "-t", name, "#{pane_pid}").trim();
-	const pid = execFileSync("pgrep", ["-P", shell, "-x", "liner-code"], { encoding: "utf8" }).trim();
+	const child = (parent) => execFileSync("pgrep", ["-P", parent, "-x", "liner-code"], { encoding: "utf8" }).trim();
+	// The one that the shell started only starts the chat, and starts it again after a crash.
+	const pid = child(child(shell));
 	const cpu = () => usageOf(pid).cpuMs;
 	const idleFrom = cpu();
 	await sleep(3000);
@@ -107,7 +109,7 @@ try {
 	await see("an Enter that comes too soon answers nothing", (text) => !text.includes("You said"));
 	await sleep(500);
 	press("Enter");
-	await see("a yes", `You said "Yes" to agent ${asking}: run sleep`);
+	await see("a yes", `You said "Yes" to piece ${asking}: run sleep`);
 	await say("/ask off");
 	await see("no more questions", "without asking");
 	await see("agents at work", (text) => / working  \d+ done/.test(text) && text.includes("thinking"), 20);
@@ -128,13 +130,13 @@ try {
 	console.log(`ok   ${disk}`);
 
 	await say("/show 2");
-	await see("the whole chat of an agent", (text) => text.includes("✓ agent 2  done  Esc goes back") && text.includes("DONE-2") && text.includes("Ran cat out/agent-2.txt"));
+	await see("the whole chat of an agent", (text) => text.includes("✓ piece 2  done  Esc goes back") && text.includes("DONE-2") && text.includes("Ran cat out/agent-2.txt"));
 	for (let i = 0; i < 12; i++) press("PPage");
 	await see("what the agent was asked", (text) => text.includes("agent 2: do the work") && text.includes("lines below"));
 	press("Right");
-	await see("the chat of the next agent", (text) => text.includes("✓ agent 3  done") && text.includes("DONE-3") && !text.includes("DONE-2"));
+	await see("the chat of the next agent", (text) => text.includes("✓ piece 3  done") && text.includes("DONE-3") && !text.includes("DONE-2"));
 	press("Left");
-	await see("the chat before it", (text) => text.includes("✓ agent 2  done") && text.includes("DONE-2"));
+	await see("the chat before it", (text) => text.includes("✓ piece 2  done") && text.includes("DONE-2"));
 	await say("/show");
 	await see("the agents to choose from", "Whose chat do you want to read?");
 	type("runaw");

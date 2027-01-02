@@ -147,7 +147,7 @@ try {
 	const whole = ({ list, tools }) => list.size === tools && [...list.keys()].every((n) => n >= 1 && n <= tools) && [...list.values()].every((told) => told.length <= 2 && ["done", "failed"].includes(told.at(-1).status));
 	const shape = ({ title, at, kind, path }) => /^(Read|Edit|Write|Run|Search for|Find) \S/.test(title) && Math.abs(Date.now() - at) < 600000 && Boolean(path) === ["read", "edit"].includes(kind);
 	expect(listed.length === rows.length && listed.every((agent) => agent.state !== "working" && agent.report && !agent.now && whole(agent)), `each row has every step of its agent, told at most twice (${listed.reduce((sum, { list }) => sum + list.size, 0)} steps)`);
-	expect(listed.every(({ title }) => title === "runaway" || /^agent \d+$/.test(title)), "a row is titled with the agent's job");
+	expect(listed.every(({ title }) => title === "runaway" || /^piece \d+$/.test(title)), "a row is titled with the agent's job");
 	// The whole chat of one agent, asked for only now.
 	const chatOf = async (from, sessionId, agent) => {
 		const parts = [];
@@ -159,7 +159,7 @@ try {
 			if (!answer.more) return { ...answer, parts };
 		}
 	};
-	const second = listed.find(({ title }) => title === "agent 2");
+	const second = listed.find(({ title }) => title === "piece 2");
 	const asked = performance.now();
 	const talk = await chatOf(app, next.sessionId, second.id);
 	const took = performance.now() - asked;
