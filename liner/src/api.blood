@@ -90,6 +90,8 @@ pub fn request_headers(move req: http.ClientRequest, provider: Provider, key: st
 {
     let out = if provider.format == Format.Claude { req.with_header("anthropic-version", "2023-06-01")? } else { req }
     if !provider.asks_for_caching && provider.format != Format.Responses { out = out.with_header("x-session-affinity", conversation)? }
+    // It also asks a program to say its own name.
+    if provider.is_opencode() { out = out.with_header("x-opencode-session", conversation)?.with_header("user-agent", "liner-code/$VERSION")? }
     if key.is_empty() { return out }
     if provider.bearer { out.with_header("authorization", "Bearer $key")? } else { out.with_header("x-api-key", key)? }
 }

@@ -10,7 +10,7 @@ priv struct Args {
     @cli.Command(short: "p", last_wins: true, value_name: "TEXT", help: "do this and exit, instead of opening the chat") prompt: Option<str>,
     @cli.Command(short: "c", long: "continue", help: "continue the newest session of this folder") resume_latest: bool,
     @cli.Command(short: "r", last_wins: true, value_name: "ID", help: "continue this session") resume: Option<str>,
-    @cli.Command(last_wins: true, value_name: "NAME", help: "anthropic, fireworks, openai, gemini, xai, deepseek, groq, openrouter, ollama or one from settings.json (default: the saved one, or the one with a key)") provider: Option<str>,
+    @cli.Command(last_wins: true, value_name: "NAME", help: "anthropic, fireworks, openai, gemini, xai, deepseek, groq, openrouter, opencode-go, kimi, zai, minimax, qwen, mistral, together, cerebras, ollama or one from settings.json (default: the saved one, or the one with a key)") provider: Option<str>,
     @cli.Command(last_wins: true, value_name: "ID", help: "model of the main agent (default: the saved one, or the provider's first)") model: Option<str>,
     @cli.Command(last_wins: true, value_name: "ID", help: "model of the agents it starts (default: the same)") agent_model: Option<str>,
     @cli.Command(last_wins: true, value_name: "SERVICE:MODEL", help: "Fusion: the main agent leads and this fast model does the work, also from another service, such as fireworks:accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast. off turns a saved one off") fusion: Option<str>,

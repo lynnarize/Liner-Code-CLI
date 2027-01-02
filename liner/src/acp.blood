@@ -197,6 +197,8 @@ priv fn Acp.on_line(mut a: Acp, mut s: Swarm, line: str) needs { std.sys.Host, t
     }
 }
 
+// The app puts a new release in by itself only where `pipe` is the number it knows. So raise it when an app that is out already
+// couldn't drive this one, and only then. What is new and optional gets a name of its own beside it, and stays off until the app asks.
 priv const HELLO: str = r#"{"protocolVersion":1,"agentInfo":{"name":"liner-code","title":"Liner Code Cli","version":"VERSION"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}},"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":false,"sse":false},"_meta":{"liner-code":{"pipe":1,"steer":1,"agentChat":1}}},"authMethods":[]}"#
 
 /// By this the app knows that it started a process that only talks.

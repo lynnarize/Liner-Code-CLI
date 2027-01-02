@@ -246,11 +246,21 @@ Everything about the work is in `~/.liner-code-cli/work/`, with a log and the re
 | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` | high | Claude's Messages |
 | `groq` | `GROQ_API_KEY` | `openai/gpt-oss-120b` | medium | Chat Completions |
 | `openrouter` | `OPENROUTER_API_KEY` | `deepseek/deepseek-v4.1-flash-1214` | low | Claude's Messages |
+| `opencode-go` | `OPENCODE_API_KEY` | `glm-5.4` | high | Chat Completions |
+| `kimi` | `MOONSHOT_API_KEY` | `kimi-k3.2-flash` | high | Chat Completions |
+| `zai` (GLM) | `ZAI_API_KEY` | `glm-5.4` | high | Chat Completions |
+| `minimax` | `MINIMAX_API_KEY` | `MiniMax-M4` | high | Claude's Messages |
+| `qwen` | `DASHSCOPE_API_KEY` | `qwen4-max` | high | Chat Completions |
+| `mistral` | `MISTRAL_API_KEY` | `mistral-large-latest` | high | Chat Completions |
+| `together` | `TOGETHER_API_KEY` | `deepseek-ai/DeepSeek-V4.1-Flash-1214` | low | Chat Completions |
+| `cerebras` | `CEREBRAS_API_KEY` | `gpt-oss-120b` | medium | Chat Completions |
 | `ollama` | none | `qwen3-coder` | none | Claude's Messages |
 
 Without a choice, Liner Code Cli uses the first provider in this list that has a key. `/model` and `--model` also take ids that it doesn't list.
 
-**What has been tried:** all three formats ran against the real Fireworks API, which speaks each of them. The other eight providers follow their own documentation but have not been tried with a real key yet.
+**What has been tried:** all three formats ran against the real Fireworks API, which speaks each of them. The other providers follow their own documentation but have not been tried with a real key yet.
+
+**OpenCode Go** is a monthly plan for open models, with the key of a workspace that has it, from [its console](https://opencode.ai/console). It asks every program for its own name and for an id of each conversation, so Liner Code Cli sends `liner-code` with its version and the random id that it gave the conversation. Some of its models, such as DeepSeek's, answer only once the workspace allows the Global region.
 
 **What the cache saves:** a service charges far less for the part of a request that it has read before. On Fireworks, the Ultra-fast models often send a conversation to another machine, which has to read it anew, whatever Liner Code Cli asks for. DeepSeek at standard speed, `accounts/fireworks/models/deepseek-v4p1-flash-1214`, stays on one. On the same two small tasks on 2027-01-01, 43% of the input came from the cache with Ultra-fast and 80% at standard speed, for about $0.06 and $0.01, and a task took 30 and 39 seconds. That was one run each. Flex, `accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex`, has lower prices but saved nothing there: 58% from the cache, about $0.02, and 60 seconds a task. Another effort starts the cache anew, since DeepSeek reads it first.
 

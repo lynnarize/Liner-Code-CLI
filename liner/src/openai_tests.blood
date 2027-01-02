@@ -129,3 +129,28 @@ test "an OpenAI reply that is cut off or refused is not taken for an answer" {
     assert http_ending(400, "", r#"[{"error":{"code":400,"message":"bad key"}}]"#) is Ending.Failed { why: "HTTP 400: bad key" }
     assert http_ending(404, "", "{\"error\":\"no such model\"}") is Ending.Failed { why: "HTTP 404: no such model" }
 }
+
+/// What a request to `service` says under the name `name`, or nothing.
+priv fn header_to(service: Provider, name: str) -> str {
+    if (try request_headers(http.ClientRequest.post(request_url(service)), service, "k", "talk-1")) is .Ok(req) { req.headers.get(name) ?? "" } else { "refused" }
+}
+
+test "OpenCode hears which conversation a request is of and who asks, and no other service does" {
+    let go = provider_named(Settings {}, "opencode-go") ?? first_provider()
+    assert header_to(go, "x-opencode-session") == "talk-1" && header_to(go, "user-agent") == "liner-code/$VERSION" && header_to(go, "authorization") == "Bearer k"
+    assert request_url(go) == "https://opencode.ai/inference/go/openai/v1/chat/completions"
+    // One the person added by its older address is the same service.
+    let mine = go.clone()
+    mine.url = "https://opencode.ai/zen/go/v1"
+    assert header_to(mine, "x-opencode-session") == "talk-1"
+    for other in providers(Settings {}) { if other.name != "opencode-go" { assert header_to(other, "x-opencode-session") == "" } }
+}
+
+test "every service has a name, a key and an effort of its own, and only the one on this computer goes without https" {
+    let all = providers(Settings {})
+    for i in 0..all.len() {
+        let p = all[i].clone()
+        assert p.models.len() > 0 && p.efforts.contains(p.effort) && p.url.starts_with("https://") != p.is_local()
+        for j in 0..i { assert all[j].name != p.name && all[j].key_name != p.key_name }
+    }
+}
