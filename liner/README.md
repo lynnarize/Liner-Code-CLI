@@ -89,7 +89,7 @@ The earlier versions are in `~/.liner-code-cli/undo`, where only you can read th
 
 Paste an image with Ctrl+V, drop an image file on the terminal, or name it with `@shot.png`, also in `--prompt`. Use Alt+V where the terminal keeps Ctrl+V for text, as Windows Terminal does. On Linux, pasting needs `wl-clipboard` or `xclip`. Agents can look at image files themselves with `read`. PNG, JPEG, GIF and WebP work.
 
-- **Not every model can see.** Claude, GPT, Gemini, Grok, DeepSeek V4.1 Flash and GLM 5.4 can. For one that can't, Liner says so before it sends a pasted image, and names models of the same service that can. A file named with `@` then goes as its name only. Liner goes by the model's name. If it doesn't know the model, it tries, and goes on without the images when the service refuses them.
+- **Not every model can see.** Claude, GPT, Gemini, Grok, DeepSeek V4.1 Flash, Hy4.1 Flash and GLM 5.4 can. For one that can't, Liner says so before it sends a pasted image, and names models of the same service that can. A file named with `@` then goes as its name only. Liner goes by the model's name. If it doesn't know the model, it tries, and goes on without the images when the service refuses them.
 - **Images don't fill the memory.** Each one is saved once, in `~/.liner-code-cli/images`, which only you can read, and the conversation holds just its name. Images above 1 MB or 2,576 pixels a side are made smaller first. That takes more memory for a moment: 77 MB for a screenshot of 5,120 by 2,880 pixels.
 - **Services limit the size of a request,** so a conversation is shortened once its images have about 5 MB together, or 15 MB with Claude. Its notes then say what the images showed.
 
@@ -258,15 +258,19 @@ Everything about the work is in `~/.liner-code-cli/work/`, with a log and the re
 
 Without a choice, Liner Code Cli uses the first provider in this list that has a key. `/model` and `--model` also take ids that it doesn't list.
 
+**New models show up by themselves.** When you open `/model`, `/agent-model` or `/fusion`, Liner Code Cli asks the service for its own list of models, with your key, and adds those that can work as an agent below the ones it knows. Type a part of a name to find one. An app that drives Liner Code Cli gets them too, for every service you have a key for, read anew once a day. Most services don't list their prices, so to use `--budget` with a new model, add its price to `settings.json`.
+
 **What has been tried:** all three formats ran against the real Fireworks API, which speaks each of them. The other providers follow their own documentation but have not been tried with a real key yet.
 
 **OpenCode Go** is a monthly plan for open models, with the key of a workspace that has it, from [its console](https://opencode.ai/console). It asks every program for its own name and for an id of each conversation, so Liner Code Cli sends `liner-code` with its version and the random id that it gave the conversation. Some of its models, such as DeepSeek's, answer only once the workspace allows the Global region.
+
+**Two cheap models compared:** on 12 hard tasks in copies of a small shop project, at low effort and without a second look, Hy4.1 Flash (`accounts/fireworks/models/hy4p1-flash`) got 4 of 96 wrong, in two runs. DeepSeek V4.1 Flash 1214 at standard speed got 27 of 96 wrong in one run. Both cost about $0.23 for 100 agents and took about as long, since Hy4.1 Flash is cheaper but makes more requests. Ultra-fast stays the usual model, because it answers faster.
 
 **What the cache saves:** a service charges far less for the part of a request that it has read before. On Fireworks, the Ultra-fast models often send a conversation to another machine, which has to read it anew, whatever Liner Code Cli asks for. DeepSeek at standard speed, `accounts/fireworks/models/deepseek-v4p1-flash-1214`, stays on one. On the same two small tasks on 2027-01-01, 43% of the input came from the cache with Ultra-fast and 80% at standard speed, for about $0.06 and $0.01, and a task took 30 and 39 seconds. That was one run each. Flex, `accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex`, has lower prices but saved nothing there: 58% from the cache, about $0.02, and 60 seconds a task. Another effort starts the cache anew, since DeepSeek reads it first.
 
 **Ollama** runs models on your own computer, so start it with `--provider ollama` or `/provider`. Agents need a long context, and Ollama's default can be too short: set `OLLAMA_CONTEXT_LENGTH=64000` where Ollama runs. A model of your own uses far more memory than Liner Code Cli does.
 
-What you choose in the chat is saved in `~/.liner-code-cli/settings.json`, which you can also edit. Keys from `/login` are in `auth.json` next to it, which only you can read. `LINER_CODE_CLI_HOME` names another folder.
+What you choose in the chat is saved in `~/.liner-code-cli/settings.json`, which you can also edit. Keys from `/login` are in `auth.json` next to it, which only you can read. `models.json` holds the services' lists of models, and can be deleted. `LINER_CODE_CLI_HOME` names another folder.
 
 ```json
 {
@@ -455,6 +459,7 @@ What it does not cover: servers with tools, web pages that you allow, commands t
 | `src/api.blood` | Requests and streamed replies, in Claude's Messages format |
 | `src/openai.blood` | Translation to and from OpenAI's Responses and Chat Completions |
 | `src/provider.blood` | The providers, their models, and how they differ |
+| `src/listed.blood` | The models that services say they have |
 | `src/config.blood` | Saved settings and keys |
 | `src/extras.blood` | Instructions, skills and saved prompts |
 | `src/start.blood` | How a conversation begins, new or saved |

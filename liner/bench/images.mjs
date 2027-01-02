@@ -48,6 +48,8 @@ function png(width, height, color) {
 // The service. It answers with what it saw, and refuses images for one model as a service does.
 const seen = [];
 const service = createServer(async (req, res) => {
+	// A service that lists no models. Liner keeps to those it knows.
+	if (req.method === "GET") return res.writeHead(404).end();
 	const parts = [];
 	for await (const part of req) parts.push(part);
 	const raw = Buffer.concat(parts);

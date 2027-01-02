@@ -116,7 +116,10 @@ priv fn run(given: Args) -> u8
     let provider = if saved is .Some(old) {
         provider_named(settings, old.setup.provider)?
     } else if args.provider is .Some(name) { provider_named(settings, name)? } else { usual_provider(settings)? }
-    if args.base_url is .Some(url) { provider.url = url.clone() }
+    if args.base_url is .Some(url) {
+        provider.url = url.clone()
+        provider.lists_at = ""
+    }
     let choice = choice_for(settings, provider)
     if args.model is .Some(model) {
         if choice.agent_model == choice.model { choice.agent_model = model.clone() }
@@ -196,6 +199,7 @@ priv fn serve(args: Args, settings: Settings, limits: Limits, folder: str, move 
     let provider = if args.provider is .Some(name) { provider_named(settings, name)? } else { usual_provider(settings)? }
     if args.base_url is .Some(url) {
         provider.url = url.clone()
+        provider.lists_at = ""
         used.own.retain { p => p.name != provider.name }
         used.own.push(provider.clone())
     }

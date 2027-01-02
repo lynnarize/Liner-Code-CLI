@@ -140,8 +140,10 @@ pub linear struct Swarm {
     /// Commands that wait until Git has looked at the folder, for a review.
     pub held: Vec<Job>,
     /// Requests that are not for a model, those of them that were not sent yet, their open responses, and what they found.
-    priv visits: Vec<Visit>,
-    priv waiting_visits: Vec<Visit>,
+    /// The models that services say they have.
+    pub catalog: Catalog,
+    visits: Vec<Visit>,
+    waiting_visits: Vec<Visit>,
     priv visit_bodies: Vec<Option<http.BodyHandle>>,
     priv visited: Vec<Finished>,
     pub mcp: Connections,
@@ -248,6 +250,7 @@ pub fn Swarm.open(move start: Start, endpoint: Endpoint, limits: Limits, rule: R
         pool: CommandPool.new(std.num.max(limits.max_commands, 1)),
         box: Box {},
         jobs: [], held: [],
+        catalog: load_catalog(),
         visits: [], waiting_visits: [], visit_bodies: Vec.new_linear<Option<http.BodyHandle>>(), visited: [],
         mcp: Connections.open([], folder),
         door: Door.closed(),
@@ -356,7 +359,7 @@ pub fn Swarm.is_new(s: Swarm) -> bool { s.agents[LEAD].history.is_empty() }
 pub fn Swarm.lead_model(s: Swarm) -> str { s.lead.model.clone() }
 pub fn Swarm.agent_model(s: Swarm) -> str { s.worker.model.clone() }
 /// How long a conversation may get, in tokens, or 0 for as long as it likes. The next reply has to fit in the model too.
-pub fn Swarm.compact_at(s: Swarm) -> u64 { std.num.min(s.limits.compact_at, s.endpoint.provider.window / 4 * 3) }
+pub fn Swarm.compact_at(s: Swarm) -> u64 { std.num.min(s.limits.compact_at, s.catalog.window_of(s.endpoint.provider, s.lead.model) / 4 * 3) }
 pub fn Swarm.effort(s: Swarm) -> str { s.lead.effort.clone() }
 
 pub fn Swarm.set_lead_model(mut s: Swarm, model: str) needs { std.sys.Host } {
@@ -742,7 +745,7 @@ priv fn Swarm.ask(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.sys.T
         s.agents[i].turns += 1
     }
     let endpoint = s.endpoint_of(i)
-    let longest = std.num.min(s.limits.compact_at, endpoint.provider.window / 4 * 3)
+    let longest = std.num.min(s.limits.compact_at, s.catalog.window_of(endpoint.provider, s.model_of(i)) / 4 * 3)
     let sees = s.sight(i) != Sight.Blind
     let too_many = sees && s.agents[i].pictures > most_kept(endpoint.provider) && s.agents[i].pictures > size_of_pictures(s.agents[i].unanswered())
     if (too_many || (longest > 0 && s.agents[i].tokens >= longest)) && !s.agents[i].compacting {
