@@ -1,0 +1,216 @@
+/// The models that services say they have, so that a new one can be chosen without a new Liner.
+///
+/// A service is asked when its models are about to be shown. Its answer is kept in `~/.liner-code-cli/models.json`, so the
+/// next menu has it at once.
+namespace liner
+
+/// How old a list may be before it is read again: when a person opens the menu, and when an app opens a conversation.
+pub const MENU_AGE_S: i64 = 600
+pub const LIST_AGE_S: i64 = 86_400
+/// The most models that are kept of one service, and the longest id. More would be a mistake of the service.
+priv const MOST_LISTED: u64 = 2000
+priv const LONGEST_ID: u64 = 200
+/// What the names of models have in them that don't write code. Some services list those too, without saying what they are.
+priv const OTHER_KINDS: Vec<str> = ["embed", "rerank", "moderation", "whisper", "transcribe", "tts", "speech", "audio", "realtime", "dall-e", "image", "imagen", "sora", "veo-", "guard", "babbage", "davinci"]
+
+/// A model as its service lists it.
+pub struct Listed {
+    pub id: str,
+    /// How many tokens it holds, or 0 if the service doesn't say.
+    pub window: u64 = 0,
+    /// What the service says of it, in a few words.
+    pub note: str = "",
+}
+
+/// What one service answered.
+pub struct ServiceList {
+    /// Where it was asked. `--base-url` can put another service behind the same name.
+    pub at: str,
+    pub models: Vec<Listed>,
+    /// When, in seconds since 1970.
+    pub read_s: i64 = 0,
+}
+
+pub struct Catalog {
+    pub services: Vec<ServiceList> = [],
+    /// Those whose answer has come and is not saved yet.
+    fresh: Vec<str> = [],
+}
+
+/// Where a service lists its models.
+pub fn list_url(provider: Provider) -> str {
+    if !provider.lists_at.is_empty() { return provider.lists_at.clone() }
+    "${std.text.strip_suffix(provider.url, "/") ?? provider.url}${if provider.format == Format.Claude { "/v1/models" } else { "/models" }}"
+}
+
+/// The models in a service's answer that can work as an agent, in its order. Services agree on `data` and `id`, and each adds
+/// something of its own.
+pub fn listed_in(text: str) -> Vec<Listed> fails { std.json.Bad } {
+    let out: Vec<Listed> = []
+    let all = std.json.Cursor.new(text).field("data")?
+    while all.next_elem()? is .Some(model) {
+        let written = model.field("id")?.as_str()?
+        // Gemini puts its folder in front.
+        let id = (std.text.strip_prefix(written, "models/") ?? written).clone()
+        if out.len() == MOST_LISTED { break }
+        if !is_model_id(id) || !can_work(model, id) || out.any({ m => m.id == id }) { continue }
+        let window: u64 = 0
+        for name in ["context_length", "context_window", "max_input_tokens"] { if window == 0 { window = model.u64_or(name, 0) ?? 0 } }
+        let notes: Vec<str> = []
+        if window > 0 { notes.push("${size_text(window)} tokens") }
+        let price = price_text(model)
+        if !price.is_empty() { notes.push(price) }
+        out.push(Listed { id, window, note: std.text.join(notes, ", ") })
+    }
+    out
+}
+
+/// Whether this can be an id. It ends up on the screen and in a file.
+priv fn is_model_id(id: str) -> bool {
+    for b in std.bytes.of_str(id).view_of() { if b <= 32 || b >= 127 || b == '"' || b == '\\' { return false } }
+    !id.is_empty() && id.len() <= LONGEST_ID
+}
+
+/// Whether a model can call tools, as far as the service or its name says. Without them it can't work in a project.
+priv fn can_work(model: std.json.Cursor, id: str) -> bool {
+    if (model.str_or("kind", "") ?? "").contains("EMBEDDING") { return false }
+    let says: Option<bool> = try {
+        if model.opt_field("supports_tools")? is .Some(tools) { .Some(tools.as_bool()?) } else if model.opt_field("supported_parameters")? is .Some(listed) {
+            let names = listed
+            let found = false
+            while names.next_elem()? is .Some(name) { if name.as_str()? == "tools" { found = true } }
+            .Some(found)
+        } else { .None }
+    } catch { std.json.Bad { .. } => .None }
+    if says is .Some(tools) { return tools }
+    let low = std.text.ascii_lower_str(id)
+    !OTHER_KINDS.any({ word => low.contains(word) })
+}
+
+/// What OpenRouter says of the price, which it gives in dollars for one token.
+priv fn price_text(model: std.json.Cursor) -> str {
+    try {
+        let .Some(pricing) = model.opt_field("pricing")? else { return "" }
+        let input = std.num.parse_f64(pricing.field("prompt")?.as_str()?)? * 1000000.0
+        let output = std.num.parse_f64(pricing.field("completion")?.as_str()?)? * 1000000.0
+        if input < 0.0 || output < 0.0 { return "" }
+        if input == 0.0 && output == 0.0 { "free" } else { "${rate_text(input)} in, ${rate_text(output)} out" }
+    } catch { _ => "" }
+}
+
+/// Dollars with two decimals, or a third where there is one.
+priv fn rate_text(amount: f64) -> str {
+    let parts = (amount * 1000.0 + 0.5).to_u64()
+    let digits = "${parts % 1000}"
+    let padded = "${"0".repeat(3 - digits.len())}$digits"
+    "$$${parts / 1000}.${std.text.strip_suffix(padded, "0") ?? padded}"
+}
+
+/// A number of tokens as people say it, such as 131K or 1M.
+priv fn size_text(tokens: u64) -> str {
+    if tokens < 1000 { return "$tokens" }
+    if tokens < 1_000_000 { return "${tokens / 1000}K" }
+    let tenths = tokens / 100_000
+    if tenths % 10 == 0 { "${tenths / 10}M" } else { "${tenths / 10}.${tenths % 10}M" }
+}
+
+/// The models of a service to choose from: those that Liner says something about, then what else the service has.
+pub fn Catalog.models_for(c: Catalog, provider: Provider) -> Vec<(str, str)> {
+    let known = c.list_of(list_url(provider))
+    let out: Vec<(str, str)> = []
+    for (id, note) in provider.models {
+        let said = note.clone()
+        if said.is_empty() { for m in known { if m.id == id { said = m.note.clone() } } }
+        out.push((id.clone(), said))
+    }
+    for m in known { if !provider.models.any({ own => own.0 == m.id }) { out.push((m.id.clone(), m.note.clone())) } }
+    out
+}
+
+priv fn Catalog.list_of(c: Catalog, at: str) -> Vec<Listed> {
+    for service in c.services { if service.at == at { return service.models.clone() } }
+    []
+}
+
+/// How many tokens a model holds. A service's models differ, and one may hold far less than the others.
+pub fn Catalog.window_of(c: Catalog, provider: Provider, model: str) -> u64 {
+    let at = list_url(provider)
+    for service in c.services {
+        if service.at != at { continue }
+        for m in service.models { if m.id == model && m.window > 0 { return std.num.min(m.window, provider.window) } }
+    }
+    provider.window
+}
+
+/// Takes a service's answer. One that can't be read, or has no models, leaves what was known.
+pub fn Catalog.hear(mut c: Catalog, at: str, text: str, now_s: i64) {
+    let models: Vec<Listed> = listed_in(text) catch { std.json.Bad { .. } => return }
+    if models.is_empty() { return }
+    c.services.retain { service => service.at != at }
+    c.services.push(ServiceList { at: at.clone(), models, read_s: now_s })
+    c.fresh.push(at.clone())
+}
+
+// The file
+
+priv fn lists_path() -> str needs { std.sys.Env } { joined(home_folder(), "models.json") }
+
+/// What services answered before. It is only a help, so a file that can't be read is like none.
+pub fn load_catalog() -> Catalog needs { std.sys.Env, std.sys.Fs } {
+    Catalog { services: services_in(text_or(lists_path(), "{}") ?? "{}") catch { std.json.Bad { .. } => [] } }
+}
+
+pub fn services_in(text: str) -> Vec<ServiceList> fails { std.json.Bad } {
+    let out: Vec<ServiceList> = []
+    let root = std.json.Cursor.new(text)
+    while root.next_field()? is .Some(field) {
+        let models: Vec<Listed> = []
+        let all = field.value.field("models")?
+        while all.next_elem()? is .Some(m) { models.push(Listed { id: m.field("id")?.as_str()?, window: m.u64_or("window", 0)?, note: m.str_or("note", "")? }) }
+        out.push(ServiceList { at: std.bytes.to_str(field.key_raw) ?? "", models, read_s: field.value.u64_or("read", 0)?.to_i64() })
+    }
+    out
+}
+
+/// A service's list as it is saved.
+pub fn saved_list(service: ServiceList) -> str {
+    let models: Vec<str> = []
+    for m in service.models { models.push("{\"id\":${quoted(m.id)},\"window\":${m.window},\"note\":${quoted(m.note)}}") }
+    "{\"read\":${service.read_s},\"models\":[${std.text.join(models, ",")}]}"
+}
+
+/// Saves the lists that have come, and says whether there were any. Another Liner may have saved those of other services.
+pub fn Catalog.keep(mut c: Catalog) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if c.fresh.is_empty() { return false }
+    let fresh = std.mem.replace<Vec<str>>(mut c.fresh, [])
+    let text = text_or(lists_path(), "{}") ?? "{}"
+    for service in c.services { if fresh.contains(service.at) { text = with_raw(text, service.at, saved_list(service)) catch { std.json.Bad { .. } => "{${quoted(service.at)}:${saved_list(service)}}" } } }
+    // Without the file, the next run asks again.
+    let _ = try save_private(lists_path(), text)
+    true
+}
+
+// Asking
+
+/// Asks a service for its models, unless its list is younger than `age_s`, it is being asked already, or there is no key for it.
+pub fn Swarm.ask_models(mut s: Swarm, provider: Provider, age_s: i64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let at = list_url(provider)
+    if s.is_asked(at) { return }
+    for service in s.catalog.services { if service.at == at && now_s() - service.read_s < age_s { return } }
+    let key = key_of(provider)
+    if key.is_empty() && !provider.is_local() { return }
+    let headers: Vec<(str, str)> = [("accept", "application/json")]
+    if provider.format == Format.Claude { headers.push(("anthropic-version", "2023-06-01")) }
+    if !key.is_empty() { headers.push(if provider.bearer { ("authorization", "Bearer $key") } else { ("x-api-key", key) }) }
+    s.waiting_visits.push(Visit { errand: Errand.Models { at: at.clone() }, url: at, headers, outside: false })
+}
+
+/// Whether a service was asked for its models and has not answered yet.
+pub fn Swarm.is_listing(s: Swarm) -> bool { s.waiting_visits.any({ visit => visit.errand is Errand.Models { .. } }) || s.visits.any({ visit => visit.live && visit.errand is Errand.Models { .. } }) }
+
+priv fn Swarm.is_asked(s: Swarm, at: str) -> bool {
+    s.waiting_visits.any({ visit => visit.errand is Errand.Models { at: asked } && asked == at }) || s.visits.any({ visit => visit.live && visit.errand is Errand.Models { at: asked } && asked == at })
+}
+
+/// The models of a service to choose from, each with a few words.
+pub fn Swarm.models_for(s: Swarm, provider: Provider) -> Vec<(str, str)> { s.catalog.models_for(provider) }

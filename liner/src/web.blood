@@ -23,6 +23,8 @@ pub enum Errand {
     Search { agent: u64, call: u64 },
     /// A message for a server with tools. `id` is what its answer will name, or 0 when there is none to wait for.
     Server { server: u64, id: u64 },
+    /// The list of models that a service gives at an address.
+    Models { at: str },
 }
 
 /// One request that is not for a model.
@@ -36,7 +38,7 @@ pub struct Visit {
     pub outside: bool = true,
     priv hops: u64 = 0,
     /// Whether it is under way. Its place is used again after that.
-    priv live: bool = false,
+    live: bool = false,
     priv ticket: Option<http.ReactorTicket> = .None,
     priv address: str = "",
     priv status: u16 = 0,
@@ -194,7 +196,7 @@ pub fn Swarm.forget_visits(mut s: Swarm, agent: u64) needs { std.sys.Host, tls.T
 priv fn is_of(errand: Errand, who: u64) -> bool {
     match errand {
         Errand.Page { agent, .. } | Errand.Search { agent, .. } => agent == who,
-        Errand.Server { .. } => false,
+        Errand.Server { .. } | Errand.Models { .. } => false,
     }
 }
 
@@ -248,6 +250,8 @@ priv fn Swarm.end_visit(mut s: Swarm, errand: Errand, found: Result<str, str>) n
     match errand {
         Errand.Page { agent, call, .. } | Errand.Search { agent, call } => s.answer_later(agent, call, match found { .Ok(text) => ToolResult { text: text.clone() }, .Err(why) => failed(why) }),
         Errand.Server { server, id } => if found is .Err(why) { s.mcp.unreached(server, id, 0, why) },
+        // Without an answer, the menu keeps what it has.
+        Errand.Models { .. } => (),
     }
 }
 
@@ -264,6 +268,7 @@ priv fn Swarm.visit_ended(mut s: Swarm, at: u64) needs { std.sys.Host } {
             s.end_visit(errand, page_result(visit, from))
         },
         Errand.Search { .. } => s.end_visit(errand, search_result(visit)),
+        Errand.Models { at } => if visit.status == 200 { s.catalog.hear(at, std.sys.decode_utf8_lossy(visit.data.view_of().to_vec()), now_s()) },
         Errand.Server { server, id } => {
             if visit.status >= 300 {
                 s.mcp.unreached(server, id, visit.status, "it answered ${visit.status}${if visit.data.len() > 0 && visit.data.len() < 2000 { ", ${one_line(std.sys.decode_utf8_lossy(visit.data.view_of().to_vec()))}" } else { "" }}")

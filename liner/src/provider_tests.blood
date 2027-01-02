@@ -1,0 +1,19 @@
+/// Tests of the services and models that Liner knows.
+namespace liner
+
+test "Hy4.1 Flash can be chosen by name, with a price and images, and Ultra-fast stays the usual model" {
+    let id = "accounts/fireworks/models/hy4p1-flash"
+    let fireworks = provider_named(Settings {}, "fireworks") ?? default_of_all()
+    assert fireworks.models.any({ model => model.0 == id })
+    assert fireworks.models[0].0 == "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+    assert model_name(id) == "Hy4.1 Flash"
+    assert sight_of(id) == Sight.Sees
+    let price = price_of(Settings {}, id) ?? Price { input: 0.0, cached: 0.0, output: 0.0 }
+    // A million tokens of each.
+    assert dollars(cost_of(Usage { input: 1_000_000, cached: 1_000_000, output: 1_000_000 }, price)) == "$$0.35"
+}
+
+test "every Fireworks model in the list has a price, so that a budget can stop it" {
+    let fireworks = provider_named(Settings {}, "fireworks") ?? default_of_all()
+    for (id, _) in fireworks.models { assert price_of(Settings {}, id) is .Some(_) }
+}
