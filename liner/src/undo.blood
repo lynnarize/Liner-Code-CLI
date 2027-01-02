@@ -148,6 +148,11 @@ pub fn Undo.hear(mut u: Undo, text: str) {
     u.early = []
 }
 
+/// The same for a message whose turn goes on after a crash. What it changes belongs to what it had changed before.
+pub fn Undo.hear_again(mut u: Undo, text: str) {
+    if u.turns.is_empty() || u.undone > 0 || u.turns[u.turns.len() - 1].about != one_line(short_form(text)) { u.hear(text) }
+}
+
 /// Begins the turn of the latest message, if it has done nothing yet. What was taken back before can't come again.
 priv fn Undo.begin_turn(mut u: Undo) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     if u.message.is_none() && !u.turns.is_empty() { return }

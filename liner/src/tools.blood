@@ -26,6 +26,7 @@ pub struct Task {
     /// Files and folders that only its agent may change, and the agents that have to end before it.
     pub files: Vec<str> = [],
     pub after: Vec<str> = [],
+    /// Whether it may only look.
     pub reads_only: bool = false,
 }
 

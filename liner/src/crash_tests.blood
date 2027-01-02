@@ -1,0 +1,66 @@
+namespace liner
+
+const LEFT_OVER: str = r#"{"type":"session","version":1,"id":"old","provider":"anthropic","model":"m1","effort":"low","system":"s","tools":[]}
+{"type":"turn"}
+{"type":"message","agent":0,"message":{"role":"user","content":"one"}}
+{"type":"worker","provider":"anthropic","model":"m2","effort":"low","system":"w","tools":[]}
+{"type":"agent","agent":1,"name":"earlier"}
+{"type":"message","agent":0,"message":{"role":"assistant","content":[{"type":"text","text":"did one"}]}}
+{"type":"ended","agent":0,"state":"done"}
+{"type":"turn"}
+{"type":"message","agent":0,"message":{"role":"user","content":"two"}}
+{"type":"message","agent":0,"message":{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"start_agents","input":{}},{"type":"tool_use","id":"b","name":"wait_agents","input":{}}]}}
+{"type":"agent","agent":2,"name":"quick"}
+{"type":"message","agent":2,"message":{"role":"user","content":"be quick"}}
+{"type":"agent","agent":3,"name":"slow","looks":1,"check":"npm test"}
+{"type":"message","agent":3,"message":{"role":"user","content":"be slow"}}
+{"type":"wait","call":1,"agents":[2,3]}
+{"type":"result","agent":0,"call":0,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"Started:"}]}}
+{"type":"message","agent":2,"message":{"role":"assistant","content":[{"type":"text","text":"was quick"}]}}
+{"type":"ended","agent":2,"state":"done","outcome":"was quick"}
+{"type":"message","agent":3,"message":{"role":"assistant","content":[{"type":"tool_use","id":"c","name":"bash","input":{"command":"sleep 1"}}]}}
+"#
+
+priv fn left_of(text: str) -> Option<Left> { left_in(text.lines()) }
+
+test "what was at work when Liner died is known from the session file" {
+    let left = left_of(LEFT_OVER) ?? Left { first_id: 99 }
+    // Agents keep their numbers, and those of earlier turns are not among them.
+    assert left.first_id == 2 && left.agents.map { a => a.name.clone() } == ["quick", "slow"] && left.message == "two" && left.working() == 1
+    assert left.agents[0].state == "done" && left.agents[0].outcome == "was quick" && left.agents[0].messages.is_empty()
+    assert left.agents[1].messages.len() == 2 && left.agents[1].said == ["be slow"] && left.agents[1].reads_only && left.agents[1].check == "npm test"
+    // What they are asked with can be older than the turn.
+    assert (left.worker ?? Setup { provider: "", model: "", effort: "", system: "", tools: "" }).model == "m2"
+    assert left.results.len() == 1 && left.results[0].1.text == "Started:" && left.waits.len() == 1 && left.waits[0].agents == [2u64, 3]
+}
+
+test "an agent that waited for others keeps its task and its place in the team" {
+    let left = left_of("$LEFT_OVER{\"type\":\"agent\",\"agent\":4,\"name\":\"review of it all\",\"files\":[\"/w/a.js\"],\"after\":[3,5],\"behind\":[2],\"waiting\":\"look at it\"}\n{\"type\":\"agent\",\"agent\":5,\"name\":\"review\",\"looks\":1,\"reviews\":1}\n{\"type\":\"ended\",\"agent\":5,\"state\":\"done\",\"wrote\":1}") ?? Left { first_id: 99 }
+    let a = left.agents[2]
+    assert a.files == ["/w/a.js"] && a.after == [3u64, 5] && a.behind == [2u64] && a.waiting == "look at it" && !a.reviews && !a.wrote
+    assert left.agents[3].reviews && left.agents[3].wrote && left.agents[1].waiting.is_empty()
+}
+
+test "a turn that ended, or that the person stopped, leaves nothing to go on with" {
+    assert left_of("$LEFT_OVER{\"type\":\"ended\",\"agent\":0,\"state\":\"stopped\"}").is_none()
+    assert left_of(LEFT_OVER.lines()[0]).is_none()
+    // A session of an older version says nothing of turns.
+    assert left_of(LEFT_OVER.replace("{\"type\":\"turn\"}\n", "").replace("{\"type\":\"ended\",\"agent\":0,\"state\":\"done\"}\n", "")).is_none()
+}
+
+test "results and waits count only for the reply that they answer" {
+    let left = left_of("$LEFT_OVER{\"type\":\"message\",\"agent\":0,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"b\",\"content\":\"x\"}]}}\n{\"type\":\"reported\",\"agents\":[2,3]}\n{\"type\":\"mess") ?? Left { first_id: 99 }
+    assert left.first_id == 2 && left.results.is_empty() && left.waits.is_empty() && left.agents[0].reported && left.agents[1].reported
+}
+
+test "a start that gets nowhere is counted until an agent has an answer" {
+    let again = "{\"type\":\"again\"}\n"
+    assert (left_of("$LEFT_OVER$again$again") ?? Left { first_id: 99 }).tries == 2
+    assert (left_of("$LEFT_OVER$again$again${LEFT_OVER.lines()[18]}\n$again") ?? Left { first_id: 99 }).tries == 1
+}
+
+test "a copy of a session that was cut off has nothing at work" {
+    let text = forked(LEFT_OVER, "old", "new", 2)?
+    for line in text.lines() { assert !is_of_turn(line) }
+    assert saved_from(text, Session { id: "new", path: "" })?.left.is_none()
+}

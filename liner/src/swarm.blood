@@ -54,7 +54,7 @@ priv struct Nap {
 }
 
 /// A `wait_agents` call of the main agent.
-priv struct Wait {
+pub struct Wait {
     call: u64,
     ids: Vec<u64>,
     /// Whether it ends with the first of them that has ended.
@@ -104,7 +104,7 @@ pub linear struct Swarm {
     pub review: Review,
     /// The main agent's list for the person, and whether it is of the latest message.
     pub todo: Vec<Todo>,
-    priv todo_is_new: bool,
+    pub todo_is_new: bool,
     /// Set when nobody watches this work.
     pub trial: Trial,
     /// The part of `usage` that is not the main agent's.
@@ -154,7 +154,14 @@ pub linear struct Swarm {
     /// How long the latest requests waited for their answers, and when to look for one that waits far longer.
     priv arrivals: Arrivals,
     priv late_ns: u64,
-    priv waits: Vec<Wait>,
+    pub waits: Vec<Wait>,
+    /// What a crash cut off in this conversation, until it goes on.
+    pub left: Option<Left>,
+    /// Held while agents work, so that no other Liner goes on with the same ones.
+    pub hold: Option<std.sys.Fs.Lock>,
+    /// Whether another Liner starts this one again when it dies, and which conversation that one knows of.
+    pub is_kept: bool,
+    pub told_keeper: str,
     /// What the person said while the main agent was working.
     priv pending: Vec<Said>,
     /// Models that turned out not to take images.
@@ -165,7 +172,7 @@ pub linear struct Swarm {
     priv own_running: u64,
     priv searches: Vec<Search>,
     /// When the person's message came that the main agent has not begun with, or 0.
-    priv fresh_ns: u64,
+    pub fresh_ns: u64,
     /// Whether the main agent rests once its conversation is shorter.
     priv rests: bool,
     /// No request starts before this time, after the server asked for a pause.
@@ -186,6 +193,8 @@ pub struct Start {
     pub news: Vec<str>,
     /// Ids below this belong to agents of earlier runs.
     pub first_id: u64,
+    /// What was still going on when Liner died.
+    pub left: Option<Left> = .None,
 }
 
 pub fn Swarm.open(move start: Start, endpoint: Endpoint, limits: Limits, rule: Rule, folder: str, move roots: tls.TrustStore) -> Swarm
@@ -245,7 +254,7 @@ pub fn Swarm.open(move start: Start, endpoint: Endpoint, limits: Limits, rule: R
         ready: std.VecDeque.new<u64>(),
         naps: [], gathering: std.VecDeque.new(),
         arrivals: Arrivals {}, late_ns: std.u64.MAX,
-        waits: [],
+        waits: [], left: .None, hold: .None, is_kept: false, told_keeper: "",
         hold_ns: 0,
         jitter: std.rand.seeded(std.sys.Clock.now()),
         requests: 0,
@@ -259,6 +268,8 @@ pub fn Swarm.open(move start: Start, endpoint: Endpoint, limits: Limits, rule: R
 /// Goes to another conversation, new or saved. Everything in the old one stops.
 pub fn Swarm.begin(mut s: Swarm, move start: Start, endpoint: Endpoint) needs { std.sys.Host, tls.Tls } {
     let _ = s.interrupt()
+    s.let_go()
+    s.left = start.left.clone()
     s.heard = start.news.clone()
     s.notes.clear()
     s.usage = Usage {}
@@ -284,12 +295,12 @@ pub fn Swarm.begin(mut s: Swarm, move start: Start, endpoint: Endpoint) needs { 
     s.agents[LEAD] = Agent { id: 0, name: "main" }
     for message in start.messages { s.agents[LEAD].add_message(message) }
     s.agents[LEAD].said = start.said.clone()
-    // An interrupted run can leave calls without results, which the model would refuse.
-    if start.messages.len() > 0 {
+    // An interrupted run can leave calls without results, which the model would refuse. After a crash, `pick_up` answers them.
+    if start.messages.len() > 0 && s.left.is_none() {
         let calls = calls_in(start.messages[start.messages.len() - 1]) ?? []
         if !calls.is_empty() {
             let lost: Vec<ToolResult> = []
-            for _ in 0..calls.len() { lost.push(failed("Liner was stopped before this finished")) }
+            for _ in 0..calls.len() { lost.push(failed(CUT_OFF)) }
             s.record(LEAD, results_message(calls, lost))
         }
     }
@@ -370,10 +381,7 @@ pub fn Swarm.use_service(mut s: Swarm, endpoint: Endpoint, model: str, agent_mod
 
 /// Takes the main agent's thinking out of its conversation, since it does not fit after what comes before it changed.
 priv fn Swarm.make_portable(mut s: Swarm) {
-    let messages: Vec<str> = []
-    let list = as_list(s.agents[LEAD].history)
-    let all = std.json.Cursor.new(list.view_of())
-    while (all.next_elem() ?? .None) is .Some(message) { messages.push(std.bytes.to_str(message.raw() ?? []) ?? "") }
+    let messages = messages_of(s.agents[LEAD])
     s.agents[LEAD].forget()
     for message in all_portable(messages) { s.agents[LEAD].add_message(message) }
 }
@@ -430,10 +438,12 @@ pub fn Swarm.set_effort(mut s: Swarm, effort: str) needs { std.sys.Host } {
 pub fn Swarm.set_agent_model(mut s: Swarm, model: str) { s.worker.model = model.clone() }
 
 /// Gives the main agent a message. While it works, the message goes along with its next request.
-pub fn Swarm.say(mut s: Swarm, text: str) needs { std.sys.Host } { s.say_with(text, []) }
+pub fn Swarm.say(mut s: Swarm, text: str) needs { std.sys.Host, tls.Tls } { s.say_with(text, []) }
 
 /// The same with images, which `text` should name.
-pub fn Swarm.say_with(mut s: Swarm, text: str, pictures: Vec<Picture>) needs { std.sys.Host } {
+pub fn Swarm.say_with(mut s: Swarm, text: str, pictures: Vec<Picture>) needs { std.sys.Host, tls.Tls } {
+    // What a crash cut off goes on, and hears this with its next request.
+    let _ = s.pick_up()
     if s.is_busy() {
         s.pending.push(Said { text: text.clone(), pictures: pictures.clone() })
         return
@@ -445,6 +455,9 @@ pub fn Swarm.say_with(mut s: Swarm, text: str, pictures: Vec<Picture>) needs { s
     if todo_done(s.todo) == s.todo.len() { s.todo = [] }
     s.todo_is_new = false
     s.undo.hear(text)
+    let _ = s.take_hold()
+    s.tell_keeper()
+    s.session.turn_began()
     // A turn that failed can leave messages that were given while it worked. They came first.
     s.send_pending()
     s.hear_with(LEAD, text, pictures)
@@ -469,7 +482,7 @@ priv fn Swarm.send_heard(mut s: Swarm) needs { std.sys.Host } {
 
 /// Has the main agent replace its conversation by notes. Returns whether there is anything to shorten.
 pub fn Swarm.shorten(mut s: Swarm) -> bool {
-    if s.is_busy() || s.is_new() { return false }
+    if s.is_busy() || s.is_new() || s.left.is_some() { return false }
     s.agents[LEAD].revive()
     s.agents[LEAD].compacting = true
     s.rests = true
@@ -495,7 +508,9 @@ pub fn Swarm.interrupt(mut s: Swarm) -> Vec<str> needs { std.sys.Host, tls.Tls }
 }
 
 pub fn Swarm.close(move s: Swarm) needs { std.sys.Host, tls.Tls } {
-    let Swarm { roots, core, tunnels, bodies, visit_bodies, pool, mcp, door, .. } = move s
+    s.let_go()
+    let Swarm { roots, core, tunnels, bodies, visit_bodies, pool, mcp, door, hold, .. } = move s
+    if move hold is .Some(lock) { std.sys.Fs.Lock.release(move lock) }
     door.discard()
     pool.stop()
     mcp.close()
@@ -527,11 +542,12 @@ priv fn Swarm.setup_of(s: Swarm, i: u64) -> Setup {
     setup
 }
 
-priv fn Swarm.index_of(s: Swarm, id: u64) -> Option<u64> {
+/// Where the started agent with number `id` is.
+pub fn Swarm.index_of(s: Swarm, id: u64) -> Option<u64> {
     if id < s.first_id || id - s.first_id + 1 >= s.agents.len() { .None } else { .Some(id - s.first_id + 1) }
 }
 
-priv fn Swarm.add_agent(mut s: Swarm, name: str) -> u64 {
+pub fn Swarm.add_agent(mut s: Swarm, name: str) -> u64 {
     let i = s.agents.len()
     s.agents.push(Agent { id: if i == LEAD { 0 } else { s.first_id + i - 1 }, name: name.clone() })
     s.bodies.push_linear(.None)
@@ -541,7 +557,7 @@ priv fn Swarm.add_agent(mut s: Swarm, name: str) -> u64 {
 /// Adds an agent that tries the change of agent `i`. Nobody else hears of what it says.
 pub fn Swarm.add_reviewer(mut s: Swarm, i: u64, name: str) -> u64 needs { std.sys.Host } {
     let other = s.add_agent(name)
-    s.session.agent_started(s.public_id(other), name)
+    s.session.agent_started(s.public_id(other), name, true, "", ",\"reviews\":1")
     s.agents[other].reviews = .Some(i)
     s.agents[other].reads_only = true
     s.agents[other].reported = true
@@ -1091,6 +1107,8 @@ priv fn Swarm.retry(mut s: Swarm, i: u64, why: str) needs { std.sys.Host, tls.Tl
 pub fn Swarm.settle(mut s: Swarm, i: u64, state: State, outcome: str) needs { std.sys.Host, tls.Tls } {
     s.agents[i].settle(state, outcome)
     if i == LEAD {
+        s.session.agent_ended(0, state_name(state), "")
+        s.let_go()
         if state == State.Failed { s.tell(Note.Trouble { text: outcome.clone() }) }
         // A list that the agent no longer cares for would stay forever.
         if state == State.Done && !s.todo_is_new { s.todo = [] }
@@ -1103,6 +1121,8 @@ pub fn Swarm.settle(mut s: Swarm, i: u64, state: State, outcome: str) needs { st
         return
     }
     if s.fusion.on { s.agents[i].outcome.push(s.take_changes(i)) }
+    // The main agent's end said it for those that end with it.
+    if s.is_busy() && !s.trial.on { s.session.agent_ended(s.public_id(i), state_name(state), s.agents[i].outcome, s.agents[i].wrote) }
     // The session file still has it.
     s.agents[i].forget()
     s.agents[i].changes = []
@@ -1167,10 +1187,28 @@ priv fn Swarm.answer_door(mut s: Swarm, request: str) needs { std.sys.Host, tls.
     s.door.reply(list_text(if s.trial.on { s.trial.place() } else { s.folder.clone() }, agents))
 }
 
-/// What an agent said last, or `None` if there is no such agent.
-pub fn Swarm.outcome_of(s: Swarm, id: u64) -> Option<str> {
-    let .Some(i) = s.index_of(id) else { return .None }
-    .Some(if s.agents[i].is_settled() { s.agents[i].outcome.clone() } else { "It is still working (${s.agents[i].activity})." })
+/// What a person knows a started agent by: its job. Its number comes along where another has the same.
+pub fn Swarm.title(s: Swarm, i: u64) -> str {
+    let agent = s.agents[i]
+    let name = one_line(agent.name)
+    if name.is_empty() { return "agent ${agent.id}" }
+    for j in 1..s.agents.len() { if j != i && s.agents[j].name == agent.name { return "$name (${agent.id})" } }
+    name
+}
+
+/// The places of the started agents that `wanted` can mean: the one with that number or that name, or else those with it
+/// in their name.
+pub fn Swarm.agents_named(s: Swarm, wanted: str) -> Vec<u64> {
+    let number: Option<u64> = try std.num.parse_u64(wanted)
+    if number is .Some(id) { if s.index_of(id) is .Some(i) { return [i] } }
+    let low = std.text.ascii_lower_str(wanted.trim())
+    let out: Vec<u64> = []
+    for i in 1..s.agents.len() {
+        let name = std.text.ascii_lower_str(s.title(i))
+        if name == low { return [i] }
+        if name.contains(low) { out.push(i) }
+    }
+    out
 }
 
 /// Adds what the person said meanwhile to the main agent's conversation.
@@ -1251,7 +1289,7 @@ priv fn Swarm.act(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Li
                 if s.fusion.on && !background && !started.error {
                     let ids: Vec<u64> = []
                     for new in first..s.agents.len() { ids.push(new) }
-                    s.waits.push(Wait { call: at, ids })
+                    s.add_wait(at, ids, false)
                     continue
                 }
                 started
@@ -1266,7 +1304,7 @@ priv fn Swarm.act(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Li
                 let first = s.agents.len()
                 let started = s.start_agents([task.clone()])
                 if !started.error {
-                    s.waits.push(Wait { call: at, ids: [first] })
+                    s.add_wait(at, [first], false)
                     continue
                 }
                 started
@@ -1377,7 +1415,11 @@ priv fn Swarm.look_at(mut s: Swarm, i: u64, folder: str, path: str) -> ToolResul
 /// Continues an agent once every tool result is in.
 pub fn Swarm.resume(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
     if s.agents[i].is_settled() { return }
-    let .Some(message) = s.agents[i].take_results() else { return }
+    let .Some(message) = s.agents[i].take_results() else {
+        // A crash must not lose what is done while the rest of the same reply still runs.
+        if !s.trial.on { for (at, answer) in s.agents[i].take_unfiled() { s.session.result(s.public_id(i), at, answer) } }
+        return
+    }
     s.record(i, message)
     // The main agent of work that nobody watches is held by its limits on money and time.
     if s.agents[i].repeats >= MOST_REPEATS && !(s.trial.on && i == LEAD) {
@@ -1445,7 +1487,8 @@ priv fn Swarm.start_agents(mut s: Swarm, tasks: Vec<Task>) -> ToolResult needs {
             s.agents[i].after = parts[at].after.clone()
             s.agents[i].behind = parts[at].behind.clone()
         }
-        s.session.agent_started(s.public_id(i), s.agents[i].name)
+        // The line of an agent in a team also says what it waits for, which is known once all have a place.
+        if s.trial.on { s.session.agent_started(s.public_id(i), s.agents[i].name, task.reads_only, "") }
         checks.push(task.check.clone())
         if s.trial.on {
             s.hear(i, if task.check.trim().is_empty() { task.task.clone() } else { "${task.task}\n\nThe check of this task, which has to pass:\n\n${task.check.trim()}" })
@@ -1463,7 +1506,11 @@ priv fn Swarm.start_agents(mut s: Swarm, tasks: Vec<Task>) -> ToolResult needs {
         s.make_copies(new, checks)
         return ToolResult { text }
     }
-    for i in new { if s.agents[i].waiting is .Some(task) { s.agents[i].waiting = .Some("$task${s.others_note(first, i)}") } }
+    s.session.worker_is(s.worker)
+    for i in new {
+        if s.agents[i].waiting is .Some(task) { s.agents[i].waiting = .Some("$task${s.others_note(first, i)}") }
+        s.session.agent_started(s.public_id(i), s.agents[i].name, s.agents[i].reads_only, checks[i - first].trim(), s.seat_fields(i))
+    }
     s.begin_team(new)
     ToolResult { text }
 }
@@ -1478,11 +1525,12 @@ priv fn Swarm.stop_agents(mut s: Swarm, ids: Vec<u64>) -> ToolResult needs { std
         s.stop(i)
         s.agents[i].reported = true
     }
+    if !s.trial.on { s.session.reported(ids) }
     ToolResult { text: "Stopped ${indexes.len()} agents" }
 }
 
 /// Registers a wait. Returns a result only if there is nothing to wait for.
-priv fn Swarm.wait_for(mut s: Swarm, call: u64, ids: Vec<u64>, first: bool) -> Option<ToolResult> {
+priv fn Swarm.wait_for(mut s: Swarm, call: u64, ids: Vec<u64>, first: bool) -> Option<ToolResult> needs { std.sys.Host } {
     let indexes: Vec<u64> = []
     for id in ids {
         let .Some(i) = s.index_of(id) else { return .Some(failed("there is no agent $id")) }
@@ -1498,8 +1546,14 @@ priv fn Swarm.wait_for(mut s: Swarm, call: u64, ids: Vec<u64>, first: bool) -> O
         for i in indexes { if !s.agents[i].reported { unseen.push(i) } }
         if !unseen.is_empty() { indexes = unseen }
     }
-    s.waits.push(Wait { call, ids: indexes, first })
+    s.add_wait(call, indexes, first)
     .None
+}
+
+/// Has a call of the main agent wait for others.
+pub fn Swarm.add_wait(mut s: Swarm, call: u64, ids: Vec<u64>, first: bool) needs { std.sys.Host } {
+    s.waits.push(Wait { call, ids: ids.clone(), first })
+    if !s.trial.on { s.session.waits(call, ids.map({ i => s.public_id(i) }), first) }
 }
 
 /// Answers the waits for a first agent while others still work.
@@ -1555,7 +1609,8 @@ pub fn fair_share(lengths: Vec<u64>, room: u64) -> u64 {
 }
 
 /// The last words of `ids`, sharing `MAX_OUTPUT` between them.
-pub fn Swarm.replies(mut s: Swarm, ids: Vec<u64>) -> str {
+pub fn Swarm.replies(mut s: Swarm, ids: Vec<u64>) -> str needs { std.sys.Host } {
+    if !s.trial.on { s.session.reported(ids.map({ i => s.public_id(i) })) }
     let share = fair_share(ids.map({ i => s.agents[i].outcome.len() }), MAX_OUTPUT)
     let text = ""
     for i in ids {

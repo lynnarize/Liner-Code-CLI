@@ -43,9 +43,9 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '22'
-      - uses: anomalyco/blood/.github/actions/setup-blood@e81cbcb1b714fe58b5f7105029795fb684385674 # v0.0.29
+      - uses: anomalyco/blood/.github/actions/setup-blood@c28f09053cb2fdabfd3bd6ee6aa8222ad3614309 # v0.0.30
         with:
-          version: 0.0.29
+          version: 0.0.30
       - name: Unit tests
         run: blood test
       - name: Build and pack
@@ -88,6 +88,8 @@ jobs:
         run: node bench/chat.mjs 20
       - name: Undo and plan mode
         run: node bench/plan.mjs
+      - name: Going on after a crash
+        run: node bench/crash.mjs 20
       - name: Another app
         run: node bench/acp.mjs 20
       - name: Images and copies
@@ -117,8 +119,8 @@ jobs:
       - name: Install Blood
         shell: pwsh
         env:
-          BLOOD_VERSION: 0.0.29
-          BLOOD_COMMIT: e81cbcb1b714fe58b5f7105029795fb684385674
+          BLOOD_VERSION: 0.0.30
+          BLOOD_COMMIT: c28f09053cb2fdabfd3bd6ee6aa8222ad3614309
         run: |
           Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/$env:BLOOD_COMMIT/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install-blood.ps1"
           & "$env:RUNNER_TEMP\install-blood.ps1" -Version $env:BLOOD_VERSION
@@ -153,6 +155,10 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 8
         run: node bench/break.mjs
+      - name: Going on after a crash
+        if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        run: node bench/crash.mjs 20
       - name: The web, a proxy and servers with tools
         if: ${{ !cancelled() }}
         timeout-minutes: 3

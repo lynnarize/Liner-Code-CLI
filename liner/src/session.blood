@@ -1,7 +1,8 @@
 /// Session files: one JSON object per line, written as the work happens.
 ///
 /// The first line holds what must not change when a conversation continues (`Setup`). Every later
-/// line names its agent. A session continues with the main agent only.
+/// line names its agent, or says how far a turn of the main agent is. A session continues with the main agent, and with the
+/// agents that were at work when Liner died. See `Left`.
 namespace liner
 
 pub struct Session {
@@ -12,6 +13,8 @@ pub struct Session {
     /// How many bytes were added since it was opened.
     pub written: u64 = 0,
     priv broken: bool = false,
+    /// What the last line on the started agents' model and prompt said.
+    priv worker: str = "",
     /// The first line, until there is something to save after it. A copy of another session has more of them.
     header: str = "",
     /// The session that this one is a copy of, or empty, and how many of the person's messages both have.
@@ -30,6 +33,8 @@ pub struct Saved {
     pub said: Vec<str>,
     /// The first agent id that is still free.
     pub next_id: u64,
+    /// What was still going on when Liner died.
+    pub left: Option<Left> = .None,
 }
 
 pub struct SessionError { pub why: str }
@@ -183,10 +188,46 @@ pub fn Session.compacted(mut s: Session, agent: u64, notes: str) needs { std.sys
     s.write("{\"type\":\"compacted\",\"agent\":$agent,\"notes\":${quoted.to_str() ?? "\"\""}}")
 }
 
-pub fn Session.agent_started(mut s: Session, agent: u64, name: str) needs { std.sys.Fs } {
-    let quoted = std.bytes.Bytes.new()
-    std.json.push_str(mut quoted, name)
-    s.write("{\"type\":\"agent\",\"agent\":$agent,\"name\":${quoted.to_str() ?? "\"\""}}")
+/// `looks` says that it was started only to look, `check` is the command of its task, if it has one, and `more` has further
+/// fields, each behind a comma.
+pub fn Session.agent_started(mut s: Session, agent: u64, name: str, looks: bool, check: str, more: str = "") needs { std.sys.Fs } {
+    s.write("{\"type\":\"agent\",\"agent\":$agent,\"name\":${quoted(name)}${if looks { ",\"looks\":1" } else { "" }}${if check.is_empty() { "" } else { ",\"check\":${quoted(check)}" }}$more}")
+}
+
+// How far a turn of the main agent is. Only a start after a crash reads these lines, and a copy of a session has none of them.
+
+/// The main agent begins with a message of the person.
+pub fn Session.turn_began(mut s: Session) needs { std.sys.Fs } { s.write("{\"type\":\"turn\"}") }
+
+/// A turn that was cut off goes on.
+pub fn Session.turn_goes_on(mut s: Session) needs { std.sys.Fs } { s.write("{\"type\":\"again\"}") }
+
+/// What the agents that start from here on are asked with.
+pub fn Session.worker_is(mut s: Session, setup: Setup) needs { std.sys.Fs } {
+    let line = "{\"type\":\"worker\",\"provider\":${quoted(setup.provider)},\"model\":${quoted(setup.model)},\"effort\":${quoted(setup.effort)},\"system\":${quoted(setup.system)},\"tools\":${setup.tools}}"
+    if line == s.worker { return }
+    s.worker = line.clone()
+    s.write(line)
+}
+
+/// An agent has ended, which changed code if it `wrote`. The end of the main agent ends all the others.
+pub fn Session.agent_ended(mut s: Session, agent: u64, state: str, outcome: str, wrote: bool = false) needs { std.sys.Fs } {
+    s.write("{\"type\":\"ended\",\"agent\":$agent,\"state\":\"$state\"${if agent == 0 { "" } else { ",\"outcome\":${quoted(outcome)}" }}${if wrote { ",\"wrote\":1" } else { "" }}}")
+}
+
+/// The main agent waits for others with a call of its last reply.
+pub fn Session.waits(mut s: Session, call: u64, agents: Vec<u64>, first: bool) needs { std.sys.Fs } {
+    s.write("{\"type\":\"wait\",\"call\":$call,\"agents\":[${std.text.join(agents.map({ id => "$id" }), ",")}]${if first { ",\"first\":1" } else { "" }}}")
+}
+
+/// The main agent has been given the last words of these agents.
+pub fn Session.reported(mut s: Session, agents: Vec<u64>) needs { std.sys.Fs } {
+    s.write("{\"type\":\"reported\",\"agents\":[${std.text.join(agents.map({ id => "$id" }), ",")}]}")
+}
+
+/// What came of one call while others of the same reply still run. `message` has the form of a whole answer.
+pub fn Session.result(mut s: Session, agent: u64, call: u64, message: str) needs { std.sys.Fs } {
+    s.write("{\"type\":\"result\",\"agent\":$agent,\"call\":$call,\"message\":$message}")
 }
 
 /// The newest session in `folder`.
@@ -215,12 +256,17 @@ pub fn find_session(id: str) -> Saved needs { std.sys.Env, std.sys.Fs } fails { 
 /// Reads the chat of a bot.
 pub fn find_chat(id: str) -> Saved needs { std.sys.Env, std.sys.Fs } fails { SessionError } { find_in("chats", id)? }
 
-priv fn find_in(kind: str, id: str) -> Saved needs { std.sys.Env, std.sys.Fs } fails { SessionError } {
+priv fn find_in(kind: str, id: str) -> Saved needs { std.sys.Env, std.sys.Fs } fails { SessionError } { load_session(folder_with(kind, id)?, id)? }
+
+/// The file of a session, whichever folder it began in.
+pub fn session_file(id: str) -> str needs { std.sys.Env, std.sys.Fs } fails { SessionError } { joined(folder_with("sessions", id)?, "$id.jsonl") }
+
+priv fn folder_with(kind: str, id: str) -> str needs { std.sys.Env, std.sys.Fs } fails { SessionError } {
     let all = joined(home_folder(), kind)
     if !is_path(id) {
         for entry in std.sys.Fs.list(all) ?? [] {
             let folder = joined(all, entry.name)
-            if std.sys.Fs.exists(joined(folder, "$id.jsonl")) ?? false { return load_session(folder, id)? }
+            if std.sys.Fs.exists(joined(folder, "$id.jsonl")) ?? false { return folder }
         }
     }
     fail SessionError { why: "there is no session $id" }
@@ -278,13 +324,11 @@ pub fn saved_from(text: str, session: Session) -> Saved fails { SessionError } {
             }
             if agent == 0 && root.str_or("type", "")? == "compacted" {
                 // What `Swarm.compact` did then.
-                let from = messages.len()
-                while from > 0 && !messages[from - 1].starts_with(FROM_MODEL) { from -= 1 }
-                messages = [notes_message(said, root.field("notes")?.as_str()?, pictures_in(std.text.join(messages.slice(from, messages.len()), ",")))]
+                messages = [notes_message(said, root.field("notes")?.as_str()?, pictures_in(std.text.join(unanswered_of(messages), ",")))]
             }
         } catch { std.json.Bad { .. } => continue }
     }
-    Saved { session: session.clone(), setup, messages, shown, said, next_id }
+    Saved { session: session.clone(), setup, messages, shown, said, next_id, left: left_in(lines) }
 }
 
 priv fn read_setup(line: str) -> Setup fails { std.json.Bad } {

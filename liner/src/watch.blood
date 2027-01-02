@@ -1,0 +1,233 @@
+/// The whole conversation of one agent, for a person who wants to read along.
+///
+/// It is read from the session file, which has every message of every agent, also from before a conversation was shortened
+/// or Liner was started again. Nothing is kept for an agent that nobody looks at.
+namespace liner
+
+/// How much of the file is read at once, and after how much of one agent's messages a read ends.
+priv const CHUNK: u64 = 262_144
+priv const ENOUGH: u64 = 400_000
+/// The most that another app gets of one output or change.
+priv const MAX_SHOWN: u64 = 20_000
+/// What a person reads where a conversation was shortened.
+pub const WAS_SHORTENED: str = "The conversation was shortened here. The agent went on with its notes."
+
+/// One thing in an agent's conversation: a message as JSON, or the place where it was shortened.
+pub enum Told {
+    Message { json: str },
+    Shortened,
+}
+
+pub struct Stretch {
+    pub told: Vec<Told> = [],
+    /// Where in the file to read on.
+    pub next: u64 = 0,
+    /// Whether the file had more when this read ended.
+    pub more: bool = false,
+}
+
+/// Reads what agent `agent` of the session at `path` was told and said, from byte `from` of the file on. A line that is not
+/// written to its end waits for the next read.
+pub fn read_told(path: str, agent: u64, from: u64) -> Stretch needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.stat(path)?.len
+    let out = Stretch { next: std.num.min(from, size) }
+    let message = std.bytes.of_str("{\"type\":\"message\",\"agent\":$agent,\"message\":")
+    let shortened = std.bytes.of_str("{\"type\":\"compacted\",\"agent\":$agent,")
+    let taken: u64 = 0
+    let chunk = CHUNK
+    while out.next < size {
+        let bytes = std.sys.Fs.read_exact_at(fd, out.next, std.num.min(size - out.next, chunk))?
+        let all = bytes.view_of()
+        let at: u64 = 0
+        while at < all.len() {
+            let end = std.bytes.find_byte(all, at, all.len(), 10u8)
+            if end == all.len() { break }
+            let line = all[at..end]
+            if starts(line, message.view_of()) {
+                // The object around the message ends with the line.
+                let json = std.bytes.to_str(line[message.len()..line.len() - 1]) ?? ""
+                taken += json.len()
+                if !json.is_empty() { out.told.push(Told.Message { json }) }
+            } else if starts(line, shortened.view_of()) { out.told.push(Told.Shortened) }
+            at = end + 1
+            if taken >= ENOUGH { break }
+        }
+        out.next += at
+        if taken >= ENOUGH { break }
+        if at == 0 {
+            // A line longer than that, as one with an image is, or the last one while it is being written.
+            if out.next + bytes.len() >= size { return out }
+            chunk *= 4
+        } else { chunk = CHUNK }
+    }
+    out.more = out.next < size
+    out
+}
+
+priv fn starts(line: [u8], with: [u8]) -> bool { line.len() > with.len() && line[0..with.len()] == with }
+
+// For a person at the terminal
+
+/// Adds a saved message to a chat. `calls` holds the entry of each call, and whether its output shows.
+pub fn show_message(mut t: Transcript, mut calls: Map<str, (u64, bool)>, message: str, pictures: Vec<Picture>) {
+    for part in parts_in(message) ?? [] {
+        match part {
+            Part.User { text } => {
+                if text.starts_with(OWN_COMMAND) {
+                    let entry = t.add_call("You", "ran a command", Standing.Plain)
+                    t.attach(entry, text[OWN_COMMAND.len()..text.len()].trim(), false)
+                } else if is_note(text) { t.add(Kind.Info, text.split("\n")[0]) } else { t.add(Kind.User, with_marks(short_form(text), pictures)) }
+            },
+            Part.Picture { .. } => (),
+            Part.Model { text } => t.add(Kind.Model, text),
+            Part.Call { call } => {
+                let tool = tool_of(call)
+                if tool is Tool.Todo { .. } { continue }
+                // Another app may have offered tools that this chat does not have.
+                let (verb, what) = if tool is Tool.Bad { .. } { ("Used", call.name.clone()) } else { say_call(tool, Standing.Done) }
+                let entry = t.add_call(verb, what, Standing.Done)
+                let shows = tool is Tool.Bash { .. } || tool is Tool.Search { .. }
+                t.attach(entry, diff_of(tool), true)
+                calls.insert(call.id.clone(), (entry, shows))
+            },
+            Part.Result { id, result } => {
+                let .Some((entry, shows)) = calls.lookup(id) else { continue }
+                if result.error { t.mark(entry, Standing.Failed) }
+                if result.error || shows { t.attach(entry, result.text, false) }
+            },
+        }
+    }
+}
+
+/// The agent whose conversation is on screen, or 0 while the main one is.
+pub struct Watch {
+    pub agent: u64 = 0,
+    /// The session it belongs to.
+    pub session: str = "",
+    pub transcript: Transcript = Transcript {},
+    /// The entry of each call, and whether its output shows.
+    priv calls: Map<str, (u64, bool)> = Map.new(),
+    /// The calls without a result, each with its id.
+    priv open: Vec<(str, Tool)> = [],
+    /// Where in the session file to read on, and how much had been saved then.
+    priv next: u64 = 0,
+    priv seen: u64 = std.u64.MAX,
+    /// Entries that are final, and how much of the reply that is coming in shows behind them.
+    priv steady: u64 = 0,
+    priv live: u64 = 0,
+    /// Why there is nothing to show.
+    pub trouble: str = "",
+}
+
+pub fn Watch.is_on(w: Watch) -> bool { w.agent != 0 }
+
+/// Takes in what the agent was told and said since the last time. It costs nothing while nothing happens.
+pub fn Watch.follow(mut w: Watch, session: Session, agent: Agent) needs { std.sys.Fs } {
+    if w.seen != session.written {
+        w.seen = session.written
+        loop {
+            let heard: Result<Stretch, std.sys.IoError> = try read_told(session.path, w.agent, w.next)
+            let .Ok(heard) = heard else {
+                w.trouble = "This conversation can't be read: its session file is gone."
+                break
+            }
+            w.next = heard.next
+            if !heard.told.is_empty() { w.transcript.cut_to(w.steady) }
+            for told in heard.told {
+                w.live = 0
+                match told {
+                    Told.Message { json } => {
+                        show_message(mut w.transcript, mut w.calls, json, person_pictures(json))
+                        w.tell_open(json)
+                    },
+                    Told.Shortened => w.transcript.add(Kind.Info, WAS_SHORTENED),
+                }
+            }
+            if !heard.told.is_empty() { w.steady = w.transcript.count() }
+            if !heard.more { break }
+        }
+    }
+    if agent.is_settled() {
+        // What it did when it ended never came to a result.
+        for (id, tool) in w.open.clone() { w.tell_call(id, tool, Standing.Failed, Standing.Failed) }
+        w.open.clear()
+    }
+    // What it writes now is saved once it is whole.
+    if agent.is_settled() || agent.activity != "writing" { return }
+    let text = agent.reply.text.clone()
+    if text.len() < w.live {
+        w.transcript.end_reply()
+        w.live = 0
+    }
+    if text.len() > w.live {
+        w.transcript.stream(text[w.live..text.len()])
+        w.live = text.len()
+    }
+}
+
+/// Says which calls still run, now that `json` has come.
+priv fn Watch.tell_open(mut w: Watch, json: str) {
+    for part in parts_in(json) ?? [] {
+        if part is Part.Call { call } {
+            let tool = tool_of(call)
+            if tool is Tool.Todo { .. } || tool is Tool.Bad { .. } { continue }
+            w.open.push((call.id.clone(), tool.clone()))
+            w.tell_call(call.id, tool, Standing.Running, Standing.Running)
+        }
+        if part is Part.Result { id, result } {
+            // A command that went wrong has run all the same.
+            let words = if result.error && !result.text.contains("[exit code ") { Standing.Failed } else { Standing.Done }
+            for (other, tool) in w.open.clone() { if other == id { w.tell_call(id, tool, words, if result.error { Standing.Failed } else { Standing.Done }) } }
+            w.open.retain { pair => pair.0 != id }
+        }
+    }
+}
+
+priv fn Watch.tell_call(mut w: Watch, id: str, tool: Tool, words: Standing, step: Standing) {
+    let .Some((entry, _)) = w.calls.lookup(id) else { return }
+    let (verb, what) = say_call(tool, words)
+    w.transcript.tell(entry, verb, what, step)
+}
+
+// For another app
+
+/// The same as JSON, in the order it happened: `user`, `note` and `text`, a `call` with its `id`, and the `result` of one.
+pub fn told_json(told: Vec<Told>) -> str {
+    let out: Vec<str> = []
+    for one in told {
+        let Told.Message { json } = one else {
+            out.push("{\"note\":${quoted(WAS_SHORTENED)}}")
+            continue
+        }
+        for part in parts_in(json) ?? [] {
+            match part {
+                Part.User { text } => out.push(if is_note(text) { "{\"note\":${quoted(text.split("\n")[0])}}" } else { "{\"user\":${quoted(short_form(text))}}" }),
+                Part.Picture { picture } => out.push("{\"note\":${quoted("Image ${picture.name}")}}"),
+                Part.Model { text } => if !text.trim().is_empty() { out.push("{\"text\":${quoted(text)}}") },
+                Part.Call { call } => {
+                    let tool = tool_of(call)
+                    let (title, kind, path) = if tool is Tool.Bad { .. } { (call.name.clone(), "other", "") } else { step_name(tool) }
+                    let line = "{\"call\":${quoted(call.id)},\"title\":${quoted(one_line(title))},\"kind\":\"$kind\""
+                    if !path.is_empty() { line.push(",\"path\":${quoted(path)}") }
+                    if tool is Tool.Bash { command } { line.push(",\"command\":${quoted(command)}") }
+                    let change = diff_of(tool)
+                    if !change.is_empty() {
+                        line.push(",\"change\":${quoted(change[0..change.floor_char_boundary(std.num.min(change.len(), MAX_SHOWN))])}")
+                        if change.len() > MAX_SHOWN { line.push(",\"cut\":true") }
+                    }
+                    out.push("$line}")
+                },
+                Part.Result { id, result } => {
+                    let text = result.text.clone()
+                    let cut = text.len() > MAX_SHOWN
+                    // The end of an output says how it went.
+                    if cut { text = text[text.floor_char_boundary(text.len() - MAX_SHOWN)..text.len()].clone() }
+                    out.push("{\"result\":${quoted(id)},\"text\":${quoted(text)}${if result.error { ",\"failed\":true" } else { "" }}${if cut { ",\"cut\":true" } else { "" }}}")
+                },
+            }
+        }
+    }
+    "[${std.text.join(out, ",")}]"
+}

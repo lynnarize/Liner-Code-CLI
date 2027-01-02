@@ -8,7 +8,7 @@ This is the full guide. The [main README](../README.md) is the short introductio
 
 ## Build and test
 
-Needs Blood 0.0.29 and Clang 16 or newer.
+Needs Blood 0.0.30 and Clang 16 or newer. Computers with an ARM processor need Clang 18, or Apple Clang 17 (Xcode 16.3), or newer.
 
 ```sh
 blood test
@@ -43,7 +43,8 @@ In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up 
 | `/team JOB`, `/team off`, `/team on` | have [a team of agents](#a-team) do a job, or stop or let Liner split large jobs by itself |
 | `/fusion`, `/fusion off` | let a fast model do the work while the main one leads it ([Fusion](#fusion)) |
 | `/provider`, `/login`, `/logout` | choose a service, and save or forget its key |
-| `/show 3`, `/stop 3` | read what agent 3 said, or stop it |
+| `/show`, `/show login` | open the chat of an agent that the main one started ([The agents' own chats](#the-agents-own-chats)) |
+| `/stop`, `/stop login` | stop everything, or only the agent with that in its name |
 | `/mcp` | show, add and switch the servers that give agents more tools |
 | `/ask off`, `/ask on` | stop or start the questions before commands |
 | `/plan`, `/plan off`, or Shift+Tab | turn [plan mode](#plan-mode) on or off; `/plan add a login page` also sends the message |
@@ -57,6 +58,12 @@ In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up 
 The box where you type says who is at work: its edge is red when it is your turn, grey while agents work, yellow when one needs your answer, and blue in plan mode. Its lower edge names the model. While the main agent works, a heartbeat runs beside what it does and for how long. From six agents on, a map has a cell for each: red works, yellow needs your answer, green is done. What moves is drawn ten times a second, and only while something runs, so an idle chat uses no CPU.
 
 For longer work the main agent keeps a to-do list, which the chat shows above that box. Another app gets it as the `plan` of the Agent Client Protocol.
+
+### The agents' own chats
+
+Each agent is listed by its job, such as "Login tests". `/show` offers them all, and `/show login` opens the one with that in its name. Its chat has everything: what it was asked, what it wrote, and every command and change with its output, also while it works. Left and Right go to the next agent, `/stop` stops the one you are reading, and Esc goes back. A message that you send goes to the main agent.
+
+A chat is read from the conversation's file only when you open it, so agents that nobody looks at cost nothing more.
 
 ### Plan mode
 
@@ -94,6 +101,19 @@ The conversation that you came from stays as it is. `/tree` shows all copies, wh
 
 Both change only the conversation. Files stay as they are, and `/undo` in a copy can still take back what agents wrote before it.
 
+### When the terminal or Liner dies
+
+All agents share one process, so they stop together. Each one's conversation is saved after every step, and that is enough to go on with all of them:
+
+- **If Liner itself crashes,** the chat starts again by itself and goes on. It does so up to 3 times in a row when each crash comes within 30 seconds, and then says how to go on. This doesn't work on Windows, where you start it again yourself.
+- **If the terminal closes, the connection drops or the computer restarts,** the work pauses. `liner-code -c` in the same folder goes on with it, and so do `--resume`, `/resume` and, in another app, the next message in that conversation.
+
+The main agent and every agent that it started go on from their last finished step, under the same numbers, and the main agent still waits for the same ones. Nothing that was finished is done again. A command or a reply that was cut off in the middle has no result: the agent is told so, and looks at what the command left before it runs it again. A `review` that was cut off begins again.
+
+Esc, Ctrl-C and `/quit` stop the work for good, and the next start doesn't go on with it by itself. While one Liner works on a conversation, a second one doesn't open it, so no agent works twice. Conversations from version 0.9.1 and before go on with the main agent only.
+
+To have agents work on while no terminal is open, use [`liner-code work`](#work-on-its-own).
+
 ### From a second terminal
 
 While agents work, in the chat, with `--prompt` or in another app, these commands reach them from the same folder:
@@ -112,7 +132,7 @@ For a large job, the main agent splits the work by itself and leads a team of ag
 
 - **Each agent is shown by its job,** such as `Fix coupon limits`, and never as agent 1, 2 or 3.
 - **Files have one owner.** The main agent says which files a part changes. While that agent works, no other can write or edit them with Liner's tools. Two parts that change the same file run one after the other. A command can still change any file, except that Liner doesn't run `git stash`, `git reset --hard` and the like while they would take away the work of others.
-- **A part can wait for others.** It starts when they are done, and gets their reports. If one of them fails, it isn't started.
+- **A part can wait for others.** It starts when they are done, and gets their reports. If one of them fails, it isn't started. After a crash it still waits for the same ones.
 - **A part can have a check,** a command such as `npm test`. Liner runs it when the agent says that it is done, and the agent repairs what fails, up to 3 times. If the cause is in files that somebody else is still changing, the check runs again once the others have ended.
 - **The whole is tried at the end.** Before the main agent ends, Liner reminds it once to run the project's tests on everything together.
 - **DeepSeek's agents look at their part again** before its check runs, which takes them about twice as long. A project's own tests miss much of what such a look finds. See "A second look" below.
@@ -333,7 +353,8 @@ If the proxy opens HTTPS, give its certificate with `--ca-file`, or in `SSL_CERT
 - The app is asked about every command, every change of a file, and reading outside the project or in an `.env` file. It gets one question at a time about each program, so one answer that the app remembers can cover many agents.
 - Each started agent is one call named `delegate_task: <name>` for as long as it works. The Liner Code app shows it as an agent, and says about once a second what it does now.
 - The Liner Code app has a tool `subagent` that starts a whole process for each agent. Liner Code Cli leaves that one out and runs its own light agents under the same name, so nothing in the app has to change. An agent that was started only to read can't use `write` or `edit`, but a command that you allow can still change files.
-- The call of a started agent also carries `_meta["liner-code"].agent`: its number, what it does now, how many tools it called, its tokens, and the steps that are new or changed since the last update. An app can put those together into a list.
+- The call of a started agent also carries `_meta["liner-code"].agent`: its number, what it does now, how many tools it called, its tokens, and the steps that are new or changed since the last update. An app can put those together into a list. Its `title` is the agent's job, word for word.
+- To show an agent's whole conversation, an app sends `_liner-code/agent_chat` with the `sessionId`, the number as `agent`, and `from`, which is 0 at first. The answer has `parts` in the order they happened: `user`, `text` and `note` are words, a `call` has its `title`, `kind` and `id` with the `command`, `path` or `change`, and a `result` names that id and has its `text`. Outputs and changes are cut at 20 KB, which `cut` says. `next` is the `from` for what comes after, and `more` says that there is more right away. While the agent works, `working` is true and `writing` has the reply so far. This also works for a conversation that is not open, so an app can show an agent of last week. `initialize` says so with `_meta["liner-code"].agentChat`.
 - To stop one agent and not the whole turn, an app sends `_liner-code/stop_agent` with the `sessionId` and the number as `agent`, and hears `{"stopped": true}`, or `false` if that agent had already ended. In a terminal, `liner-code agents stop` does the same.
 - To give the main agent a message while it works, an app sends `_liner-code/steer` with the `sessionId` and a `prompt`, as in `session/prompt`. It goes along with the next request, and the app hears `{"steered": true}`, or `false` if the turn had just ended, so that it can send the message as the next prompt. `initialize` says that this works with `_meta["liner-code"].steer`. When a stop keeps the main agent from reading some of them, the answer to the prompt says how many in `_meta["liner-code"].unread`.
 - `usage_update` carries what the conversation has cost since it was opened, in `cost`, after every reply of every agent. Prices are estimates, and a model that Liner Code Cli knows no price for is left out. Add one to `prices` in `settings.json`.
@@ -402,7 +423,7 @@ What it does not cover: servers with tools, web pages that you allow, commands t
 - **The same call again and again is stopped.** After 3 with the same answer the agent gets a hint, and after 10 it ends.
 - **Agents try their changes, with the real thing.** With the result of its first change an agent hears once to try it with the project's own parts. In three tests, 23 to 25 of 100 real agents tried their change against stand-ins that they wrote for those parts, which hid what they had guessed wrong. In a test with that line, 8 did. An agent that changed code and ran nothing since is asked once to check its work before it ends, which costs one more request.
 - **A second look.** Before it ends, an agent that changed something goes through its task again, tries each part of it with a script, also at its limits, and repairs what it finds. DeepSeek's fast models do that by themselves, since they report small mistakes as done: in a test with 96 real agents on hard jobs, 14 got theirs wrong without it, and 2 with it. That takes about twice the requests and twice the time. Other models do it with `--review self`, where nobody has measured what it brings. With `--review agent`, another agent with a conversation of its own tries the change and reports, and the first one repairs it once. That reviewer can run commands but not change files with Liner's tools, and uses the main agent's model. `--review off` turns all of it off, and `"review": "off"` in `settings.json` does so for good. In a Git repository, changes that an agent makes only with commands count too, since Git compares the folder before and after, without writing to your repository. Where several agents share a folder, a file counts as an agent's own if its commands or edits name it. Elsewhere, and in a repository with filters such as Git LFS, only changes with Liner's own tools lead to a second look. `liner-code work` and the agents of Fusion have checks of their own instead.
-- **Sessions are saved as they happen,** one JSON object per line, in `~/.liner-code-cli/sessions/`. Continuing a session continues the main agent only.
+- **Sessions are saved as they happen,** one JSON object per line, in `~/.liner-code-cli/sessions/`. They also say which agents are at work, so that [nothing is lost when Liner dies](#when-the-terminal-or-liner-dies).
 
 | File | Contents |
 |---|---|
@@ -436,6 +457,8 @@ What it does not cover: servers with tools, web pages that you allow, commands t
 | `src/todo.blood` | The main agent's to-do list |
 | `src/commands.blood` | The command queue behind `bash` |
 | `src/session.blood` | Session files |
+| `src/crash.blood` | Going on with every agent that a crash cut off |
+| `src/keeper.blood` | Starting the chat again when it crashes |
 | `src/pictures.blood` | Images: keeping them, and putting them in a request |
 | `src/fork.blood` | Copies of a conversation, and their tree |
 | `src/prompts.blood` | What agents are told |
@@ -469,6 +492,8 @@ A model that writes 400 tokens per turn, 2 ms apart, takes 19% of one core with 
 `node bench/plan.mjs` uses undo, plan mode and the to-do list in tmux, and checks the files after each step and what the model hears.
 
 `node bench/break.mjs` tries to break it in 53 ways at once: commands and files that never end, a server left in the background, a full disk, a folder that vanishes, a model that stalls, answers one agent far later than the others, refuses, sends nonsense, repeats itself or goes away, conversations and replies that are too long, and Liner being killed. The other work must go on, memory must stay low, and a stopped Liner must leave no command running. Only `kill -9` can leave some.
+
+`node bench/crash.mjs 100` kills Liner twice while 100 agents work, and checks that each one goes on where it was: all 100 finish, and only a change that the kill cut off in the middle is asked for twice. It does the same in the chat, as another app would, with Fusion and with a review. A start that goes on with 100 agents peaked at 13 MB. The process that watches over the chat takes 1 to 2 MB more.
 
 `node bench/images.mjs` pastes, drops and names images in the chat, goes through copies of a conversation, and sends images as another app would. A chat that was sent 9 images of 2.6 MB each peaked at 18 MB.
 
