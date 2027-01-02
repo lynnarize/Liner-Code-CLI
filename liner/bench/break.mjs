@@ -204,7 +204,8 @@ const cases = {
 			if (task === "begin") return replies === 1 ? [["start_agents", { agents: ["one", "two"].map((name) => ({ name, task: `make ${name}` })) }], ["wait_agents", {}]] : "END";
 			return replies === 1 ? [bash(`echo 1 >${task.slice(5)}.js; sleep 0.5`)] : "I am done";
 		}),
-		within: 8,
+		// Under a second on Linux. Windows starts Git and Bash slowly while the other cases run, and has taken up to 8.
+		within: 20,
 		check: ({ asked }) => {
 			const reviews = asked.map((messages) => messages[0].content).filter((task) => task.includes("Review a change"));
 			return reviews.length === 2 && reviews.every((task) => task.includes("one.js") !== task.includes("two.js"));
