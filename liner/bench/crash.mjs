@@ -96,7 +96,7 @@ const lines = sessionLines();
 const started = lines.filter((line) => line.type === "agent").length;
 expect(started === agents + 1, `${started} agents were started, not ${agents + 1}`);
 expect(had > agents, `the first kill came too early: ${had} replies`);
-const waited = lines.filter((line) => line.agent === 0 && JSON.stringify(line.message ?? "").includes(`(agent ${agents}): done`)).length;
+const waited = lines.filter((line) => line.agent === 0 && JSON.stringify(line.message ?? "").includes(`(piece ${agents}): done`)).length;
 expect(waited === 1, `the main agent heard of its agents ${waited} times`);
 const { bad, repeated } = await stats();
 expect(bad.length === 0, `refused requests: ${bad.slice(0, 5).join("; ")}`);
@@ -149,7 +149,7 @@ expect(repeated >= (agents < 8 ? 0 : 2) && replies() === agents * 8 + 1 + repeat
 	expect(bad.length === 0, `refused requests: ${bad.slice(0, 5).join("; ")}`);
 }
 
-// Fusion, whose agents have checks, and a review, which begins again. The model here goes by what it is told.
+// Fusion, whose agents have checks, a review, which begins again, and a team, in which one agent waits for another. The model here goes by what it is told.
 {
 	const scripts = {
 		fusion: {
@@ -162,8 +162,13 @@ expect(repeated >= (agents < 8 ? 0 : 2) && replies() === agents * 8 + 1 + repeat
 			reply: (first, n) => first.includes("Review a change") ? (n === 1 ? [["bash", { command: "sleep 1.5" }]] : "Nothing to change.") : first.includes("write a.js") ? (n === 1 ? [["write", { path: "a.js", content: "1" }]] : "The part is done") : n === 1 ? [["start_agents", { agents: [{ name: "part", task: "write a.js" }] }], ["wait_agents", {}]] : "END",
 			check: (last, asked) => last.includes("The part is done") && asked.filter((messages) => JSON.stringify(messages[0]).includes("Review a change") && messages.length === 1).length === 2,
 		},
+		team: {
+			args: [],
+			reply: (first, n) => first.includes("make the data") ? (n === 1 ? [["bash", { command: "sleep 1.5; echo half >data.txt" }]] : n === 3 ? [["bash", { command: "echo whole >data.txt" }]] : "THE DATA IS MADE") : first.includes("show the data") ? (n === 1 ? [["bash", { command: "cat data.txt" }]] : "THE PAGE IS MADE") : n === 1 ? [["start_agents", { agents: [{ name: "the page", task: "show the data", files: ["page.txt"], after: ["the data"] }, { name: "the data", task: "make the data", files: ["data.txt"], check: "grep -q whole data.txt" }] }], ["wait_agents", {}]] : "END",
+			check: (last, asked) => last.includes("THE PAGE IS MADE") && last.includes("Its check passed.") && asked.filter((messages) => JSON.stringify(messages[0]).includes("show the data")).every((messages) => JSON.stringify(messages[0]).includes("THE DATA IS MADE") && JSON.stringify(messages[0]).includes("the data, which changes data.txt")),
+		},
 	};
-	const asked = { fusion: [], review: [] };
+	const asked = { fusion: [], review: [], team: [] };
 	const server = createServer(async (req, res) => {
 		const parts = [];
 		for await (const part of req) parts.push(part);
@@ -202,7 +207,7 @@ expect(repeated >= (agents < 8 ? 0 : 2) && replies() === agents * 8 + 1 + repeat
 			return out;
 		};
 		// Killed while the command sleeps.
-		const sleeps = () => asked[name].length >= { fusion: 2, review: 4 }[name];
+		const sleeps = () => asked[name].length >= { fusion: 2, review: 4, team: 2 }[name];
 		await run(async () => { while (!sleeps()) await sleep(20); await sleep(500); }, "--prompt", "begin");
 		const out = await run(() => sleep(15_000), "--continue", "--prompt", "go on");
 		const heard = JSON.stringify(asked[name].at(-1));

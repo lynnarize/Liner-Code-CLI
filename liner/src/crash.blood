@@ -29,6 +29,14 @@ pub struct LeftAgent {
     reported: bool = false,
     reads_only: bool = false,
     check: str = "",
+    /// Whether it tries the change of another agent.
+    reviews: bool = false,
+    /// Its place in a team: its files, the numbers of those before it, and its task if it had not begun.
+    files: Vec<str> = [],
+    after: Vec<u64> = [],
+    behind: Vec<u64> = [],
+    waiting: str = "",
+    wrote: bool = false,
     /// Its messages that the model still sees.
     pub messages: Vec<str> = [],
     said: Vec<str> = [],
@@ -77,15 +85,15 @@ priv fn Left.read(mut left: Left, line: str) fails { std.json.Bad } {
     if kind == "agent" {
         // Numbers have no gaps, unless a line was lost. Such an agent can't go on.
         while left.first_id + left.agents.len() < id { left.agents.push(LeftAgent { name: "lost", state: "failed", outcome: "Nothing is left of it.", reported: true }) }
-        left.agents.push(LeftAgent { name: root.str_or("name", "")?, reads_only: root.u64_or("looks", 0)? == 1, check: root.str_or("check", "")? })
+        left.agents.push(LeftAgent { name: root.str_or("name", "")?, reads_only: root.u64_or("looks", 0)? == 1, check: root.str_or("check", "")?, reviews: root.u64_or("reviews", 0)? == 1, files: texts_at(root, "files")?, after: numbers_at(root, "after")?, behind: numbers_at(root, "behind")?, waiting: root.str_or("waiting", "")? })
         return
     }
     if kind == "again" { left.tries += 1 }
     if kind == "worker" {
         left.worker = .Some(Setup { provider: root.field("provider")?.as_str()?, model: root.field("model")?.as_str()?, effort: root.field("effort")?.as_str()?, system: root.field("system")?.as_str()?, tools: raw_of(root, "tools")? })
     }
-    if kind == "wait" { left.waits.push(LeftWait { call: root.u64_or("call", 0)?, agents: numbers_in(root)?, first: root.u64_or("first", 0)? == 1 }) }
-    if kind == "reported" { for other in numbers_in(root)? { if other >= left.first_id && other - left.first_id < left.agents.len() { left.agents[other - left.first_id].reported = true } } }
+    if kind == "wait" { left.waits.push(LeftWait { call: root.u64_or("call", 0)?, agents: numbers_at(root, "agents")?, first: root.u64_or("first", 0)? == 1 }) }
+    if kind == "reported" { for other in numbers_at(root, "agents")? { if other >= left.first_id && other - left.first_id < left.agents.len() { left.agents[other - left.first_id].reported = true } } }
     if kind == "message" && raw_of(root, "message")?.starts_with(FROM_MODEL) { left.tries = 0 }
     if id == 0 {
         if kind == "message" {
@@ -113,6 +121,7 @@ priv fn LeftAgent.read(mut a: LeftAgent, root: std.json.Cursor, kind: str) fails
     if kind == "ended" {
         a.state = root.str_or("state", "stopped")?
         a.outcome = root.str_or("outcome", "")?
+        a.wrote = root.u64_or("wrote", 0)? == 1
         // It needs no conversation any more.
         a.messages = []
         a.results = []
@@ -128,9 +137,16 @@ pub fn unanswered_of(messages: Vec<str>) -> Vec<str> {
 
 priv fn raw_of(root: std.json.Cursor, name: str) -> str fails { std.json.Bad } { std.bytes.to_str(root.field(name)?.raw()?) ?? "" }
 
-priv fn numbers_in(root: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
+priv fn texts_at(root: std.json.Cursor, name: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(all) = root.opt_field(name)? else { return out }
+    while all.next_elem()? is .Some(one) { out.push(one.as_str()?) }
+    out
+}
+
+priv fn numbers_at(root: std.json.Cursor, name: str) -> Vec<u64> fails { std.json.Bad } {
     let out: Vec<u64> = []
-    let all = root.field("agents")?
+    let .Some(all) = root.opt_field(name)? else { return out }
     while all.next_elem()? is .Some(one) { out.push(one.as_u64()?) }
     out
 }
@@ -194,6 +210,8 @@ pub fn Swarm.pick_up(mut s: Swarm) -> Option<u64> needs { std.sys.Host, tls.Tls 
         s.agents[i].reads_only = a.reads_only
         s.agents[i].reported = a.reported
         s.agents[i].said = a.said.clone()
+        s.agents[i].files = a.files.clone()
+        s.agents[i].wrote = a.wrote
         if !a.state.is_empty() {
             s.agents[i].state = if a.state == "done" { State.Done } else if a.state == "failed" { State.Failed } else { State.Stopped }
             s.agents[i].outcome = a.outcome.clone()
@@ -201,11 +219,18 @@ pub fn Swarm.pick_up(mut s: Swarm) -> Option<u64> needs { std.sys.Host, tls.Tls 
         }
         for message in if same { a.messages.clone() } else { all_portable(a.messages) } { s.agents[i].add_message(message) }
         if !a.check.is_empty() { s.brief_again(i, a.check) }
+        if a.messages.is_empty() && !a.waiting.is_empty() { s.agents[i].waiting = .Some(a.waiting.clone()) }
+    }
+    // An agent can wait for one that was started behind it.
+    for at in 0..left.agents.len() {
+        for id in left.agents[at].after { if s.index_of(id) is .Some(i) { s.agents[at + 1].after.push(i) } }
+        for id in left.agents[at].behind { if s.index_of(id) is .Some(i) { s.agents[at + 1].behind.push(i) } }
     }
     let working = left.working()
     if working > 0 { s.door.open() }
     s.pick_up_lead(left)
     for at in 0..left.agents.len() { if left.agents[at].state.is_empty() { s.pick_up_agent(at + 1, left.agents[at]) } }
+    s.start_next()
     s.answer_waits()
     .Some(working)
 }
@@ -225,9 +250,13 @@ priv fn Swarm.pick_up_lead(mut s: Swarm, left: Left) needs { std.sys.Host, tls.T
 
 priv fn Swarm.pick_up_agent(mut s: Swarm, i: u64, a: LeftAgent) needs { std.sys.Host, tls.Tls } {
     // A review begins again when the agent whose change it is about ends.
-    if a.name == "review" || a.name.starts_with("review of ") {
+    if a.reviews {
         s.agents[i].reported = true
         s.settle(i, State.Stopped, "It was stopped before it finished.")
+        return
+    }
+    if s.agents[i].waiting.is_some() {
+        s.agents[i].activity = "waits for ${s.titles(s.agents[i].before_it())}"
         return
     }
     if s.agents[i].history.is_empty() {

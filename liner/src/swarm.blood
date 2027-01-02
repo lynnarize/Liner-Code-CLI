@@ -306,7 +306,7 @@ pub fn Swarm.begin(mut s: Swarm, move start: Start, endpoint: Endpoint) needs { 
     }
     s.agents[LEAD].state = State.Done
     // A saved conversation may have been in Fusion, or not in it.
-    if s.fusion.on || s.lead.system != with_lead_note(s.lead.system, .None) { s.apply_fusion() }
+    if s.fusion.on || s.lead.system != with_lead_note(s.lead.system, .None, s.fusion.splits) { s.apply_fusion() }
 }
 
 pub fn Swarm.tell(mut s: Swarm, move note: Note) { s.notes.push(move note) }
@@ -557,7 +557,7 @@ pub fn Swarm.add_agent(mut s: Swarm, name: str) -> u64 {
 /// Adds an agent that tries the change of agent `i`. Nobody else hears of what it says.
 pub fn Swarm.add_reviewer(mut s: Swarm, i: u64, name: str) -> u64 needs { std.sys.Host } {
     let other = s.add_agent(name)
-    s.session.agent_started(s.public_id(other), name, true, "")
+    s.session.agent_started(s.public_id(other), name, true, "", ",\"reviews\":1")
     s.agents[other].reviews = .Some(i)
     s.agents[other].reads_only = true
     s.agents[other].reported = true
@@ -641,7 +641,10 @@ pub fn Swarm.step(mut s: Swarm, max_wait_ns: u64) needs { std.sys.Host, tls.Tls,
             continue
         }
         // A look at the files says nothing on whether a change works.
-        if !looks_only(Tool.Bash { command: done.command.clone() }) { s.agents[done.agent].unchecked = false }
+        if !looks_only(Tool.Bash { command: done.command.clone() }) {
+            s.agents[done.agent].unchecked = false
+            s.agents[done.agent].whole_unchecked = false
+        }
         let told = done.result.clone()
         if told.error && s.box.boxing != Boxing.Off && !is_outside(done.command) { told.text.push(s.box.note(s.guard.attended && s.guard.rule != Rule.Refuse)) }
         s.give(done.agent, done.call, told, done.result.text)
@@ -983,7 +986,7 @@ pub fn Swarm.end_agent(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
         let _ = s.agents[i].take_words()
         s.agents[i].reminded = true
         if i == LEAD { s.tell(Note.Did { text: "checking the change before it ends" }) }
-        s.record(i, user_message(CHECK_FIRST))
+        s.record(i, user_message(if s.agents[i].whole_unchecked { CHECK_TEAM } else { CHECK_FIRST }))
         s.ready.push_back(i)
         return
     }
@@ -991,7 +994,7 @@ pub fn Swarm.end_agent(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
         if i == LEAD { s.lead_ended() } else { s.try_out(i) }
         return
     }
-    if s.fusion.on && i != LEAD {
+    if i != LEAD && (s.fusion.on || s.has_check(i)) {
         s.check_work(i)
         return
     }
@@ -1043,8 +1046,8 @@ priv fn Swarm.can_run(s: Swarm) -> bool { s.guard.rule != Rule.Refuse || s.guard
 /// Whether an agent is about to end without having tried what it changed. Work that nobody watches and the agents of Fusion have
 /// checks of their own.
 priv fn Swarm.should_check(s: Swarm, i: u64) -> bool {
-    if s.agents[i].reviews.is_some() || s.trial.on || (s.fusion.on && i != LEAD) || s.guard.plan || s.guard.read_only || !s.can_run() { return false }
-    s.agents[i].unchecked && !s.agents[i].reminded
+    if s.agents[i].reviews.is_some() || s.trial.on || (i != LEAD && (s.fusion.on || s.has_check(i))) || s.guard.plan || s.guard.read_only || !s.can_run() { return false }
+    (s.agents[i].unchecked || s.agents[i].whole_unchecked) && !s.agents[i].reminded
 }
 
 /// Replaces a conversation by the notes that its agent has just written.
@@ -1109,14 +1112,17 @@ pub fn Swarm.settle(mut s: Swarm, i: u64, state: State, outcome: str) needs { st
         if state == State.Failed { s.tell(Note.Trouble { text: outcome.clone() }) }
         // A list that the agent no longer cares for would stay forever.
         if state == State.Done && !s.todo_is_new { s.todo = [] }
-        for other in 1..s.agents.len() { s.stop(other) }
+        for other in 1..s.agents.len() {
+            s.stop(other)
+            s.agents[other].wrote = false
+        }
         s.fusion.end_turn()
         s.door.shut()
         return
     }
     if s.fusion.on { s.agents[i].outcome.push(s.take_changes(i)) }
     // The main agent's end said it for those that end with it.
-    if s.is_busy() && !s.trial.on { s.session.agent_ended(s.public_id(i), state_name(state), s.agents[i].outcome) }
+    if s.is_busy() && !s.trial.on { s.session.agent_ended(s.public_id(i), state_name(state), s.agents[i].outcome, s.agents[i].wrote) }
     // The session file still has it.
     s.agents[i].forget()
     s.agents[i].changes = []
@@ -1124,6 +1130,8 @@ pub fn Swarm.settle(mut s: Swarm, i: u64, state: State, outcome: str) needs { st
     let why = if s.trial.on && state == State.Failed { ", ${one_line(outcome)}" } else { "" }
     s.tell(Note.Agent { text: "agent ${s.agents[i].id} (${s.agents[i].name}): ${state_name(state)}$why" })
     if s.trial.on && state != State.Done { s.put_aside(i) }
+    s.start_next()
+    s.run_late_checks()
     s.answer_waits()
     if s.trial.on { s.wake_lead() }
     if s.agents[i].reviews.is_some() { s.hear_review(i) }
@@ -1223,7 +1231,7 @@ priv fn Swarm.act(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Li
     let folder = s.folder_of(i)
     s.agents[i].expect_results()
     let calls = s.agents[i].reply.calls.clone()
-    if i == LEAD { s.fusion.count_round(calls.any({ call => call.name == "start_agents" || call.name == "wait_agents" })) }
+    if i == LEAD { s.fusion.count_round(calls.any({ call => call.name == "start_agents" || call.name == "wait_agents" }), s.guard.plan || s.guard.read_only || !calls.any({ call => LOOKS.any({ name => name == call.name }) })) }
     for at in 0..calls.len() {
         let tool = if s.mcp.tool_named(calls[at].name) is .Some(tool) { Tool.Remote { tool, input: calls[at].input.clone() } } else if s.talks_only { Tool.Bad { why: "there is no tool ${calls[at].name}" } } else { s.unboxed(tool_of(calls[at])) }
         s.agents[i].activity = headline(tool)
@@ -1232,6 +1240,10 @@ priv fn Swarm.act(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.Li
         if i == LEAD { s.tell(Note.Call { at, call: calls[at].clone(), tool: tool.clone(), change: diff_of(tool) }) }
         if (s.guard.read_only || s.guard.plan || s.agents[i].reads_only) && (tool is Tool.Write { .. } || tool is Tool.Edit { .. }) {
             s.give(i, at, failed(if s.guard.read_only { READ_ONLY } else if s.guard.plan { PLANNING } else { READS_ONLY }), "")
+            continue
+        }
+        if tool is Tool.Bash { command } && s.sweep_trouble(i, command) is .Some(why) {
+            s.give(i, at, failed(why), "")
             continue
         }
         if !s.guard.allows(tool) {
@@ -1452,7 +1464,7 @@ priv fn first_line(text: str) -> str {
 
 // Tools of the main agent
 
-priv fn Swarm.start_agents(mut s: Swarm, tasks: Vec<Task>) -> ToolResult needs { std.sys.Host } {
+priv fn Swarm.start_agents(mut s: Swarm, tasks: Vec<Task>) -> ToolResult needs { std.sys.Host, tls.Tls } {
     if tasks.is_empty() { return failed("agents is empty") }
     let running: u64 = 0
     // An agent rests while another one reviews it, so the two count as one.
@@ -1464,23 +1476,42 @@ priv fn Swarm.start_agents(mut s: Swarm, tasks: Vec<Task>) -> ToolResult needs {
     let text = "Started:"
     let first = s.agents.len()
     let checks: Vec<str> = []
-    if !s.trial.on { s.session.worker_is(s.worker) }
-    for task in tasks {
-        let i = s.add_agent(first_line(task.name))
+    // The name of a task is its commit message when nobody watches, and its copy has every file to itself.
+    let parts = if s.trial.on { [] } else { s.plan_team(tasks) catch { Stop { why } => return failed(why) } }
+    for at in 0..tasks.len() {
+        let task = tasks[at]
+        let i = s.add_agent(if s.trial.on { first_line(task.name) } else { parts[at].title })
         s.agents[i].reads_only = task.reads_only
-        s.session.agent_started(s.public_id(i), s.agents[i].name, task.reads_only, if s.fusion.on { task.check.trim() } else { "" })
+        if !s.trial.on {
+            s.agents[i].files = parts[at].files.clone()
+            s.agents[i].after = parts[at].after.clone()
+            s.agents[i].behind = parts[at].behind.clone()
+        }
+        // The line of an agent in a team also says what it waits for, which is known once all have a place.
+        if s.trial.on { s.session.agent_started(s.public_id(i), s.agents[i].name, task.reads_only, "") }
         checks.push(task.check.clone())
         if s.trial.on {
             s.hear(i, if task.check.trim().is_empty() { task.task.clone() } else { "${task.task}\n\nThe check of this task, which has to pass:\n\n${task.check.trim()}" })
         } else {
-            s.hear(i, if s.fusion.on { s.brief(i, task) } else { task.task.clone() })
-            if !s.fusion.on { s.ready.push_back(i) }
+            s.agents[i].waiting = .Some(s.brief(i, task))
         }
         text.push("\n${s.public_id(i)}: ${s.agents[i].name}")
+        if s.trial.on { continue }
+        let before = s.agents[i].before_it()
+        if !before.is_empty() { text.push(" (begins after ${std.text.join(before.map({ other => if other < first { s.agents[other].name.clone() } else { parts[other - first].title.clone() } }), ", ")})") }
     }
     let new: Vec<u64> = []
     for i in first..s.agents.len() { new.push(i) }
-    if s.trial.on { s.make_copies(new, checks) } else if s.fusion.on { s.start_after_look(new) }
+    if s.trial.on {
+        s.make_copies(new, checks)
+        return ToolResult { text }
+    }
+    s.session.worker_is(s.worker)
+    for i in new {
+        if s.agents[i].waiting is .Some(task) { s.agents[i].waiting = .Some("$task${s.others_note(first, i)}") }
+        s.session.agent_started(s.public_id(i), s.agents[i].name, s.agents[i].reads_only, checks[i - first].trim(), s.seat_fields(i))
+    }
+    s.begin_team(new)
     ToolResult { text }
 }
 
@@ -1538,7 +1569,7 @@ priv fn Swarm.answer_first(mut s: Swarm) needs { std.sys.Host, tls.Tls } {
             continue
         }
         let wait = s.waits.swap_remove(at) catch { NotFound { .. } => return }
-        let later = if s.fusion.on { " What changed in the folder follows once all have ended." } else { "" }
+        let later = if !s.fusion.before.is_empty() { " What changed in the folder follows once all have ended." } else { "" }
         let text = "${s.replies(ended)}\n\n[Still working: ${std.text.join(working, ", ")}. Wait again for their replies.$later]"
         s.give(LEAD, wait.call, ToolResult { text }, "")
         s.resume(LEAD)
@@ -1557,7 +1588,8 @@ pub fn Swarm.answer_waits(mut s: Swarm) needs { std.sys.Host, tls.Tls } {
             continue
         }
         let wait = s.waits.swap_remove(at) catch { NotFound { .. } => return }
-        let text = "${s.replies(wait.ids)}$changed"
+        let done = if s.agents[LEAD].whole_unchecked && !s.agents.any({ a => a.id != 0 && !a.is_settled() }) { TEAM_DONE } else { "" }
+        let text = "${s.replies(wait.ids)}$changed$done"
         s.give(LEAD, wait.call, ToolResult { text }, "")
         s.resume(LEAD)
     }

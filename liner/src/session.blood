@@ -188,9 +188,10 @@ pub fn Session.compacted(mut s: Session, agent: u64, notes: str) needs { std.sys
     s.write("{\"type\":\"compacted\",\"agent\":$agent,\"notes\":${quoted.to_str() ?? "\"\""}}")
 }
 
-/// `looks` says that it was started only to look, and `check` is the command of its task, if it has one.
-pub fn Session.agent_started(mut s: Session, agent: u64, name: str, looks: bool, check: str) needs { std.sys.Fs } {
-    s.write("{\"type\":\"agent\",\"agent\":$agent,\"name\":${quoted(name)}${if looks { ",\"looks\":1" } else { "" }}${if check.is_empty() { "" } else { ",\"check\":${quoted(check)}" }}}")
+/// `looks` says that it was started only to look, `check` is the command of its task, if it has one, and `more` has further
+/// fields, each behind a comma.
+pub fn Session.agent_started(mut s: Session, agent: u64, name: str, looks: bool, check: str, more: str = "") needs { std.sys.Fs } {
+    s.write("{\"type\":\"agent\",\"agent\":$agent,\"name\":${quoted(name)}${if looks { ",\"looks\":1" } else { "" }}${if check.is_empty() { "" } else { ",\"check\":${quoted(check)}" }}$more}")
 }
 
 // How far a turn of the main agent is. Only a start after a crash reads these lines, and a copy of a session has none of them.
@@ -209,9 +210,9 @@ pub fn Session.worker_is(mut s: Session, setup: Setup) needs { std.sys.Fs } {
     s.write(line)
 }
 
-/// An agent has ended. The end of the main agent ends all the others.
-pub fn Session.agent_ended(mut s: Session, agent: u64, state: str, outcome: str) needs { std.sys.Fs } {
-    s.write("{\"type\":\"ended\",\"agent\":$agent,\"state\":\"$state\"${if agent == 0 { "" } else { ",\"outcome\":${quoted(outcome)}" }}}")
+/// An agent has ended, which changed code if it `wrote`. The end of the main agent ends all the others.
+pub fn Session.agent_ended(mut s: Session, agent: u64, state: str, outcome: str, wrote: bool = false) needs { std.sys.Fs } {
+    s.write("{\"type\":\"ended\",\"agent\":$agent,\"state\":\"$state\"${if agent == 0 { "" } else { ",\"outcome\":${quoted(outcome)}" }}${if wrote { ",\"wrote\":1" } else { "" }}}")
 }
 
 /// The main agent waits for others with a call of its last reply.

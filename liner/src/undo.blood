@@ -427,6 +427,7 @@ pub fn Swarm.change_file(mut s: Swarm, i: u64, folder: str, tool: Tool) -> ToolR
         Tool.Write { path, .. } | Tool.Edit { path, .. } => within(folder, path),
         _ => return failed("this changes no file"),
     }
+    if s.owner_trouble(i, folder, path) is .Some(why) { return failed(why) }
     let before = if s.can_undo { s.undo.before(path) } else { Before {} }
     let result = match tool {
         Tool.Write { path: to, content } => write_file(mut s.disk, mut s.agents[i].seen, folder, to, content),
