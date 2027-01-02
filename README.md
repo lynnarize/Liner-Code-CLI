@@ -16,11 +16,13 @@ All agents share one process and one thread. An agent that is waiting for the mo
 
 | Agents | Largest conversation | Peak RAM | CPU, share of one core |
 |---|---|---|---|
-| 50 | 55 KB | 14 MB | 3% |
-| 100 | 55 KB | 18 MB | 5% |
-| 100 | 405 KB | 70 MB | 7% |
+| 50 | 56 KB | 16 MB | 4% |
+| 100 | 56 KB | 23 MB | 5% |
+| 100 | 414 KB | 73 MB | 9% |
 
-Measured on Linux over HTTPS with a fake model, so that every run is the same. The commands that agents run use their own memory and CPU, which isn't counted. At most 4 run at once unless you change it. [How it is measured](liner/README.md#benchmark).
+Measured with version 0.10.0 on Linux over HTTPS with a fake model, so that every run is the same. The commands that agents run use their own memory and CPU, which isn't counted. At most 4 run at once unless you change it. [How it is measured](liner/README.md#benchmark).
+
+![Inside the Liner kernel: you talk to the main agent, which starts up to 100 others. One loop in one process sends their requests, starts commands, sleeps until something arrives, reads the replies and hands back results. 1 agent takes 9 MB, 50 take 16 MB and 100 take 23 MB.](liner/docs/kernel.png)
 
 ## What it does
 
