@@ -128,7 +128,19 @@ try {
 	console.log(`ok   ${disk}`);
 
 	await say("/show 2");
-	await see("an agent's last words", "Agent 2: DONE-2");
+	await see("the whole chat of an agent", (text) => text.includes("✓ agent 2  done  Esc goes back") && text.includes("DONE-2") && text.includes("Ran cat out/agent-2.txt"));
+	for (let i = 0; i < 12; i++) press("PPage");
+	await see("what the agent was asked", (text) => text.includes("agent 2: do the work") && text.includes("lines below"));
+	press("Right");
+	await see("the chat of the next agent", (text) => text.includes("✓ agent 3  done") && text.includes("DONE-3") && !text.includes("DONE-2"));
+	press("Left");
+	await see("the chat before it", (text) => text.includes("✓ agent 2  done") && text.includes("DONE-2"));
+	await say("/show");
+	await see("the agents to choose from", "Whose chat do you want to read?");
+	type("runaw");
+	await see("the one searched for", (text) => text.includes("❯ runaway  stopped"));
+	press("Enter");
+	await see("its chat", (text) => text.includes("○ runaway  stopped  Esc goes back"));
 	await say("!!seq 1 30");
 	await see("a command of the person, folded", "... 22 more lines, Ctrl+O shows them");
 	press("C-o");
@@ -157,6 +169,10 @@ try {
 	await sleep(400);
 	press("Enter");
 	await see("the runaway agent", "running sleep 47", 10);
+	await say("/show runaway");
+	await see("the chat of an agent at work", (text) => / ● runaway  running sleep 47  Esc goes back, \/stop stops it/.test(text) && text.includes("Running sleep 47"));
+	press("Escape");
+	await see("the chat with the main agent again, and nobody stopped", (text) => !text.includes("Esc goes back") && !text.includes("Stopped. Your next message") && text.includes("4 agents"));
 	press("Escape");
 	await see("Esc stops everything", "Stopped. Your next message");
 	await see("no agent works on", "4 agents  4 stopped");
