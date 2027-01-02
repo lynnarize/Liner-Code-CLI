@@ -53,7 +53,7 @@ const cases = {
 		check: ({ results: [missing, picture, empty, here, nowhere, cut] }) => missing.includes("404") && picture.includes("not text but image/png") && empty.includes("no text") && here.includes("on this computer") && nowhere.includes("proxy") && cut.startsWith("Error"),
 	},
 	"an endless page": { turns: [[fetchPage("https://site.test/endless")], "END"], check: ({ results }) => results[0].includes("xxxx") && results[0].length < 52_000 },
-	"a huge page holds up nobody": { turns: [[fetchPage("https://site.test/huge")], "END"], check: ({ results, seconds }) => results[0].includes("- [item 0 & more](https://site.test/0)") && seconds < 3 },
+	"a huge page holds up nobody": { turns: [[fetchPage("https://site.test/huge")], "END"], check: ({ results, working }) => results[0].includes("- [item 0 & more](https://site.test/0)") && working < 3 },
 	"sites that nobody allowed": {
 		turns: [[fetchPage("https://other.test/"), fetchPage("https://site.test/plain.txt")], "END"],
 		args: [],
@@ -116,6 +116,7 @@ async function model(req, res) {
 	const state = states.get(decodeURIComponent(req.url.split("/")[1]));
 	const { messages, tools } = JSON.parse(await read(req));
 	state.requests++;
+	state.asked ??= performance.now();
 	state.tools.push(tools.map((tool) => tool.name));
 	const last = messages.at(-1).content;
 	const results = Array.isArray(last) ? last.filter((part) => part.type === "tool_result").map(textOf) : [];
@@ -246,11 +247,13 @@ async function attempt(name, { turns, args = ["--allow-commands"], env = {}, hom
 	const ended = await new Promise((done) => child.once("close", (status, signal) => done(status ?? signal)));
 	clearTimeout(timer);
 	const seconds = (performance.now() - began) / 1000;
+	// Without the start, which takes seconds now and then on GitHub's Windows.
+	const working = (performance.now() - (state.asked ?? began)) / 1000;
 	const wrong = [];
 	if (ended !== code) wrong.push(`ended with ${ended}`);
 	if (code === 0 && !out.includes("END")) wrong.push("did not reach its end");
 	let right = false;
-	try { right = check({ ...state, out, err, seconds, work }); } catch (e) { wrong.push(`${e}`); }
+	try { right = check({ ...state, out, err, seconds, working, work }); } catch (e) { wrong.push(`${e}`); }
 	if (!right) wrong.push("the outcome was wrong");
 	console.log(`${wrong.length ? "FAIL" : "PASS"} ${name}: ${seconds.toFixed(2)} s${wrong.length ? `\n  ${wrong.join("; ")}\n  results: ${JSON.stringify(state.results.map((text) => text.slice(0, 400)))}\n  err: ${err.slice(-500)}` : ""}`);
 	return wrong.length;

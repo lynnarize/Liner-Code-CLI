@@ -104,6 +104,17 @@ test "a Chat Completions reply survives what services do differently" {
     assert body.contains(r#""extra_content":{"google":{"thought_signature":"s"}}"#) && !body.contains("skip_thought")
 }
 
+test "the order of what a piece holds does not matter" {
+    let turned: Vec<str> = [
+        r#"{"usage":null,"error":null,"object":"x","choices":[{"logprobs":null,"finish_reason":null,"delta":{"tool_calls":null,"refusal":null,"content":"on ","reasoning":"so","role":"assistant"},"index":0}]}"#,
+        r#"{"usage":{"completion_tokens":9,"prompt_tokens":50},"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[{"type":"function","function":{"arguments":"{}","name":"bash"},"id":"a","index":0}],"content":"it"}}]}"#,
+    ]
+    let r = heard(Format.Chat, turned, 7)
+    assert r.ending() is Ending.Tools && r.usage.input == 50 && r.usage.output == 9 && r.written == 9
+    assert (r.message() ?? "") == r#"{"role":"assistant","content":[{"type":"text","text":"on it"},{"type":"tool_use","id":"a","name":"bash","input":{}}]}"#
+    assert heard(Format.Chat, [r#"{"choices":[],"error":{"message":"busy","code":503}}"#], 64).ending() is Ending.Retry { why: "busy" }
+}
+
 test "an OpenAI reply that is cut off or refused is not taken for an answer" {
     assert heard(Format.Responses, [r#"{"type":"response.output_text.delta","delta":"hi"}"#], 64).ending() is Ending.Retry { .. }
     assert heard(Format.Chat, [r#"{"choices":[{"delta":{"content":"hi"}}]}"#, "[DONE]"], 64).ending() is Ending.Retry { .. }
