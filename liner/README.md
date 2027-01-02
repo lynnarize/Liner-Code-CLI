@@ -246,13 +246,23 @@ Everything about the work is in `~/.liner-code-cli/work/`, with a log and the re
 | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` | high | Claude's Messages |
 | `groq` | `GROQ_API_KEY` | `openai/gpt-oss-120b` | medium | Chat Completions |
 | `openrouter` | `OPENROUTER_API_KEY` | `deepseek/deepseek-v4.1-flash-1214` | low | Claude's Messages |
+| `opencode-go` | `OPENCODE_API_KEY` | `glm-5.4` | high | Chat Completions |
+| `kimi` | `MOONSHOT_API_KEY` | `kimi-k3.2-flash` | high | Chat Completions |
+| `zai` (GLM) | `ZAI_API_KEY` | `glm-5.4` | high | Chat Completions |
+| `minimax` | `MINIMAX_API_KEY` | `MiniMax-M4` | high | Claude's Messages |
+| `qwen` | `DASHSCOPE_API_KEY` | `qwen4-max` | high | Chat Completions |
+| `mistral` | `MISTRAL_API_KEY` | `mistral-large-latest` | high | Chat Completions |
+| `together` | `TOGETHER_API_KEY` | `deepseek-ai/DeepSeek-V4.1-Flash-1214` | low | Chat Completions |
+| `cerebras` | `CEREBRAS_API_KEY` | `gpt-oss-120b` | medium | Chat Completions |
 | `ollama` | none | `qwen3-coder` | none | Claude's Messages |
 
 Without a choice, Liner Code Cli uses the first provider in this list that has a key. `/model` and `--model` also take ids that it doesn't list.
 
 **New models show up by themselves.** When you open `/model`, `/agent-model` or `/fusion`, Liner Code Cli asks the service for its own list of models, with your key, and adds those that can work as an agent below the ones it knows. Type a part of a name to find one. An app that drives Liner Code Cli gets them too, for every service you have a key for, read anew once a day. Most services don't list their prices, so to use `--budget` with a new model, add its price to `settings.json`.
 
-**What has been tried:** all three formats ran against the real Fireworks API, which speaks each of them. The other eight providers follow their own documentation but have not been tried with a real key yet.
+**What has been tried:** all three formats ran against the real Fireworks API, which speaks each of them. The other providers follow their own documentation but have not been tried with a real key yet.
+
+**OpenCode Go** is a monthly plan for open models, with the key of a workspace that has it, from [its console](https://opencode.ai/console). It asks every program for its own name and for an id of each conversation, so Liner Code Cli sends `liner-code` with its version and the random id that it gave the conversation. Some of its models, such as DeepSeek's, answer only once the workspace allows the Global region.
 
 **Two cheap models compared:** on 12 hard tasks in copies of a small shop project, at low effort and without a second look, Hy4.1 Flash (`accounts/fireworks/models/hy4p1-flash`) got 4 of 96 wrong, in two runs. DeepSeek V4.1 Flash 1214 at standard speed got 27 of 96 wrong in one run. Both cost about $0.23 for 100 agents and took about as long, since Hy4.1 Flash is cheaper but makes more requests. Ultra-fast stays the usual model, because it answers faster.
 

@@ -177,6 +177,132 @@ priv fn built_in() -> Vec<Provider> {
             asks_for_caching: false,
             window: 500_000,
         },
+        // A monthly plan. It answers every one of its models in this format, whichever the model's maker speaks.
+        Provider {
+            name: "opencode-go",
+            format: Format.Chat,
+            url: "https://opencode.ai/inference/go/openai/v1",
+            key_name: "OPENCODE_API_KEY",
+            models: [
+                ("glm-5.4", "strong all-rounder"),
+                ("glm-5.3-flash", "cheap, for many agents"),
+                ("kimi-k3", "larger, dearer"),
+                ("minimax-m3.1-flash", "cheap and fast"),
+            ],
+            efforts: ["low", "high", "max"],
+            effort: "high",
+            bearer: true,
+            asks_for_caching: false,
+            window: 1_000_000,
+            // One list for all of its formats.
+            lists_at: "https://opencode.ai/inference/go/v1/models",
+        },
+        Provider {
+            name: "kimi",
+            format: Format.Chat,
+            url: "https://api.moonshot.ai/v1",
+            key_name: "MOONSHOT_API_KEY",
+            models: [
+                ("kimi-k3.2-flash", "cheap and fast"),
+                ("kimi-k3.1-pro", "larger"),
+                ("kimi-k3", "dearer"),
+            ],
+            efforts: ["low", "high", "max"],
+            effort: "high",
+            bearer: true,
+            asks_for_caching: false,
+            window: 1_048_576,
+        },
+        Provider {
+            name: "zai",
+            format: Format.Chat,
+            url: "https://api.z.ai/api/paas/v4",
+            key_name: "ZAI_API_KEY",
+            models: [
+                ("glm-5.4", "strong all-rounder"),
+                ("glm-5.3-flash", "cheap, for many agents"),
+            ],
+            efforts: ["low", "high", "max"],
+            effort: "high",
+            bearer: true,
+            asks_for_caching: false,
+            window: 1_000_000,
+        },
+        Provider {
+            name: "minimax",
+            url: "https://api.minimax.io/anthropic",
+            key_name: "MINIMAX_API_KEY",
+            models: [
+                ("MiniMax-M4", "strong all-rounder"),
+                ("MiniMax-M3.1-Flash", "cheap and fast"),
+            ],
+            efforts: ["low", "medium", "high", "xhigh", "max"],
+            effort: "high",
+            bearer: true,
+            asks_for_caching: false,
+            window: 1_000_000,
+        },
+        Provider {
+            name: "qwen",
+            format: Format.Chat,
+            url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+            key_name: "DASHSCOPE_API_KEY",
+            models: [
+                ("qwen4-max", "strong all-rounder"),
+                ("qwen4-35b-a3b", "cheapest"),
+            ],
+            efforts: ["none", "low", "high", "xhigh"],
+            effort: "high",
+            bearer: true,
+            asks_for_caching: false,
+            window: 1_000_000,
+        },
+        Provider {
+            name: "mistral",
+            format: Format.Chat,
+            url: "https://api.mistral.ai/v1",
+            key_name: "MISTRAL_API_KEY",
+            models: [
+                ("mistral-large-latest", "largest"),
+                ("mistral-small-latest", "cheap, effort none or high"),
+            ],
+            efforts: ["none", "low", "medium", "high"],
+            effort: "high",
+            bearer: true,
+            asks_for_caching: false,
+            window: 262_144,
+        },
+        Provider {
+            name: "together",
+            format: Format.Chat,
+            url: "https://api.together.xyz/v1",
+            key_name: "TOGETHER_API_KEY",
+            models: [
+                ("deepseek-ai/DeepSeek-V4.1-Flash-1214", "cheap and fast"),
+                ("moonshotai/Kimi-K3.1-Pro", "larger"),
+                ("zai-org/GLM-5.3", ""),
+            ],
+            efforts: ["none", "low", "high", "max"],
+            effort: "low",
+            bearer: true,
+            asks_for_caching: false,
+            window: 1_048_575,
+        },
+        Provider {
+            name: "cerebras",
+            format: Format.Chat,
+            url: "https://api.cerebras.ai/v1",
+            key_name: "CEREBRAS_API_KEY",
+            models: [
+                ("gpt-oss-120b", "very fast"),
+                ("qwen-3.8-27b", "very fast, dearer"),
+            ],
+            efforts: ["low", "medium", "high"],
+            effort: "medium",
+            bearer: true,
+            asks_for_caching: false,
+            window: 131_072,
+        },
         // It needs no key on this computer, and ignores one.
         Provider {
             name: "ollama",
@@ -194,6 +320,9 @@ priv fn built_in() -> Vec<Provider> {
 
 /// Whether the service runs on this computer, where it needs no key.
 pub fn Provider.is_local(p: Provider) -> bool { p.url.starts_with("http://localhost") || p.url.starts_with("http://127.0.0.1") }
+
+/// Whether it is OpenCode's own service, under any of its addresses. It refuses a request that doesn't say which conversation it is of.
+pub fn Provider.is_opencode(p: Provider) -> bool { p.url.starts_with("https://opencode.ai/") }
 
 /// What people call a model.
 pub fn model_name(id: str) -> str {

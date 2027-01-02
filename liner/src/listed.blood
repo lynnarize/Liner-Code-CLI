@@ -12,6 +12,7 @@ priv const MOST_LISTED: u64 = 2000
 priv const LONGEST_ID: u64 = 200
 /// What the names of models have in them that don't write code. Some services list those too, without saying what they are.
 priv const OTHER_KINDS: Vec<str> = ["embed", "rerank", "moderation", "whisper", "transcribe", "tts", "speech", "audio", "realtime", "dall-e", "image", "imagen", "sora", "veo-", "guard", "babbage", "davinci"]
+priv const OTHER_TYPES: Vec<str> = ["embedding", "rerank", "moderation", "image", "video", "audio", "speech", "transcription", "transcribe", "decision"]
 
 /// A model as its service lists it.
 pub struct Listed {
@@ -44,10 +45,11 @@ pub fn list_url(provider: Provider) -> str {
 }
 
 /// The models in a service's answer that can work as an agent, in its order. Services agree on `data` and `id`, and each adds
-/// something of its own.
+/// something of its own. Together gives the list bare.
 pub fn listed_in(text: str) -> Vec<Listed> fails { std.json.Bad } {
     let out: Vec<Listed> = []
-    let all = std.json.Cursor.new(text).field("data")?
+    let root = std.json.Cursor.new(text)
+    let all = if std.text.trim(text).starts_with("[") { root } else { root.field("data")? }
     while all.next_elem()? is .Some(model) {
         let written = model.field("id")?.as_str()?
         // Gemini puts its folder in front.
@@ -55,7 +57,9 @@ pub fn listed_in(text: str) -> Vec<Listed> fails { std.json.Bad } {
         if out.len() == MOST_LISTED { break }
         if !is_model_id(id) || !can_work(model, id) || out.any({ m => m.id == id }) { continue }
         let window: u64 = 0
-        for name in ["context_length", "context_window", "max_input_tokens"] { if window == 0 { window = model.u64_or(name, 0) ?? 0 } }
+        for name in ["context_length", "context_window", "max_input_tokens", "max_context_length"] { if window == 0 { window = model.u64_or(name, 0) ?? 0 } }
+        // OpenCode has it among the limits of the model.
+        if window == 0 { window = try { if model.opt_field("limit")? is .Some(limit) { limit.u64_or("context", 0)? } else { 0 } } catch { std.json.Bad { .. } => 0 } }
         let notes: Vec<str> = []
         if window > 0 { notes.push("${size_text(window)} tokens") }
         let price = price_text(model)
@@ -74,6 +78,8 @@ priv fn is_model_id(id: str) -> bool {
 /// Whether a model can call tools, as far as the service or its name says. Without them it can't work in a project.
 priv fn can_work(model: std.json.Cursor, id: str) -> bool {
     if (model.str_or("kind", "") ?? "").contains("EMBEDDING") { return false }
+    // OpenCode and Together say what kind it is in a word, and Anthropic calls each a "model".
+    if OTHER_TYPES.contains(model.str_or("type", "") ?? "") { return false }
     let says: Option<bool> = try {
         if model.opt_field("supports_tools")? is .Some(tools) { .Some(tools.as_bool()?) } else if model.opt_field("supported_parameters")? is .Some(listed) {
             let names = listed
@@ -202,6 +208,7 @@ pub fn Swarm.ask_models(mut s: Swarm, provider: Provider, age_s: i64) needs { st
     let headers: Vec<(str, str)> = [("accept", "application/json")]
     if provider.format == Format.Claude { headers.push(("anthropic-version", "2023-06-01")) }
     if !key.is_empty() { headers.push(if provider.bearer { ("authorization", "Bearer $key") } else { ("x-api-key", key) }) }
+    if provider.is_opencode() { headers.push(("user-agent", "liner-code/$VERSION")) }
     s.waiting_visits.push(Visit { errand: Errand.Models { at: at.clone() }, url: at, headers, outside: false })
 }
 

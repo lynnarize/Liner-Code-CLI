@@ -39,7 +39,7 @@ Measured on Linux over HTTPS with a fake model, so that every run is the same. T
 - **Crashes:** if Liner or the terminal dies, no agent's work is lost. Liner starts again by itself, and after a closed window `liner-code -c` goes on with every agent. [How it works](liner/README.md#when-the-terminal-or-liner-dies).
 - **Images:** paste a screenshot, drop an image file on the terminal, or name one with `@`. It works with models that can see, and Liner tells you when yours can't.
 - **Your setup:** `AGENTS.md`, which `/init` writes for you, skills, saved prompts, and your own AI service.
-- **AI services:** Anthropic, OpenAI, Gemini, Grok, DeepSeek, Fireworks, Groq, OpenRouter and Ollama, or any other that speaks OpenAI's or Claude's format.
+- **AI services:** Anthropic, OpenAI, Gemini, Grok, DeepSeek, Fireworks, Groq, OpenRouter, OpenCode Go, Kimi, GLM, MiniMax, Qwen, Mistral, Together, Cerebras and Ollama, or any other that speaks OpenAI's or Claude's format.
 - **Company networks:** it goes through the proxy that `HTTPS_PROXY` names.
 - **Disk use:** the chat shows live what it has read and written.
 - **A second terminal:** `liner-code agents` lists the agents at work, and `liner-code agents stop 3` stops one.

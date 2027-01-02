@@ -14,6 +14,11 @@ test "a service's list gives the models that can call tools, with what it says o
     assert models_told(r#"{"data":[{"id":"a/b","context_length":1048576,"pricing":{"prompt":"0.00000007","completion":"0.000000281"},"supported_parameters":["max_tokens","tools"]},{"id":"a/free","pricing":{"prompt":"0","completion":"0"},"supported_parameters":["tools"]},{"id":"a/auto","pricing":{"prompt":"-1","completion":"-1"},"supported_parameters":["tools"]},{"id":"a/c","supported_parameters":["max_tokens"]}]}"#) == "a/b (1M tokens, $$0.07 in, $$0.281 out); a/free (free); a/auto ()"
     // OpenAI and Gemini only give names, and OpenAI also lists what makes sounds and images.
     assert models_told(r#"{"object":"list","data":[{"id":"gpt-9"},{"id":"text-embedding-3-large"},{"id":"gpt-9-realtime"},{"id":"whisper-1"},{"id":"models/gemini-9-flash"}]}"#) == "gpt-9 (); gemini-9-flash ()"
+    // OpenCode Go says what kind each is, and what it holds among its limits.
+    assert models_told(r#"{"object":"list","data":[{"id":"glm-9","type":"chat","limit":{"context":1000000,"output":131072}},{"id":"gem-2","type":"embedding"},{"id":"jev-9","type":"decision"}]}"#) == "glm-9 (1M tokens)"
+    // Together gives the list bare, and Mistral has another name for what a model holds.
+    assert models_told(r#"[{"id":"a/b","type":"chat","context_length":131072},{"id":"a/flux","type":"image"}]"#) == "a/b (131K tokens)"
+    assert models_told(r#"{"data":[{"id":"mistral-9","max_context_length":262144}]}"#) == "mistral-9 (262K tokens)"
 }
 
 test "what is no list of models, or has ids that could not be shown, is left out" {
@@ -57,6 +62,6 @@ test "a saved list is read as it was" {
 }
 
 test "each service is asked where it lists its models" {
-    let wanted = [("anthropic", "https://api.anthropic.com/v1/models?limit=1000"), ("fireworks", "https://api.fireworks.ai/inference/v1/models"), ("openai", "https://api.openai.com/v1/models"), ("gemini", "https://generativelanguage.googleapis.com/v1beta/openai/models"), ("deepseek", "https://api.deepseek.com/models"), ("openrouter", "https://openrouter.ai/api/v1/models"), ("ollama", "http://localhost:11434/v1/models")]
+    let wanted = [("anthropic", "https://api.anthropic.com/v1/models?limit=1000"), ("fireworks", "https://api.fireworks.ai/inference/v1/models"), ("openai", "https://api.openai.com/v1/models"), ("gemini", "https://generativelanguage.googleapis.com/v1beta/openai/models"), ("deepseek", "https://api.deepseek.com/models"), ("openrouter", "https://openrouter.ai/api/v1/models"), ("ollama", "http://localhost:11434/v1/models"), ("opencode-go", "https://opencode.ai/inference/go/v1/models"), ("minimax", "https://api.minimax.io/anthropic/v1/models"), ("zai", "https://api.z.ai/api/paas/v4/models")]
     for (name, url) in wanted { assert list_url(provider_named(Settings {}, name) ?? default_of_all()) == url }
 }
