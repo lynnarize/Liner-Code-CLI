@@ -2,7 +2,7 @@
 // killed process. Each case is one Liner process against a small scripted model, and all of them run at once.
 // Usage: node bench/break.mjs [CASE...]
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -50,10 +50,20 @@ const tooLong = (res) => {
 	res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "prompt is too long: 210000 tokens > 200000 maximum" } }));
 };
 const write = (path, content) => ["write", { path, content }];
-/** Makes the folder of a case a Git repository with one file in it. */
+/** Makes the folder of a case a Git repository with one file in it. A review there takes some Git steps after each command, and those
+ * start so slowly on Windows that its cases get 10 seconds. */
 const repository = (work) => {
 	writeFileSync(join(work, "b.js"), "1\n");
 	for (const args of [["init", "-q"], ["add", "-A"], ["-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "-q", "-m", "first"]]) execFileSync("git", args, { cwd: work });
+};
+// Git goes by a file's size and the second it changed in, and looks inside only when that is not before the second of its index.
+const SECOND = Math.floor(Date.now() / 1000) - 60;
+const inThatSecond = (work) => {
+	repository(work);
+	execFileSync("git", ["config", "core.trustctime", "false"], { cwd: work });
+	utimesSync(join(work, "b.js"), SECOND, SECOND);
+	execFileSync("git", ["update-index", "--refresh"], { cwd: work });
+	utimesSync(join(work, ".git", "index"), SECOND, SECOND);
 };
 /** Starts a good reply and then sends `junk` in place of the rest. */
 const junk = (text) => (res) => {
@@ -129,6 +139,7 @@ const cases = {
 	},
 	"a change that nobody tried": { turns: [[write("a.js", "1")], "I am done", [bash("node --version")], "END"], within: 5, check: ({ asked, requests }) => requests === 4 && asked[2].at(-1).content.includes("have run nothing since") },
 	"a change that was only looked at": { turns: [[write("a.js", "1")], [bash("cat a.js && ls")], "I am done", "END"], within: 5, check: ({ asked, requests }) => requests === 4 && asked[3].at(-1).content.includes("have run nothing since") },
+	"a first change": { turns: [[write("a.md", "1")], [write("a.js", "1")], [write("b.js", "1")], [bash("node a.js")], "END"], within: 5, check: ({ results }) => results.slice(0, 3).map((r) => r.includes("the project's real parts")).join() === "false,true,false" },
 	"a change that was tried": { turns: [[write("a.js", "1")], [bash("node a.js")], "END"], within: 5, check: ({ requests }) => requests === 3 },
 	"a second look that finds nothing": {
 		args: ["--review", "self"],
@@ -155,17 +166,24 @@ const cases = {
 		args: ["--review", "agent"],
 		setup: repository,
 		turns: [[bash("echo 2 >b.js; echo 3 >new.js; echo 4 >notes.md")], "I am done END", "Nothing to change."],
-		within: 5,
+		within: 10,
 		check: ({ asked, requests }) => requests === 3 && ["b.js\n@@\n-1\n+2", "new.js (new)\n@@\n+3"].every((words) => asked[2][0].content.includes(words)) && !asked[2][0].content.includes("notes.md"),
+	},
+	"a review of a file that changed in the second of its commit": {
+		args: ["--review", "agent"],
+		setup: inThatSecond,
+		turns: [[bash(`echo 2 >b.js; node -e "require('fs').utimesSync('b.js', ${SECOND}, ${SECOND})"`)], "I am done END", "Nothing to change."],
+		within: 10,
+		check: ({ asked, requests }) => requests === 3 && asked[2][0].content.includes("b.js\n@@\n-1\n+2"),
 	},
 	"a review of an edit and a command": {
 		args: ["--review", "self"],
 		setup: repository,
 		turns: [[write("a.js", "1"), bash("echo 2 >b.js")], [write("c.js", "3")], "I am done END", "Nothing to change."],
-		within: 5,
+		within: 10,
 		check: ({ asked, requests }) => requests === 4 && ["a.js", "b.js", "c.js"].every((file) => asked[3].at(-1).content.includes(file)),
 	},
-	"a command that changed nothing": { args: ["--review", "agent"], setup: repository, turns: [[bash("node b.js")], "END"], within: 5, check: ({ requests }) => requests === 2 },
+	"a command that changed nothing": { args: ["--review", "agent"], setup: repository, turns: [[bash("node b.js")], "END"], within: 10, check: ({ requests }) => requests === 2 },
 	"a review beside another agent": {
 		args: ["--review", "agent"],
 		setup: repository,
@@ -194,6 +212,30 @@ const cases = {
 			const [, first, rest] = results.filter((text) => text.trim());
 			return first.includes("QUICK") && !first.includes("SLOW") && first.includes("Still working: 1 (slow)") && rest.includes("SLOW") && !rest.includes("QUICK");
 		},
+	},
+	"an answer that never begins": {
+		turns: Array(60).fill((res, { asked }) => {
+			const task = asked.at(-1)[0].content;
+			const replies = asked.at(-1).length;
+			if (task === "begin") return replies === 1 ? [["start_agents", { agents: Array.from({ length: 14 }, (_, i) => ({ name: `part ${i}`, task: `part ${i}` })) }], ["wait_agents", {}]] : "END";
+			// The others go on meanwhile, without a command, since those take long to start on Windows. Its second request is answered like theirs.
+			return task !== "part 0" ? (replies === 1 ? [read("a.js")] : "fine") : asked.filter((messages) => messages[0].content === task).length > 1 ? "answered" : null;
+		}),
+		within: 10,
+		check: ({ asked, results }) => results.at(-1).includes("answered") && asked.filter((messages) => messages[0].content === "part 0").length === 2,
+	},
+	"a service that is slow for many": {
+		turns: Array(150).fill((res, { asked, requests }) => {
+			const task = asked.at(-1)[0].content;
+			const replies = asked.at(-1).length;
+			if (task === "begin") return replies === 1 ? [["start_agents", { agents: Array.from({ length: 40 }, (_, i) => ({ name: `part ${i}`, task: `part ${i}` })) }], ["wait_agents", {}]] : "END";
+			// Every second agent waits while the others go on, as where new connections have to queue.
+			if (Number(task.slice(5)) % 2) return replies === 1 ? [read("a.js")] : "fine";
+			setTimeout(() => say(res, "fine", requests), 4500);
+			return null;
+		}),
+		within: 15,
+		check: ({ requests }) => requests <= 65,
 	},
 	"a polite stop during a review": { args: ["--review", "agent"], kill: "SIGTERM", turns: [[write("a.js", "1")], "I am done", [bash("sleep 65")], "END"], within: 10, resumes: true },
 	"a question with a review on": { args: ["--review", "agent"], turns: [[bash("echo fine")], "END"], within: 5, check: ({ requests }) => requests === 2 },
@@ -237,8 +279,8 @@ const server = createServer(async (req, res) => {
 });
 await new Promise((done) => server.listen(0, "127.0.0.1", done));
 
-/** The processes that work in `work`, which every command of Liner does. Windows doesn't tell that, so there it is every `sleep` of a case. */
-const left = async (work) => (windows ? (await powershell("(Get-CimInstance Win32_Process -Filter \"Name='sleep.exe'\" | Where-Object CommandLine -match ' 6[12]').ProcessId")).split(/\s+/).filter(Boolean) : linux ? readdirSync("/proc").filter((pid) => { try { return readlinkSync(`/proc/${pid}/cwd`).startsWith(work); } catch { return false; } }) : []);
+/** The processes that work in `work`, which every command of Liner does, and not in the folder of a case whose name goes on. Windows doesn't tell that, so there it is every `sleep` of a case. */
+const left = async (work) => (windows ? (await powershell("(Get-CimInstance Win32_Process -Filter \"Name='sleep.exe'\" | Where-Object CommandLine -match ' 6[12]').ProcessId")).split(/\s+/).filter(Boolean) : linux ? readdirSync("/proc").filter((pid) => { try { return `${readlinkSync(`/proc/${pid}/cwd`)}/`.startsWith(`${work}/`); } catch { return false; } }) : []);
 
 /** How many seconds a program may take to its first request while all the others start too. */
 const START = 20;

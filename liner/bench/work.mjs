@@ -186,9 +186,13 @@ const server = createServer(async (req, res) => {
 	const last = messages.at(-1).content;
 	const heard = typeof last === "string" ? last : last.map((part) => part.content ?? part.text).join("\n");
 	state.requests++;
-	let reply = state.agents[who]?.shift() ?? `no reply is left for ${who}, which heard: ${heard}`;
+	// An agent that asks again, since its answer took too long, hears the same. The first try may still wait here unread.
+	const turn = `${who} ${messages.length}`;
+	let reply = state.said.get(turn) ?? state.agents[who]?.shift() ?? `no reply is left for ${who}, which heard: ${heard}`;
 	if (typeof reply === "function") reply = reply(heard, res);
-	if (Array.isArray(reply) || typeof reply === "string") say(res, reply, state.requests);
+	if (!Array.isArray(reply) && typeof reply !== "string") return;
+	state.said.set(turn, reply);
+	say(res, reply, state.requests);
 });
 await new Promise((done) => server.listen(0, "127.0.0.1", done));
 
@@ -221,7 +225,7 @@ async function attempt(name, { check, setup, files = {}, npm, budget = ["--budge
 	plain("remote", "add", "origin", remote);
 	writeFileSync(join(repo, "mine.txt"), "not committed\n");
 	writeFileSync(join(home, "settings.json"), JSON.stringify({ prices: { "claude-opus-5-6": [5, 0.5, 25] } }));
-	const state = { agents: copied(agents), requests: 0 };
+	const state = { agents: copied(agents), said: new Map(), requests: 0 };
 	states.set(name, state);
 	const run = (...args) => spawnSync(join(root, "liner-code"), args, { cwd: repo, encoding: "utf8", env });
 	const until = async (ready) => { for (let i = 0; i < 400; i++) { try { if (ready()) return; } catch {} await sleep(50); } };

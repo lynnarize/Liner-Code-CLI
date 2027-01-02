@@ -23,7 +23,8 @@ pub fn responses_body(setup: Setup, history: std.bytes.Bytes, conversation: str)
     std.json.push_str(mut out, setup.system)
     push_tools(mut out, setup.tools, false)?
     out.push_str(",\"input\":[")
-    let all = std.json.Cursor.new("[${history.to_str() ?? ""}]")
+    let list = as_list(history)
+    let all = std.json.Cursor.new(list.view_of())
     let first = true
     while all.next_elem()? is .Some(message) {
         let content = message.field("content")?
@@ -94,7 +95,8 @@ pub fn chat_body(provider: Provider, setup: Setup, history: std.bytes.Bytes) -> 
     out.push_str(",\"messages\":[{\"role\":\"system\",\"content\":")
     std.json.push_str(mut out, setup.system)
     out.push_str("}")
-    let all = std.json.Cursor.new("[${history.to_str() ?? ""}]")
+    let list = as_list(history)
+    let all = std.json.Cursor.new(list.view_of())
     while all.next_elem()? is .Some(message) {
         let content = message.field("content")?
         if content.kind()? is .Str {
@@ -119,6 +121,15 @@ pub fn chat_body(provider: Provider, setup: Setup, history: std.bytes.Bytes) -> 
     }
     out.push_str("]}")
     out.to_str() ?? ""
+}
+
+/// Messages separated by commas as a JSON list.
+pub fn as_list(history: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(history.len() + 2)
+    out.push_str("[")
+    out.push_bytes(history.view_of())
+    out.push_str("]")
+    out
 }
 
 /// Whether a message whose content is a list is what the person wrote, with images, and not the results of tools.
@@ -207,12 +218,17 @@ priv fn push_tools(mut out: std.bytes.Bytes, tools: str, nested: bool) fails { s
     let first = true
     while all.next_elem()? is .Some(tool) {
         comma(mut out, mut first)
-        out.push_str(if nested { "{\"type\":\"function\",\"function\":{\"name\":" } else { "{\"type\":\"function\",\"strict\":false,\"name\":" })
-        out.push_bytes(tool.field("name")?.raw()?)
-        out.push_str(",\"description\":")
-        out.push_bytes(tool.field("description")?.raw()?)
-        out.push_str(",\"parameters\":")
-        out.push_bytes(tool.field("input_schema")?.raw()?)
+        out.push_str(if nested { "{\"type\":\"function\",\"function\":{" } else { "{\"type\":\"function\",\"strict\":false," })
+        // Every request has all of them, so each is walked through once.
+        let fields = tool
+        let begins = true
+        while fields.next_field()? is .Some(field) {
+            comma(mut out, mut begins)
+            out.push_str("\"")
+            if field.key_eq("input_schema") { out.push_str("parameters") } else { out.push_bytes(field.key_raw) }
+            out.push_str("\":")
+            out.push_bytes(field.value.raw()?)
+        }
         out.push_str(if nested { "}}" } else { "}" })
     }
     out.push_str("]")
@@ -224,6 +240,9 @@ priv fn comma(mut out: std.bytes.Bytes, mut first: bool) {
 }
 
 pub fn raw_text(c: std.json.Cursor) -> str fails { std.json.Bad } { std.bytes.to_str(c.raw()?) ?? "" }
+
+/// The text of a value, or nothing when it is something else.
+pub fn text_in(c: std.json.Cursor) -> str { c.as_str() catch { std.json.Bad { .. } => "" } }
 
 /// The text of `key`, or nothing when it is missing or something else.
 pub fn text_at(c: std.json.Cursor, key: str) -> str { c.str_or(key, "") catch { std.json.Bad { .. } => "" } }

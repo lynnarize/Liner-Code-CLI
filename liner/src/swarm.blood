@@ -151,6 +151,9 @@ pub linear struct Swarm {
     priv naps: Vec<Nap>,
     /// Agents whose reply gathers, with the slot and generation of their request, the first due first.
     priv gathering: std.VecDeque<(u64, http.ReactorTicket)>,
+    /// How long the latest requests waited for their answers, and when to look for one that waits far longer.
+    priv arrivals: Arrivals,
+    priv late_ns: u64,
     priv waits: Vec<Wait>,
     /// What the person said while the main agent was working.
     priv pending: Vec<Said>,
@@ -241,6 +244,7 @@ pub fn Swarm.open(move start: Start, endpoint: Endpoint, limits: Limits, rule: R
         door: Door.closed(),
         ready: std.VecDeque.new<u64>(),
         naps: [], gathering: std.VecDeque.new(),
+        arrivals: Arrivals {}, late_ns: std.u64.MAX,
         waits: [],
         hold_ns: 0,
         jitter: std.rand.seeded(std.sys.Clock.now()),
@@ -367,7 +371,8 @@ pub fn Swarm.use_service(mut s: Swarm, endpoint: Endpoint, model: str, agent_mod
 /// Takes the main agent's thinking out of its conversation, since it does not fit after what comes before it changed.
 priv fn Swarm.make_portable(mut s: Swarm) {
     let messages: Vec<str> = []
-    let all = std.json.Cursor.new("[${s.agents[LEAD].history.to_str() ?? ""}]")
+    let list = as_list(s.agents[LEAD].history)
+    let all = std.json.Cursor.new(list.view_of())
     while (all.next_elem() ?? .None) is .Some(message) { messages.push(std.bytes.to_str(message.raw() ?? []) ?? "") }
     s.agents[LEAD].forget()
     for message in all_portable(messages) { s.agents[LEAD].add_message(message) }
@@ -605,6 +610,7 @@ pub fn Swarm.step(mut s: Swarm, max_wait_ns: u64) needs { std.sys.Host, tls.Tls,
     let _ = s.core.poll_once(.Some(wait))?
     let events = s.core.take_events()
     Vec.drain_with<http.ReactorEvent>(move events) { move event => s.on_event(move event) }
+    s.ask_late_again(std.sys.Clock.now())
     for done in s.pool.collect() {
         if done.agent == PERSON {
             s.finish_own(done)
@@ -655,6 +661,10 @@ pub fn Swarm.give(mut s: Swarm, i: u64, at: u64, result: ToolResult, shown: str)
     s.agents[i].end_step(at, result.error)
     let told = result.clone()
     if i == LEAD { told.text.push(s.fusion.take_reminder()) }
+    if s.agents[i].unchecked && !s.agents[i].knows_how && s.can_run() {
+        s.agents[i].knows_how = true
+        told.text.push(CHECK_HOW)
+    }
     s.agents[i].set_result(at, told)
 }
 
@@ -684,7 +694,7 @@ priv fn Swarm.next_wait(s: Swarm, now: u64) -> u64 needs { std.sys.Clock } {
     if !s.ready.is_empty() { return 0 }
     if s.gathering.front() is .Some(first) { wait = std.num.min(wait, if first.0 > now { first.0 - now } else { 0 }) }
     for nap in s.naps { wait = std.num.min(wait, if nap.until_ns > now { nap.until_ns - now } else { 0 }) }
-    wait
+    std.num.min(wait, if s.late_ns > now { s.late_ns - now } else { 0 })
 }
 
 priv fn Swarm.wake(mut s: Swarm, now: u64) {
@@ -765,6 +775,7 @@ priv fn Swarm.ask(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.sys.T
         .Ok(ticket) => {
             s.owners.insert(ticket.slot, i)
             s.agents[i].ticket = .Some(ticket)
+            s.time_request(i, std.sys.Clock.now())
             s.requests += 1
             s.peak_requests = std.num.max(s.peak_requests, s.requests)
         },
@@ -794,7 +805,7 @@ priv fn Swarm.take_body(mut s: Swarm, i: u64) -> Option<http.BodyHandle> {
 }
 
 /// Lets go of an agent's request, cancelling it if it is not over.
-priv fn Swarm.drop_request(mut s: Swarm, i: u64, mode: http.ClientReactorCore.CloseMode) needs { std.sys.Host, tls.Tls } {
+pub fn Swarm.drop_request(mut s: Swarm, i: u64, mode: http.ClientReactorCore.CloseMode) needs { std.sys.Host, tls.Tls } {
     let held = s.take_body(i)
     let .Some(ticket) = s.agents[i].ticket else {
         if move held is .Some(body) { let _ = try s.core.submit_close(move body, .Abort, std.sys.Clock.now()) }
@@ -819,6 +830,7 @@ priv fn Swarm.on_event(mut s: Swarm, move event: http.ReactorEvent) needs { std.
                 return
             }
             s.agents[i].status = status
+            s.time_answer(i, std.sys.Clock.now())
             s.agents[i].retry_after = try std.num.parse_u64(headers.get("retry-after") ?? "")
             s.agents[i].retry_advice = headers.get("x-should-retry") ?? ""
             let reading = try s.core.submit_read(body, READ_CHUNK, std.sys.Clock.now())
@@ -1009,10 +1021,13 @@ priv fn Swarm.go_on(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls, std.os.
     s.ready.push_back(i)
 }
 
+/// Whether commands run at all.
+priv fn Swarm.can_run(s: Swarm) -> bool { s.guard.rule != Rule.Refuse || s.guard.boxing == Boxing.Closed }
+
 /// Whether an agent is about to end without having tried what it changed. Work that nobody watches and the agents of Fusion have
 /// checks of their own.
 priv fn Swarm.should_check(s: Swarm, i: u64) -> bool {
-    if s.agents[i].reviews.is_some() || s.trial.on || (s.fusion.on && i != LEAD) || s.guard.plan || s.guard.read_only || (s.guard.rule == Rule.Refuse && s.guard.boxing != Boxing.Closed) { return false }
+    if s.agents[i].reviews.is_some() || s.trial.on || (s.fusion.on && i != LEAD) || s.guard.plan || s.guard.read_only || !s.can_run() { return false }
     s.agents[i].unchecked && !s.agents[i].reminded
 }
 
@@ -1466,8 +1481,9 @@ priv fn Swarm.answer_first(mut s: Swarm) needs { std.sys.Host, tls.Tls } {
     while at < s.waits.len() {
         let ended: Vec<u64> = []
         let working: Vec<str> = []
-        for i in s.waits[at].ids { if s.agents[i].is_settled() { ended.push(i) } else { working.push("${s.public_id(i)} (${s.agents[i].name})") } }
-        if !s.waits[at].first || ended.is_empty() || working.is_empty() {
+        // With many agents, listing them each time that one ends adds up.
+        if s.waits[at].first { for i in s.waits[at].ids { if s.agents[i].is_settled() { ended.push(i) } else { working.push("${s.public_id(i)} (${s.agents[i].name})") } } }
+        if ended.is_empty() || working.is_empty() {
             at += 1
             continue
         }
