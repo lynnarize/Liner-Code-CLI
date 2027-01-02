@@ -23,7 +23,7 @@ priv fn item(value: str, note: str) -> Item { Item { value: value.clone(), label
 
 /// What the menu chooses, when it does not follow the editor.
 @derive(Copy, Eq)
-priv enum Picking { Nothing, LeadModel, AgentModel, Fusion, Effort, Service, Login, Session, Fork, Tree, Server }
+priv enum Picking { Nothing, LeadModel, AgentModel, Fusion, Effort, Service, Login, Session, Fork, Tree, Server, Agent }
 
 @derive(Copy, Eq)
 priv enum After { GoOn, Quit }
@@ -83,6 +83,8 @@ pub struct App {
     priv was_busy: bool = false,
     /// From when on the plan that the main agent proposed can be agreed to, or 0 without one.
     priv plan_from_ns: u64 = 0,
+    /// The agent whose chat is on screen instead of this one.
+    pub watch: Watch = Watch {},
     /// Text on its way to the clipboard.
     priv clip: str = "",
 }
@@ -93,8 +95,8 @@ priv fn commands() -> Vec<Item> {
         item("/agent-model", "choose another model for the agents it starts"),
         item("/fusion", "let a fast model do the work and the main one lead, or /fusion off"),
         item("/effort", "choose how hard the models think"),
-        item("/show", "show an agent's last words: /show 3"),
-        item("/stop", "stop an agent, or everything: /stop 3"),
+        item("/show", "open an agent's chat: /show, or /show login"),
+        item("/stop", "stop everything, or one agent: /stop login"),
         item("/ask", "ask before commands, or stop asking: /ask on, /ask off"),
         item("/team", "split a job among agents: /team add a test for every module, /team off"),
         item("/plan", "only plan until you agree: /plan add a login page, /plan off"),
@@ -120,6 +122,7 @@ priv fn commands() -> Vec<Item> {
 
 priv const HELP: str = "Enter sends, Alt+Enter or Ctrl+J starts a new line.
 Up and Down recall your messages. Page Up and Page Down scroll the chat.
+/show opens the chat of an agent. Left and Right go to the next one, and Esc comes back here.
 Ctrl+O shows all of every output and change, or only a few lines.
 Shift+Tab turns plan mode on or off. In it, nothing changes until you agree to the plan.
 /undo takes back what agents wrote and edited, but not what commands did.
@@ -139,46 +142,36 @@ pub fn App.new(settings: Settings, extras: Extras) -> App { App { settings: sett
 
 /// Shows a saved conversation.
 pub fn App.replay(mut a: App, saved: Saved) {
-    let entries: Map<str, (u64, bool)> = Map.new()
+    let calls: Map<str, (u64, bool)> = Map.new()
     for message in saved.shown {
         let pictures = person_pictures(message)
         for p in pictures {
             a.pictures.retain { other => other.name != p.name }
             a.pictures.push(p.clone())
         }
-        for part in parts_in(message) ?? [] {
-            match part {
-                Part.User { text } => {
-                    if text.starts_with(OWN_COMMAND) {
-                        let entry = a.transcript.add_call("You", "ran a command", Standing.Plain)
-                        a.transcript.attach(entry, text[OWN_COMMAND.len()..text.len()].trim(), false)
-                    } else if is_note(text) { a.transcript.add(Kind.Info, text.split("\n")[0]) } else { a.transcript.add(Kind.User, with_marks(short_form(text), pictures)) }
-                },
-                Part.Picture { .. } => (),
-                Part.Model { text } => a.transcript.add(Kind.Model, text),
-                Part.Call { call } => {
-                    let tool = tool_of(call)
-                    if tool is Tool.Todo { .. } { continue }
-                    // Another app may have offered tools that this chat does not have.
-                    let (verb, what) = if tool is Tool.Bad { .. } { ("Used", call.name.clone()) } else { say_call(tool, Standing.Done) }
-                    let entry = a.transcript.add_call(verb, what, Standing.Done)
-                    let shows = tool is Tool.Bash { .. } || tool is Tool.Search { .. }
-                    a.transcript.attach(entry, diff_of(tool), true)
-                    if diff_of(tool).is_empty() { entries.insert(call.id.clone(), (entry, shows)) }
-                },
-                Part.Result { id, result } => {
-                    let .Some((entry, shows)) = entries.lookup(id) else { continue }
-                    if result.error { a.transcript.mark(entry, Standing.Failed) }
-                    if result.error || shows { a.transcript.attach(entry, result.text, false) }
-                },
-            }
-        }
+        show_message(mut a.transcript, mut calls, message, pictures)
     }
     let said = saved.said.map { text => short_form(text) }
     // A branch has much of what was said before.
     a.history.retain { text => !said.contains(text) }
     for text in said { a.history.push(text.clone()) }
     a.recalled = a.history.len()
+}
+
+/// Keeps the chat of the agent on screen up to date.
+priv fn App.follow(mut a: App, s: Swarm) needs { std.sys.Fs } {
+    if !a.watch.is_on() { return }
+    let at = if a.watch.session == s.session.id { s.index_of(a.watch.agent) } else { Option<u64>.None }
+    // Another conversation may be open now.
+    if at is .Some(i) { a.watch.follow(s.session, s.agents[i]) } else { a.watch = Watch {} }
+}
+
+/// Opens the chat of the agent after the one on screen, or before it, in the order they started.
+priv fn App.watch_next(mut a: App, s: Swarm, after: bool) {
+    let count = s.agents.len() - 1
+    let .Some(i) = s.index_of(a.watch.agent) else { return }
+    let next = if after { i % count + 1 } else if i == 1 { count } else { i - 1 }
+    a.watch = Watch { agent: s.agents[next].id, session: s.session.id.clone() }
 }
 
 /// Moves what happened into the chat. Returns whether anything did.
@@ -250,8 +243,7 @@ priv fn App.end_call(mut a: App, at: u64, step: Standing) {
 priv fn App.show_question(mut a: App, s: Swarm) needs { std.sys.Clock } {
     if s.questions.is_empty() || s.questions[0].number == a.shown.number { return }
     let q = s.questions[0].clone()
-    let agent = s.agents[q.agent].clone()
-    let who = if q.agent == 0 { "The main agent" } else { "Agent ${agent.id} (${agent.name})" }
+    let who = if q.agent == 0 { "The main agent" } else { s.title(q.agent) }
     match q.tool {
         Tool.Bash { command } => a.question.ask(if s.guard.plan && harm_in(command) == Harm.None && !looks_only(q.tool) { "$who only plans, but this may change something:" } else { match harm_in(command) {
             Harm.Shared => "$who wants to overwrite or delete something that others see:",
@@ -424,7 +416,7 @@ priv fn App.on_key(mut a: App, mut s: Swarm, event: terminal.Event, code: u32, m
     }
     if code == terminal.KEY_BACKSPACE && a.take_mark() { return After.GoOn }
     if tui.matches_chord(tui.chord('o', terminal.MOD_CTRL), event) {
-        a.transcript.toggle_fold()
+        if a.watch.is_on() { a.watch.transcript.toggle_fold() } else { a.transcript.toggle_fold() }
         return After.GoOn
     }
     if code == terminal.KEY_TAB && mods == terminal.MOD_SHIFT && a.picking == Picking.Nothing {
@@ -449,15 +441,24 @@ priv fn App.on_key(mut a: App, mut s: Swarm, event: terminal.Event, code: u32, m
         let up = code == terminal.KEY_PAGE_UP
         if a.is_asking(s) && a.question.height() > a.question_height {
             a.question.scroll(up, std.num.max(a.question_height / 2, 1), a.question_height)
-        } else { a.transcript.scroll(up, std.num.max(a.chat_height / 2, 1), a.chat_height) }
+        } else if a.watch.is_on() { a.watch.transcript.scroll(up, std.num.max(a.chat_height / 2, 1), a.chat_height) } else { a.transcript.scroll(up, std.num.max(a.chat_height / 2, 1), a.chat_height) }
         return After.GoOn
     }
     if code == terminal.KEY_ESCAPE {
         if a.picking != Picking.Nothing {
             a.stop_picking()
+        } else if a.watch.is_on() && a.menu.is_empty() {
+            a.watch = Watch {}
+        } else if a.watch.is_on() && a.is_asking(s) {
+            // The question stays, and so do the agents.
+            a.watch = Watch {}
         } else if s.is_active() {
             a.interrupt(mut s)
         } else if a.offers_plan(s) { a.plan_from_ns = 0 } else if !a.menu.is_empty() { a.editor.clear() }
+        return After.GoOn
+    }
+    if (code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT) && a.watch.is_on() && a.editor.is_empty() && a.picking == Picking.Nothing {
+        a.watch_next(s, code == terminal.KEY_RIGHT)
         return After.GoOn
     }
     if !a.menu.is_empty() {
@@ -476,7 +477,7 @@ priv fn App.on_key(mut a: App, mut s: Swarm, event: terminal.Event, code: u32, m
             a.chosen = 0
             let q = s.questions[0].clone()
             let (verb, what) = say_call(q.tool, Standing.Failed)
-            let who = if q.agent == 0 { "the main agent" } else { "agent ${s.agents[q.agent].id}" }
+            let who = if q.agent == 0 { "the main agent" } else { s.title(q.agent) }
             let _ = a.transcript.add_call("You", "said \"${choice.value}\" to $who: ${std.text.ascii_lower_str(verb)} $what", Standing.Plain)
             s.answer(answer)
             return After.GoOn
@@ -531,9 +532,12 @@ priv fn App.on_key(mut a: App, mut s: Swarm, event: terminal.Event, code: u32, m
     if text.starts_with("!") {
         let quiet = text.starts_with("!!")
         let command = text[if quiet { 2 } else { 1 }..text.len()].trim().clone()
+        a.watch = Watch {}
         if !command.is_empty() { s.run_own(command, quiet) }
         return After.GoOn
     }
+    // It goes to the main agent, whose answer is in the other chat.
+    a.watch = Watch {}
     a.send(mut s, text)
     After.GoOn
 }
@@ -864,6 +868,13 @@ priv fn App.pick(mut a: App, mut s: Swarm, value: str) needs { std.sys.Host, tls
             a.save_choice(s)
         },
         Picking.Fusion => a.choose_fusion(mut s, value),
+        Picking.Agent => {
+            let found = s.agents_named(value)
+            if found.is_empty() {
+                a.watch = Watch {}
+                a.transcript.add(Kind.Trouble, "there is no agent $value")
+            } else { a.watch = Watch { agent: s.agents[found[0]].id, session: s.session.id.clone() } }
+        },
         Picking.Effort => {
             s.set_effort(value)
             a.transcript.add(Kind.Info, "The effort is now $value.")
@@ -943,7 +954,8 @@ priv fn App.run_command(mut a: App, mut s: Swarm, text: str) -> After needs { st
     let space = text.find(" ") ?? text.len()
     let name = text[0..space].clone()
     let rest = text[space..text.len()].trim().clone()
-    let id: Option<u64> = try std.num.parse_u64(rest)
+    // What the others say comes in the chat with the main agent.
+    if name != "/show" && name != "/stop" { a.watch = Watch {} }
     match name {
         "/quit" => return After.Quit,
         "/help" => a.transcript.add(Kind.Info, HELP),
@@ -1017,20 +1029,29 @@ Speed after your last message: ${if speed.is_empty() { "not known yet" } else { 
 Disk, without what commands did: ${s.disk_use()}")
         },
         "/show" => {
-            let shown = if id is .Some(number) { s.outcome_of(number) } else { Option<str>.None }
-            if shown is .Some(outcome) {
-                a.transcript.add(Kind.Info, "Agent $rest: $outcome")
-            } else {
-                a.transcript.add(Kind.Trouble, "say which agent, such as /show 3")
+            let options: Vec<Item> = []
+            for wanted in 0..4 {
+                for i in 1..s.agents.len() {
+                    let agent = s.agents[i]
+                    if rank(agent.state) == wanted { options.push(Item { value: "${agent.id}", label: s.title(i), note: if agent.state == State.Working { at_work(agent.activity) } else { state_name(agent.state) } }) }
+                }
             }
+            if options.is_empty() {
+                a.watch = Watch {}
+                a.transcript.add(Kind.Trouble, "no agents were started in this conversation yet")
+            } else { a.offer(mut s, Picking.Agent, options, rest) }
         },
         "/stop" => {
-            if rest.is_empty() {
+            if rest.is_empty() && a.watch.is_on() {
+                let _ = s.stop_agent(a.watch.agent)
+            } else if rest.is_empty() {
                 if s.is_active() { a.interrupt(mut s) }
-            } else if id is .Some(number) {
-                if !s.stop_agent(number) { a.transcript.add(Kind.Trouble, "there is no agent $rest") }
             } else {
-                a.transcript.add(Kind.Trouble, "say which agent, such as /stop 3")
+                let found = s.agents_named(rest)
+                if found.len() == 1 { let _ = s.stop_agent(s.agents[found[0]].id) } else {
+                    a.watch = Watch {}
+                    a.transcript.add(Kind.Trouble, if found.is_empty() { "there is no agent $rest" } else { "${found.len()} agents have $rest in their name. Say more of it" })
+                }
             }
         },
         "/ask" => match rest {
@@ -1283,7 +1304,9 @@ pub fn App.draw(mut a: App, s: Swarm, now: u64, mut v: tui.View<u8>) {
     let todo_rows = if s.todo.is_empty() { 0 } else if todo_done(s.todo) == s.todo.len() { 1 } else { 1 + std.num.min(std.num.min(s.todo.len(), MAX_TODO_LINES), rows / 5) }
     // While the main agent itself waits for an answer, the question says so.
     let working = s.is_active() && !(s.is_busy() && s.agents[0].activity == "needs your answer")
-    let work_rows = if working { 1 + gap } else { 0 }
+    let watching = a.watch.is_on()
+    // An agent's own chat begins with whose it is.
+    let work_rows = if watching || working { 1 + gap } else { 0 }
     let question_gaps = if question_rows > 0 { 2 * gap } else { 0 }
     let used = menu_rows + editor_lines + 2 + 1 + below + (if below > 0 { gap } else { 0 }) + question_rows + question_gaps + todo_rows + (if todo_rows > 0 { gap } else { 0 }) + gap
     let height = if rows > used + 1 { rows - used } else { 1 }
@@ -1292,13 +1315,20 @@ pub fn App.draw(mut a: App, s: Swarm, now: u64, mut v: tui.View<u8>) {
     let chat_rows = if height > work_rows { height - work_rows } else { 1 }
     a.chat_height = chat_rows
     a.transcript.set_width(if chat_cols > 5 { chat_cols - 4 } else { 1 })
+    if a.watch.is_on() { a.watch.transcript.set_width(if chat_cols > 5 { chat_cols - 4 } else { 1 }) }
     let th = v.theme.clone()
     let pace = Pace { frame: now / BEAT_NS, seconds: seconds_since(a.calls_from_ns, now), alive: s.is_active() }
     v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
         v.row(tui.Box { width: .Fill, height: .Fixed { cells: height.to_u16() }, clip: true }) { mut v =>
             v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
-                a.draw_chat(s, th, chat_cols, chat_rows, pace, mut v)
-                if working && height > work_rows {
+                if a.watch.is_on() {
+                    if height > work_rows {
+                        draw_whose(s, a.watch, th, mut v)
+                        draw_gap(gap, mut v)
+                    }
+                    if a.watch.trouble.is_empty() { draw_lines(a.watch.transcript.visible(chat_rows), th, Pace { frame: pace.frame, seconds: 0, alive: pace.alive }, mut v) } else { v.text(" ${a.watch.trouble}", whole(th.warn.foreground)) }
+                } else { a.draw_chat(s, th, chat_cols, chat_rows, pace, mut v) }
+                if working && !watching && height > work_rows {
                     draw_gap(gap, mut v)
                     draw_work(if s.is_busy() { in_short(s.agents[0].activity) } else { "Running your command" }, seconds_since(a.busy_from_ns, now), th, chat_cols, pace, mut v)
                 }
@@ -1414,8 +1444,11 @@ priv fn App.hint(a: App, s: Swarm) -> str {
         Picking.Fork => "Go on from before which message? Up, Down, Enter, or type to search",
         Picking.Tree => "Choose the copy to go to: Up, Down, Enter, or type to search",
         Picking.Server => "Choose the server to switch on or off: Up, Down, Enter. Esc leaves",
+        Picking.Agent => "Whose chat do you want to read? Up, Down, Enter, or type to search",
         Picking.Nothing => if a.offers_plan(s) || a.is_asking(s) {
             "Up, Down and Enter answer. You can also type a message"
+        } else if a.watch.is_on() {
+            "Left and Right show the other agents. A message goes to the main agent"
         } else if s.is_active() {
             if s.agents.len() > 1 { "Add something while they work" } else { "Add something while it works" }
         } else if s.guard.plan { "Say what to plan. Shift+Tab leaves plan mode" } else { "Say what to do, or / for commands" },
@@ -1510,6 +1543,28 @@ priv fn draw_work(what: str, seconds: u64, th: tui.Theme, cols: u64, pace: Pace,
     v.end_rich(move g)
 }
 
+/// Whose chat is on screen, and how that agent stands.
+priv fn draw_whose(s: Swarm, w: Watch, th: tui.Theme, mut v: tui.View<u8>) {
+    let .Some(i) = s.index_of(w.agent) else { return }
+    let agent = s.agents[i]
+    let (mark, color) = mark_of_agent(agent, th)
+    let g = v.open_rich(whole(th.quiet.foreground))
+    v.span(mark, plain(color))
+    v.span(tame(s.title(i)), strong(th.title.foreground))
+    v.span("  ${if agent.state == State.Working { tame(one_line(at_work(agent.activity))) } else { state_name(agent.state) }}", plain(th.quiet.foreground))
+    v.span("  Esc goes back${if agent.state == State.Working { ", /stop stops it" } else { "" }}", plain(th.faint.foreground))
+    v.end_rich(move g)
+}
+
+priv fn mark_of_agent(agent: Agent, th: tui.Theme) -> (str, ui.tokens.PackedColor) {
+    match agent.state {
+        State.Working => if agent.activity == "needs your answer" { (" ? ", th.warn.foreground) } else { (" ● ", if agent.activity.is_empty() { paint(LINE) } else { paint(RED) }) },
+        State.Failed => (" ✗ ", th.danger.foreground),
+        State.Stopped => (" ○ ", th.faint.foreground),
+        State.Done => (" ✓ ", th.ok.foreground),
+    }
+}
+
 /// The to-do list in `height` lines, of which the first counts.
 priv fn draw_todo(list: Vec<Todo>, height: u64, th: tui.Theme, mut v: tui.View<u8>) {
     let done = todo_done(list)
@@ -1600,7 +1655,7 @@ priv fn draw_agents(s: Swarm, th: tui.Theme, cols: u64, height: u64, pace: Pace,
             let works = agent.state == State.Working
             let g = v.open_rich(whole(th.quiet.foreground))
             v.span(mark, plain(color))
-            v.span("${agent.id} ${tame(agent.name)}", plain(if works { th.text.foreground } else { th.quiet.foreground }))
+            v.span(tame(s.title(i)), plain(if works { th.text.foreground } else { th.quiet.foreground }))
             v.span("  ${if works { tame(at_work(agent.activity)) } else { state_name(agent.state) }}", plain(if asks && works { th.warn.foreground } else { th.faint.foreground }))
             v.end_rich(move g)
         }
@@ -1623,7 +1678,7 @@ priv fn draw_status(a: App, s: Swarm, th: tui.Theme, now: u64, cols: u64, mut v:
     let full = if s.agents[0].tokens > 0 && s.compact_at() > 0 { "${std.num.min(s.agents[0].tokens * 100 / s.compact_at(), 100)}% full, " } else { "" }
     let speed = s.speed.text(now)
     let right = "${if cols < 60 { "" } else { full }}${if speed.is_empty() || cols < 60 { "" } else { "$speed, " }}${count_text(u.input + u.cached)} in, ${count_text(u.output)} out  "
-    let middle = if a.is_asking(s) && a.question.above > 0 { "${a.question.above} more lines: Page Down" } else if a.transcript.above > 0 { "${a.transcript.above} lines below" } else { "" }
+    let middle = if a.is_asking(s) && a.question.above > 0 { "${a.question.above} more lines: Page Down" } else if a.watch.is_on() { if a.watch.transcript.above > 0 { "${a.watch.transcript.above} lines below" } else { "" } } else if a.transcript.above > 0 { "${a.transcript.above} lines below" } else { "" }
     v.row(tui.Box { width: .Fill, height: .Fixed { cells: 1 }, gap: 2 }) { mut v =>
         if middle.is_empty() {
             v.text("  ${s.disk_short()}", tui.TextOptions { width: .Fill, foreground: th.faint.foreground })
@@ -1676,6 +1731,7 @@ pub fn run_app(mut s: Swarm, mut a: App) -> u8
         a.show_question(s)
         a.tell_asking(s, seen)
         a.notice_plan(s)
+        if rt.is_dirty() { a.follow(s) }
         if rt.is_dirty() { a.update_menu(s) }
         if !a.clip.is_empty() {
             copy(mut host, a.clip)

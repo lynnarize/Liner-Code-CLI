@@ -215,12 +215,17 @@ pub fn find_session(id: str) -> Saved needs { std.sys.Env, std.sys.Fs } fails { 
 /// Reads the chat of a bot.
 pub fn find_chat(id: str) -> Saved needs { std.sys.Env, std.sys.Fs } fails { SessionError } { find_in("chats", id)? }
 
-priv fn find_in(kind: str, id: str) -> Saved needs { std.sys.Env, std.sys.Fs } fails { SessionError } {
+priv fn find_in(kind: str, id: str) -> Saved needs { std.sys.Env, std.sys.Fs } fails { SessionError } { load_session(folder_with(kind, id)?, id)? }
+
+/// The file of a session, whichever folder it began in.
+pub fn session_file(id: str) -> str needs { std.sys.Env, std.sys.Fs } fails { SessionError } { joined(folder_with("sessions", id)?, "$id.jsonl") }
+
+priv fn folder_with(kind: str, id: str) -> str needs { std.sys.Env, std.sys.Fs } fails { SessionError } {
     let all = joined(home_folder(), kind)
     if !is_path(id) {
         for entry in std.sys.Fs.list(all) ?? [] {
             let folder = joined(all, entry.name)
-            if std.sys.Fs.exists(joined(folder, "$id.jsonl")) ?? false { return load_session(folder, id)? }
+            if std.sys.Fs.exists(joined(folder, "$id.jsonl")) ?? false { return folder }
         }
     }
     fail SessionError { why: "there is no session $id" }
