@@ -21,8 +21,11 @@ pub struct ToolSpec {
 pub struct Task {
     pub name: str,
     pub task: str,
-    /// The command that says whether it is done, in Fusion and when nobody watches.
+    /// The command that says whether it is done.
     pub check: str = "",
+    /// Files and folders that only its agent may change, and the agents that have to end before it.
+    pub files: Vec<str> = [],
+    pub after: Vec<str> = [],
     /// Whether it may only look.
     pub reads_only: bool = false,
 }
@@ -108,13 +111,13 @@ pub fn lead_tools() -> Vec<ToolSpec> {
     let out = file_tools()
     out.push(ToolSpec {
         name: "start_agents",
-        description: "Start agents that work at the same time as you, each with your tools except the ones for agents. They share your working folder but see only their task, so put everything they need in it. Returns their ids at once.",
-        schema: r#"{"type":"object","properties":{"agents":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","description":"A few words"},"task":{"type":"string"}},"required":["name","task"]}}},"required":["agents"]}"#,
+        description: "Start agents that work at the same time as you, each with your tools except the ones for agents. They share your working folder but see only their task, so put everything they need in it. Returns their ids at once, so call wait_agents in the same reply unless you have something to do meanwhile.",
+        schema: agents_schema(false),
     })
     out.push(ToolSpec {
         name: "wait_agents",
         description: "Wait until agents finish and return their final replies. Without ids, waits for every agent whose reply you have not seen. Agents still running when you end your turn are stopped.",
-        schema: r#"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"integer"}},"first":{"type":"boolean","description":"Return as soon as one of them has ended, when you can go on with that one alone. The others keep working."}}}"#,
+        schema: r#"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"integer"}},"first":{"type":"boolean","description":"Return as soon as one of them has ended. Only for when you have something to do with that one alone, since each answer costs you a turn. The others keep working."}}}"#,
     })
     out.push(ToolSpec {
         name: "stop_agents",
@@ -123,6 +126,13 @@ pub fn lead_tools() -> Vec<ToolSpec> {
     })
     out.push(todo_tool())
     out
+}
+
+/// What `start_agents` takes. Only in Fusion it waits by itself, unless it is told not to.
+pub fn agents_schema(waits: bool) -> str {
+    let out = r#"{"type":"object","properties":{"agents":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","description":"Its job as a title of two to five words, such as Fix coupon limits. The user sees it in place of a number"},"task":{"type":"string"},"files":{"type":"array","items":{"type":"string"},"description":"Files and folders that it will change. No other agent can change them meanwhile. Agents with the same file run one after the other"},"after":{"type":"array","items":{"type":"string"},"description":"Names of agents that have to end first, because this one needs their work. It gets their reports"},"check":{"type":"string","description":"A short command that the project already has and that tells whether this task is done, such as npm test -- cart. Liner runs it when the agent ends, and sends it back to repair what fails. Leave it out if there is none"}},"required":["name","task"]}}"#
+    if waits { out.push(r#","background":{"type":"boolean","description":"Return their ids at once, to do something else meanwhile. wait_agents then gives their reports."}"#) }
+    "$out},\"required\":[\"agents\"]}"
 }
 
 /// The tools of a main agent that nobody watches. Its agents work in copies of the project, and Liner checks what they did.
@@ -188,7 +198,7 @@ pub fn tool_of(call: ToolCall) -> Tool {
                 let tasks: Vec<Task> = []
                 let agents = input.field("agents")?
                 while agents.next_elem()? is .Some(agent) {
-                    tasks.push(Task { name: agent.str_or("name", "")?, task: agent.field("task")?.as_str()?, check: agent.str_or("check", "")? })
+                    tasks.push(Task { name: agent.str_or("name", "")?, task: agent.field("task")?.as_str()?, check: agent.str_or("check", "")?, files: texts_in(agent, "files")?, after: texts_in(agent, "after")? })
                 }
                 Tool.StartAgents { tasks, background: if input.opt_field("background")? is .Some(background) { background.as_bool()? } else { false } }
             },
@@ -233,6 +243,15 @@ priv const ONLY_WORDS: [str; 10] = [".md", ".mdx", ".markdown", ".txt", ".rst", 
 pub fn can_break(path: str) -> bool {
     for ending in ONLY_WORDS { if path.ends_with(ending) { return false } }
     true
+}
+
+/// A list of texts. Models also write a single one without the list.
+priv fn texts_in(input: std.json.Cursor, name: str) -> Vec<str> fails { std.json.Bad } {
+    let .Some(words) = input.opt_field(name)? else { return [] }
+    if (try words.as_str()) is .Ok(one) { return if one.trim().is_empty() { [] } else { [one] } }
+    let out: Vec<str> = []
+    while words.next_elem()? is .Some(word) { out.push(word.as_str()?) }
+    out
 }
 
 priv fn ids_in(input: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {

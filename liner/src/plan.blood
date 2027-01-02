@@ -14,10 +14,11 @@ pub fn with_plan_note(text: str, plans: bool, said: Vec<str>) -> str {
     if plans { "$text$NOTE$ON</plan-mode>" } else if was_planning(said) { "$text$NOTE$OFF</plan-mode>" } else { text.clone() }
 }
 
-/// The message without that word, as the person typed it.
+/// The message without that word and without the one of `/team`, as the person typed it.
 pub fn without_plan_note(text: str) -> str {
-    for note in ["$NOTE$ON</plan-mode>", "$NOTE$OFF</plan-mode>"] { if (try std.text.strip_suffix(text, note)) is .Ok(plain) { return plain } }
-    text.clone()
+    let out = text.clone()
+    for note in ["$NOTE$ON</plan-mode>", "$NOTE$OFF</plan-mode>", "\n\n$TEAM_ASKED"] { if (try std.text.strip_suffix(out, note)) is .Ok(plain) { out = plain } }
+    out
 }
 
 /// Whether the main agent was last told that plan mode is on.

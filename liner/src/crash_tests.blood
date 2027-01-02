@@ -34,6 +34,13 @@ test "what was at work when Liner died is known from the session file" {
     assert left.results.len() == 1 && left.results[0].1.text == "Started:" && left.waits.len() == 1 && left.waits[0].agents == [2u64, 3]
 }
 
+test "an agent that waited for others keeps its task and its place in the team" {
+    let left = left_of("$LEFT_OVER{\"type\":\"agent\",\"agent\":4,\"name\":\"review of it all\",\"files\":[\"/w/a.js\"],\"after\":[3,5],\"behind\":[2],\"waiting\":\"look at it\"}\n{\"type\":\"agent\",\"agent\":5,\"name\":\"review\",\"looks\":1,\"reviews\":1}\n{\"type\":\"ended\",\"agent\":5,\"state\":\"done\",\"wrote\":1}") ?? Left { first_id: 99 }
+    let a = left.agents[2]
+    assert a.files == ["/w/a.js"] && a.after == [3u64, 5] && a.behind == [2u64] && a.waiting == "look at it" && !a.reviews && !a.wrote
+    assert left.agents[3].reviews && left.agents[3].wrote && left.agents[1].waiting.is_empty()
+}
+
 test "a turn that ended, or that the person stopped, leaves nothing to go on with" {
     assert left_of("$LEFT_OVER{\"type\":\"ended\",\"agent\":0,\"state\":\"stopped\"}").is_none()
     assert left_of(LEFT_OVER.lines()[0]).is_none()

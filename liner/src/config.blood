@@ -32,6 +32,8 @@ pub struct Settings {
     pub sandbox: str = "",
     /// Who looks at a change again before its agent ends: `self`, `agent` or empty for nobody.
     pub review: str = "",
+    /// Whether the main agent hands out large jobs to other agents by itself.
+    pub team: bool = true,
     /// Sites whose pages agents may read without asking.
     pub sites: Vec<str> = [],
 }
@@ -125,6 +127,7 @@ pub fn settings_from(text: str) -> Settings fails { std.json.Bad, Stop } {
         search: root.str_or("search", "")?,
         sandbox: root.str_or("sandbox", "")?,
         review: root.str_or("review", "")?,
+        team: if root.opt_field("team")? is .Some(team) { team.as_bool()? } else { true },
         sites: sites_in(root)?,
     }
 }

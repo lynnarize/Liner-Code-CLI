@@ -229,19 +229,43 @@ priv fn program_name(leaf: str) -> str {
 }
 
 pub fn harm_of(command: str) -> Harm {
+    let worst = Harm.None
+    for words in words_after(command, "git") { worst = worse(worst, git_harm(words)) }
+    for words in words_after(command, "gh") { worst = worse(worst, github_harm(words)) }
+    worst
+}
+
+/// What follows each call of `program` in `command`, as words.
+priv fn words_after(command: str, program: str) -> Vec<Vec<str>> {
     let text = command.replace("\\\n", " ").replace("\\", "").replace("\"", " ").replace("'", " ").replace("\t", " ")
     for sign in ["&", "|", ";", "(", ")", "`", "<", ">"] { text = text.replace(sign, "\n") }
-    let worst = Harm.None
+    let out: Vec<Vec<str>> = []
     for line in text.split("\n") {
         let words: Vec<str> = []
         for word in line.split(" ") { if !word.is_empty() { words.push(word.clone()) } }
         for at in 0..words.len() {
-            let name = program_name(leaf_of(words[at]) ?? words[at].clone())
-            if name == "git" { worst = worse(worst, git_harm(words.slice(at + 1, words.len()))) }
-            if name == "gh" { worst = worse(worst, github_harm(words.slice(at + 1, words.len()))) }
+            if program_name(leaf_of(words[at]) ?? words[at].clone()) == program { out.push(words.slice(at + 1, words.len())) }
         }
     }
-    worst
+    out
+}
+
+/// What `git stash` does without taking changes out of the folder.
+priv const STASH_KEEPS: [str; 9] = ["list", "show", "pop", "apply", "drop", "clear", "branch", "create", "store"]
+
+/// Whether `command` has Git put the whole folder back to an older state, also for a moment as `git stash` does.
+pub fn resets_folder(command: str) -> bool {
+    words_after(command, "git").any { words =>
+        let at = git_command_at(words)
+        if at >= words.len() { return false }
+        let args = words.slice(at + 1, words.len())
+        match words[at] {
+            "stash" => args.is_empty() || !STASH_KEEPS.any({ word => word == args[0] }),
+            "reset" | "clean" => git_harm(words) == Harm.OwnWork,
+            "checkout" | "switch" | "restore" => git_harm(words) == Harm.OwnWork && (args.contains(".") || args.contains(":/") || has_option(args, "--fo", "--force", "f") || has_option(args, "--di", "--discard-changes", "")),
+            _ => false,
+        }
+    }
 }
 
 /// Whether `words` have the option `long`, which Git also takes shortened to `least`, or the letter `short`.
@@ -254,12 +278,17 @@ priv fn has_option(words: Vec<str>, least: str, long: str, short: str) -> bool {
     }
 }
 
-priv fn git_harm(words: Vec<str>) -> Harm {
+/// Where Git's own command stands in `words`, after options of which some take the next word.
+priv fn git_command_at(words: Vec<str>) -> u64 {
     let at: u64 = 0
-    // Options before the command, some of which take the next word.
     while at < words.len() && words[at].starts_with("-") {
         at += match words[at] { "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env" => 2, _ => 1 }
     }
+    at
+}
+
+priv fn git_harm(words: Vec<str>) -> Harm {
+    let at = git_command_at(words)
     if at >= words.len() { return Harm.None }
     let args = words.slice(at + 1, words.len())
     let forced = has_option(args, "--fo", "--force", "f")

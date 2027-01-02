@@ -98,6 +98,7 @@ priv fn commands() -> Vec<Item> {
         item("/show", "open an agent's chat: /show, or /show login"),
         item("/stop", "stop everything, or one agent: /stop login"),
         item("/ask", "ask before commands, or stop asking: /ask on, /ask off"),
+        item("/team", "split a job among agents: /team add a test for every module, /team off"),
         item("/plan", "only plan until you agree: /plan add a login page, /plan off"),
         item("/undo", "take back what agents wrote and edited after your last message"),
         item("/redo", "bring back what /undo took back"),
@@ -1088,6 +1089,14 @@ Disk, without what commands did: ${s.disk_use()}")
                 a.transcript.add(Kind.Info, "Agents run commands and change files anywhere without asking.")
             },
             _ => a.transcript.add(Kind.Trouble, "say /ask on or /ask off"),
+        },
+        "/team" => match rest {
+            "on" | "off" => if s.is_busy() { a.transcript.add(Kind.Trouble, "stop the agents first, with Esc") } else {
+                s.split_jobs(rest == "on")
+                a.transcript.add(Kind.Info, if rest == "on" { "The main agent splits large jobs among other agents by itself." } else { "The main agent works alone, unless you ask for more agents or use /team with a job." })
+            },
+            "" => a.transcript.add(Kind.Info, "/team and a job splits it among agents that work at the same time. Large jobs are split ${if s.fusion.splits { "without it too; /team off ends that" } else { "only when you ask; /team on lets the main agent decide" }}."),
+            _ => a.send(mut s, team_message(rest)),
         },
         "/plan" => match rest {
             "off" => {

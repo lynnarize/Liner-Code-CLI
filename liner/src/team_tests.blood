@@ -1,0 +1,47 @@
+namespace liner
+
+test "an agent is shown by its job, never by a number" {
+    assert job_title("Fix coupon limits", "x", []) == "Fix coupon limits"
+    assert job_title("  Fix\ncoupon  limits ", "x", []) == "Fix coupon limits"
+    for name in ["", "3", "agent 3", "Agent-12", "subagent_2", "sub agent 7", "worker #4", "Task 1"] { assert job_title(name, "Look at the prices\nin src", []) == "Look at the prices" }
+    assert job_title("agent", "x", []) == "agent" && job_title("http2", "x", []) == "http2" && job_title("Part two", "x", []) == "Part two"
+    assert job_title("fix-the_login", "x", []) == "fix the login"
+    assert job_title("Tests", "x", ["Tests", "Tests 2"]) == "Tests 3"
+    assert job_title("", " ", []) == "untitled"
+    let long = job_title("Prüfung aller übergroßen Überweisungen über Ländergrenzen", "x", [])
+    assert long.len() <= 40 && long.ends_with("...")
+}
+
+test "a file belongs to an agent however its path is written" {
+    let shop = if on_windows() { "W:\\shop" } else { "/w/shop" }
+    let a = owned_path(shop, "src/a.js") ?? ""
+    for path in ["./src/a.js", "src//a.js", "/w/shop/src/a.js", "src/b/../a.js", " src/a.js "] {
+        let same = owned_path(shop, path) ?? ""
+        assert lies_in(same, a) && lies_in(a, same)
+    }
+    assert lies_in("w:/shop/src/a.js", "W:/Shop/src", true) && !lies_in("w:/shop/src/a.js", "W:/Shop/src", false) && !lies_in("w:/shop/src/a.jsx", "W:/shop/src/a.js", true)
+    assert owned_path(shop, "src/*.js").is_none() && owned_path(shop, " ").is_none()
+    let folder = owned_path(shop, "src/") ?? ""
+    let other = owned_path(shop, "src/a.jsx") ?? ""
+    assert overlap([a.clone()], [folder.clone()]) && overlap([folder], [a.clone()]) && !overlap([a.clone()], [other]) && !overlap([], [a])
+}
+
+test "start_agents takes files and names as a list or as one text" {
+    let tool = tool_of(ToolCall { id: "1", name: "start_agents", input: "{\"agents\":[{\"name\":\"a\",\"task\":\"b\",\"files\":\"x.js\",\"after\":[\"c\",\"d\"]}]}" })
+    let right = false
+    if tool is Tool.StartAgents { tasks, .. } { right = tasks[0].files == ["x.js"] && tasks[0].after == ["c", "d"] && tasks[0].check.is_empty() }
+    assert right
+    let schema = std.json.Value.parse(agents_schema(true)) ?? .Null
+    assert !(schema is .Null) && !((std.json.Value.parse(agents_schema(false)) ?? .Null) is .Null)
+}
+
+test "what /team adds to a message is not shown" {
+    assert without_plan_note(team_message("add tests")) == "add tests"
+    assert without_plan_note(with_plan_note(team_message("add tests"), true, [])) == "add tests"
+}
+
+test "the main agent is told about its team or to work alone" {
+    let plain = "First.\n\n$LEAD_NOTE\n\nWorking folder: /x"
+    let alone = with_lead_note(plain, .None, false)
+    assert alone.contains(LONE_NOTE) && !alone.contains(LEAD_NOTE) && with_lead_note(alone, .None) == plain
+}

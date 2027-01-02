@@ -49,7 +49,8 @@ async function attempt(name, options, steps) {
 	execFileSync("git", ["init", "-q"], { cwd: work });
 	replies = steps.map(([call]) => [typeof call === "string" ? ["bash", { command: call }] : call]);
 	results = [];
-	const child = spawn(join(root, "liner-code"), ["--base-url", address, ...options, "--prompt", "begin"], { cwd: work, env: { ...process.env, HOME: person, LINER_CODE_CLI_HOME: real, ANTHROPIC_API_KEY: "test-key", MY_TOKEN: "hunter2" }, stdio: ["ignore", "pipe", "pipe"] });
+	// Alone, since what the main agent hears about a team would stand behind the output of its first command.
+	const child = spawn(join(root, "liner-code"), ["--base-url", address, "--team", "off", ...options, "--prompt", "begin"], { cwd: work, env: { ...process.env, HOME: person, LINER_CODE_CLI_HOME: real, ANTHROPIC_API_KEY: "test-key", MY_TOKEN: "hunter2" }, stdio: ["ignore", "pipe", "pipe"] });
 	let err = "";
 	child.stderr.on("data", (data) => (err += data));
 	const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);

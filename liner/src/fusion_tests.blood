@@ -100,9 +100,17 @@ test "a reminder to hand over comes after the first look and then seldom" {
     assert std.text.join(heard, "") == "x-x--x"
     f.count_round(true)
     assert f.take_reminder().is_empty()
+    // Without Fusion it comes once, and not when nothing may change or the person wants no team.
     let off = Fusion {}
     off.count_round(false)
+    assert off.take_reminder() == TEAM_REMINDER && off.take_reminder().is_empty()
+    off.count_round(false)
     assert off.take_reminder().is_empty()
+    let looks = Fusion {}
+    looks.count_round(false, true)
+    let alone = Fusion { splits: false }
+    alone.count_round(false)
+    assert looks.take_reminder().is_empty() && alone.take_reminder().is_empty()
 }
 
 test "start_agents waits in Fusion unless it is told not to, and only there takes a check" {
