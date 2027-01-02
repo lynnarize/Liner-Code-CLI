@@ -72,6 +72,11 @@ test "an app hears of each step once as it begins and once as it ends" {
     assert !agent.has_new_steps() && agent.steps.len() == 1
     agent.activity = "needs your answer"
     assert agent_meta(agent, [], false).contains(r#""now":"Needs your answer""#)
+    // One that waits for others, or whose work is being checked, doesn't read as thinking.
+    for (activity, said) in [("waits for Fix a and Fix b", "Waits for Fix a and Fix b"), ("its check runs", "Its check runs"), ("looking at what it changed", "Looking at what it changed"), ("its change is reviewed", "Its change is reviewed")] {
+        agent.activity = activity.clone()
+        assert agent_meta(agent, [], false).contains("\"now\":\"$said\"")
+    }
     // A later reply's first call is not the one of before.
     agent.end_step(1, true)
     agent.called = 3

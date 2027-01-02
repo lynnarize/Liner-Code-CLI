@@ -75,7 +75,7 @@ function delegateTurn(count, turn) {
 }
 
 function plan(first, turn) {
-	const [, kind, number] = /^(agent|lead|runaway|remote|delegate|looker|chatter) (\d+)/.exec(first) ?? [];
+	const [, kind, number] = /^(agent|lead|runaway|remote|delegate|looker|chatter|maker) (\d+)/.exec(first) ?? [];
 	if (kind === "agent") return agentTurn(Number(number), turn);
 	if (kind === "lead") return leadTurn(Number(number), turn);
 	if (kind === "delegate") return delegateTurn(Number(number), turn);
@@ -83,6 +83,12 @@ function plan(first, turn) {
 	if (kind === "chatter") return turn ? { text: "CHATTED" } : { calls: [use("liner_echo", { say: "hi" }, "liner heard hi"), use("bash", { command: "touch chatted.txt" }, (text) => text.includes("there is no tool bash"), true)] };
 	if (kind === "looker") return turn ? { text: "LOOKED" } : { calls: [use("write", { path: "looked.txt", content: "no" }, (text) => text.includes("started only to look"), true)] };
 	if (kind === "remote") return turn ? { text: "REMOTE-DONE" } : { calls: ["liner_echo", "other_echo"].map((name) => use(name, { say: "é" }, `${name.split("_")[0]} heard é`)) };
+	// Changes a file, gives its answer, and finds nothing wrong in its second look (1) or something (2).
+	if (kind === "maker") {
+		const made = { calls: [use("write", { path: `made-${number}.js`, content: "1" }, (text) => text.startsWith("Wrote 1 bytes"))] };
+		const look = { calls: [use("read", { path: `made-${number}.js` }, (text) => text.includes("1"))] };
+		return [made, { quick: true, text: `MADE ${number}` }, look, { quick: true, text: number === "1" ? "Nothing to change." : "Nothing to change in the first line, but MADE AGAIN" }][turn];
+	}
 	if (kind === "runaway") return { quick: true, calls: [use("bash", { command: "sleep 47" }, "")] };
 	throw new Error(`unexpected first message ${first}`);
 }
@@ -151,7 +157,11 @@ function check(req, body) {
 		const said = talk.said[turn];
 		if (!isDeepStrictEqual(messages[at].content, said.content)) throw new Error(`${first}: reply ${turn} was changed`);
 		at++;
-		if (said.calls.length === 0) break;
+		if (said.calls.length === 0) {
+			if (!`${messages[at]?.content}`.startsWith("[Liner: before you end, look at your change")) break;
+			at++;
+			continue;
+		}
 		const results = messages[at++]?.content;
 		cut = undefined;
 		said.calls.forEach((call, i) => {

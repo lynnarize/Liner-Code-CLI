@@ -77,6 +77,10 @@ priv struct Acp {
     count: u64 = 0,
     /// The id of the message that text goes to, or empty between messages.
     message: str = "",
+    /// Whether the main agent had given its answer and now looks at its change again.
+    looks_again: bool = false,
+    /// What it said since its last call, which may only say that it found nothing. The answer before it then stays the last words.
+    held: str = "",
     /// The ids of the requests for the tools' names that wait for the servers.
     tools_asked: Vec<str> = [],
     /// Whether the app is gone.
@@ -555,6 +559,8 @@ priv fn Acp.report(mut a: Acp, mut s: Swarm) needs { std.sys.Host } {
     // What it says from here on answers the message that it has just been given.
     if a.steered && s.pending.is_empty() {
         a.steered = false
+        a.say_held()
+        a.looks_again = false
         a.message = ""
     }
     if a.session.is_empty() { return }
@@ -587,16 +593,31 @@ priv fn Acp.next_id(mut a: Acp, kind: str) -> str {
     "$kind-${a.count}"
 }
 
+/// Adds what was held back.
+priv fn Acp.say_held(mut a: Acp) needs { std.sys.Stdio } {
+    let text = std.mem.replace<str>(mut a.held, "")
+    if !text.is_empty() { a.say(text) }
+}
+
+/// Adds a thought of the main agent, which an app doesn't take for its answer.
+priv fn Acp.think(mut a: Acp, text: str) needs { std.sys.Stdio } {
+    a.update("agent_thought_chunk", "\"messageId\":\"${a.next_id("thought")}\",\"content\":${text_part(text)}")
+}
+
 /// Adds text of the main agent.
 priv fn Acp.say(mut a: Acp, text: str) needs { std.sys.Stdio } {
     if a.message.is_empty() { a.message = a.next_id("message") }
-    a.update("agent_message_chunk", "\"messageId\":\"${a.message}\",\"content\":{\"type\":\"text\",\"text\":${quoted(text)}}")
+    a.update("agent_message_chunk", "\"messageId\":\"${a.message}\",\"content\":${text_part(text)}")
 }
 
 priv fn Acp.show(mut a: Acp, s: Swarm, note: Note) needs { std.sys.Stdio } {
     match note {
-        Note.Text { text } => a.say(text),
+        Note.Text { text } => {
+            if a.looks_again { a.held.push(text) } else { a.say(text) }
+        },
         Note.Call { at, tool, .. } => {
+            let aside = std.mem.replace<str>(mut a.held, "")
+            if !aside.trim().is_empty() { a.think(aside) }
             a.message = ""
             if tool is Tool.Todo { items } {
                 a.update("plan", "\"entries\":${todo_json(items)}")
@@ -618,7 +639,14 @@ priv fn Acp.show(mut a: Acp, s: Swarm, note: Note) needs { std.sys.Stdio } {
             }
             a.rows.retain { row => row.at != at }
         },
-        Note.Did { text } | Note.Trouble { text } => std.sys.Stdio.eprintln("liner-code: $text"),
+        Note.Did { text } | Note.Trouble { text } => {
+            std.sys.Stdio.eprintln("liner-code: $text")
+            if text != LOOKS_AGAIN && text != OTHER_TRIES { return }
+            a.looks_again = !s.agents[0].draft.trim().is_empty()
+            a.message = ""
+            // Otherwise it would seem to go on for no reason after its answer.
+            a.think(capital(text))
+        },
         Note.Own { .. } | Note.Agent { .. } => (),
     }
 }
@@ -626,7 +654,9 @@ priv fn Acp.show(mut a: Acp, s: Swarm, note: Note) needs { std.sys.Stdio } {
 /// The name of a server's tool, which an app can go by. A title is only for people.
 priv fn name_field(tool: Tool) -> str { if tool is Tool.Remote { tool: remote, .. } { "\"name\":${quoted(remote.spec.name)}," } else { "" } }
 
-priv fn text_content(text: str) -> str { "{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":${quoted(text)}}}" }
+priv fn text_part(text: str) -> str { "{\"type\":\"text\",\"text\":${quoted(text)}}" }
+
+priv fn text_content(text: str) -> str { "{\"type\":\"content\",\"content\":${text_part(text)}}" }
 
 priv fn place(folder: str, path: str) -> str { "\"locations\":[{\"path\":${quoted(within(folder, path))}}]" }
 
@@ -649,7 +679,9 @@ pub fn step_name(tool: Tool) -> (str, str, str) {
 /// What an agent does now, in the same words.
 priv fn doing(agent: Agent) -> str {
     let now = agent.activity.clone()
-    if now == "thinking" || now == "writing" || now == "retrying" || now == "needs your answer" || now.starts_with("shortening") { return capital(now) }
+    if now == "thinking" || now == "writing" || now == "retrying" || now == "needs your answer" { return capital(now) }
+    // Between its calls, such as "waits for Fix coupon limits" or "its check runs".
+    for start in ["shortening ", "waits for ", "its ", "looking at ", "getting ", "being "] { if now.starts_with(start) { return capital(now) } }
     let title = "Thinking"
     for step in agent.steps { if step.state == StepState.Running { title = step.title.clone() } }
     title
@@ -812,6 +844,9 @@ priv fn Acp.finish(mut a: Acp, s: Swarm) needs { std.sys.Stdio } {
     let lead = s.agents[0]
     if a.shortening && lead.state == State.Done { a.say("The conversation is shorter now.") }
     a.shortening = false
+    if !a.looks_again || !found_nothing(a.held) { a.say_held() }
+    a.held = ""
+    a.looks_again = false
     a.message = ""
     let id = std.mem.replace<str>(mut a.prompt, "")
     let reason = if a.cancelled { "cancelled" } else if lead.state != State.Failed { "end_turn" } else {

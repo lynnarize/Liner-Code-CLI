@@ -93,6 +93,7 @@ function open(...more) {
 			app.text += update.content.text;
 			app.messages.set(update.messageId, (app.messages.get(update.messageId) ?? "") + update.content.text);
 		}
+		if (update.sessionUpdate === "agent_thought_chunk") app.thoughts += update.content.text;
 		if (update.sessionUpdate.startsWith("tool_call")) {
 			const before = app.rows.get(update.toolCallId);
 			const step = /^1\. (.*)$/m.exec(update.status === "in_progress" ? text(update) : "")?.[1];
@@ -277,6 +278,17 @@ try {
 	expect(again.text.includes("RESUMED at"), "the conversation goes on in a new process");
 	expect(again.uses[0].cost.amount === 0 && again.uses.at(-1).cost.amount > 0, "and its cost is counted from there");
 	again.child.stdin.end();
+
+	// A second look comes after the answer. The app hears why it goes on, and its last words stay the answer.
+	const looks = open("--review", "self");
+	for (const [n, last] of [[1, "MADE 1"], [2, "Nothing to change in the first line, but MADE AGAIN"]]) {
+		const { sessionId } = await looks.ask("session/new", { cwd: work, mcpServers: [] });
+		looks.messages.clear();
+		looks.thoughts = "";
+		await looks.ask("session/prompt", prompt(sessionId, `maker ${n}`));
+		expect([...looks.messages.values()].at(-1) === last && looks.thoughts.startsWith("Looking at the change again before it ends"), `after a second look that found ${n === 1 ? "nothing" : "something"}, the last words are "${[...looks.messages.values()].at(-1)}"`);
+	}
+	looks.child.stdin.end();
 
 	// A bot, which has nothing but the tools of the app's own server.
 	const bot = open("--chat");

@@ -62,6 +62,10 @@ priv const CHANGE_TOLD: u64 = 24_000
 /// What both kinds of a second look say when all is well.
 priv const ALL_WELL: str = "Nothing to change"
 
+/// What the person hears as the main agent's change gets its second look.
+pub const LOOKS_AGAIN: str = "looking at the change again before it ends"
+pub const OTHER_TRIES: str = "another agent tries the change"
+
 /// Whether a second look found nothing. A longer text that only begins so can still say what is wrong.
 pub fn found_nothing(words: str) -> bool {
     let text = words.trim()
@@ -220,13 +224,13 @@ pub fn Swarm.review_change(mut s: Swarm, i: u64) needs { std.sys.Host } {
     // Once Git has compared the folder, `changes` has all.
     let more = !s.agents[i].before.commands.is_empty()
     if own {
-        if i == LEAD { s.tell(Note.Did { text: "looking at the change again before it ends" }) }
+        if i == LEAD { s.tell(Note.Did { text: LOOKS_AGAIN }) }
         let run = if s.agents[i].whole_unchecked { UNTRIED_TEAM } else if s.agents[i].unchecked { UNTRIED } else { "" }
         s.record(i, user_message(look_again(s.agents[i].said, changes, run, more)))
         s.ready.push_back(i)
         return
     }
-    if i == LEAD { s.tell(Note.Did { text: "another agent tries the change" }) }
+    if i == LEAD { s.tell(Note.Did { text: OTHER_TRIES }) }
     s.agents[i].activity = "its change is reviewed"
     let task = review_task(s.agents[i].said, changes)
     let other = s.add_reviewer(i, if i == LEAD { "review" } else { "review of ${s.agents[i].name}" })
