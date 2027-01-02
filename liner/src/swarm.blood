@@ -542,6 +542,7 @@ priv fn Swarm.setup_of(s: Swarm, i: u64) -> Setup {
     setup
 }
 
+/// Where the started agent with number `id` is.
 pub fn Swarm.index_of(s: Swarm, id: u64) -> Option<u64> {
     if id < s.first_id || id - s.first_id + 1 >= s.agents.len() { .None } else { .Some(id - s.first_id + 1) }
 }
@@ -1178,10 +1179,28 @@ priv fn Swarm.answer_door(mut s: Swarm, request: str) needs { std.sys.Host, tls.
     s.door.reply(list_text(if s.trial.on { s.trial.place() } else { s.folder.clone() }, agents))
 }
 
-/// What an agent said last, or `None` if there is no such agent.
-pub fn Swarm.outcome_of(s: Swarm, id: u64) -> Option<str> {
-    let .Some(i) = s.index_of(id) else { return .None }
-    .Some(if s.agents[i].is_settled() { s.agents[i].outcome.clone() } else { "It is still working (${s.agents[i].activity})." })
+/// What a person knows a started agent by: its job. Its number comes along where another has the same.
+pub fn Swarm.title(s: Swarm, i: u64) -> str {
+    let agent = s.agents[i]
+    let name = one_line(agent.name)
+    if name.is_empty() { return "agent ${agent.id}" }
+    for j in 1..s.agents.len() { if j != i && s.agents[j].name == agent.name { return "$name (${agent.id})" } }
+    name
+}
+
+/// The places of the started agents that `wanted` can mean: the one with that number or that name, or else those with it
+/// in their name.
+pub fn Swarm.agents_named(s: Swarm, wanted: str) -> Vec<u64> {
+    let number: Option<u64> = try std.num.parse_u64(wanted)
+    if number is .Some(id) { if s.index_of(id) is .Some(i) { return [i] } }
+    let low = std.text.ascii_lower_str(wanted.trim())
+    let out: Vec<u64> = []
+    for i in 1..s.agents.len() {
+        let name = std.text.ascii_lower_str(s.title(i))
+        if name == low { return [i] }
+        if name.contains(low) { out.push(i) }
+    }
+    out
 }
 
 /// Adds what the person said meanwhile to the main agent's conversation.

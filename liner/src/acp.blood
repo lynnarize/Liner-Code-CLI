@@ -182,6 +182,7 @@ priv fn Acp.on_line(mut a: Acp, mut s: Swarm, line: str) needs { std.sys.Host, t
             "session/set_config_option" => a.set_option(mut s, params)?,
             "_liner-code/stop_agent" => a.stop_one(mut s, params)?,
             "_liner-code/steer" => a.steer(mut s, params)?,
+            "_liner-code/agent_chat" => a.agent_chat(s, params)?,
             _ => {
                 // A notification gets no answer.
                 if id.is_empty() { return }
@@ -196,7 +197,7 @@ priv fn Acp.on_line(mut a: Acp, mut s: Swarm, line: str) needs { std.sys.Host, t
     }
 }
 
-priv const HELLO: str = r#"{"protocolVersion":1,"agentInfo":{"name":"liner-code","title":"Liner Code Cli","version":"VERSION"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}},"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":false,"sse":false},"_meta":{"liner-code":{"pipe":1,"steer":1}}},"authMethods":[]}"#
+priv const HELLO: str = r#"{"protocolVersion":1,"agentInfo":{"name":"liner-code","title":"Liner Code Cli","version":"VERSION"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}},"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":false,"sse":false},"_meta":{"liner-code":{"pipe":1,"steer":1,"agentChat":1}}},"authMethods":[]}"#
 
 /// By this the app knows that it started a process that only talks.
 priv const CHAT_MARK: str = r#""pipe":1,"chat":1"#
@@ -379,6 +380,31 @@ priv fn Acp.stop_one(mut a: Acp, mut s: Swarm, params: std.json.Cursor) -> str n
     for i in 1..s.agents.len() { if s.agents[i].id == id && !s.agents[i].is_settled() { works = true } }
     if works { let _ = s.stop_agent(id) }
     "{\"stopped\":$works}"
+}
+
+/// What one started agent was told and said, from `from` on, which is 0 at first and then the `next` of the last answer. It
+/// also reads a session that is not open here, so that an app can show an agent of a conversation that ended long ago.
+priv fn Acp.agent_chat(a: Acp, s: Swarm, params: std.json.Cursor) -> str needs { std.sys.Env, std.sys.Fs } fails { Refusal, std.json.Bad } {
+    // A bot's chat has no agents, and must not read what others said.
+    if s.talks_only { fail Refusal { code: -32601, why: "a chat has no agents" } }
+    let wanted = params.field("sessionId")?.as_str()?
+    let id = params.field("agent")?.as_u64()?
+    if id == 0 { fail cant("agent 0 is the main agent") }
+    let from = params.u64_or("from", 0)?
+    let open = !a.session.is_empty() && wanted == a.session
+    let path = if open { s.session.path.clone() } else { session_file(wanted) catch { SessionError { why } => fail Refusal { code: -32002, why } } }
+    let heard = read_told(path, id, from) catch { _ => fail Refusal { code: -32002, why: "the file of session $wanted can't be read" } }
+    let now = ""
+    if open && !heard.more {
+        for i in 1..s.agents.len() {
+            let agent = s.agents[i]
+            if agent.id != id || agent.is_settled() { continue }
+            now = ",\"working\":true"
+            // What it writes now is saved once it is whole.
+            if agent.activity == "writing" && !agent.reply.text.trim().is_empty() { now.push(",\"writing\":${quoted(agent.reply.text)}") }
+        }
+    }
+    "{\"parts\":${told_json(heard.told)},\"next\":${heard.next},\"more\":${heard.more}$now}"
 }
 
 priv fn Acp.on_prompt(mut a: Acp, id: str, params: std.json.Cursor) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Refusal, std.json.Bad } {
@@ -699,7 +725,7 @@ pub fn row_text(agent: Agent, step: str) -> str {
 
 /// What an app that knows Liner gets with an agent's row. `steps` are only those that it has not heard of.
 pub fn agent_meta(agent: Agent, steps: Vec<Step>, over: bool) -> str {
-    let out = "\"_meta\":{\"liner-code\":{\"agent\":{\"id\":${agent.id},\"state\":\"${if over { state_name(agent.state) } else { "working" }}\""
+    let out = "\"_meta\":{\"liner-code\":{\"agent\":{\"id\":${agent.id},\"title\":${quoted(one_line(agent.name))},\"state\":\"${if over { state_name(agent.state) } else { "working" }}\""
     if !over && !agent.is_settled() { out.push(",\"now\":${quoted(doing(agent))}") }
     if agent.called > 0 { out.push(",\"tools\":${agent.called}") }
     if agent.tokens > 0 { out.push(",\"tokens\":${agent.tokens}") }

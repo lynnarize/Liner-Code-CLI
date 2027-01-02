@@ -1,0 +1,121 @@
+namespace liner
+
+const LINES: str = r#"{"type":"session","version":1,"id":"x","provider":"anthropic","model":"m","effort":"low","system":"s","tools":[]}
+{"type":"message","agent":0,"message":{"role":"user","content":"the person's own words"}}
+{"type":"agent","agent":1,"name":"Login tests"}
+{"type":"message","agent":1,"message":{"role":"user","content":"test the login"}}
+{"type":"message","agent":11,"message":{"role":"user","content":"another task"}}
+{"type":"message","agent":1,"message":{"role":"assistant","content":[{"type":"text","text":"I look first."},{"type":"tool_use","id":"a","name":"bash","input":{"command":"npm test"}},{"type":"tool_use","id":"b","name":"edit","input":{"path":"a.ts","edits":[{"oldText":"x","newText":"y"}]}}]}}
+{"type":"something new","agent":1}
+{"type":"message","agent":1,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","is_error":true,"content":"2 failed"},{"type":"tool_result","tool_use_id":"b","content":"ok"}]}}
+{"type":"compacted","agent":1,"notes":"n"}
+"#
+
+priv fn temp_file() -> str needs { std.sys.Host } { joined(std.sys.temp_dir(), "liner-watch-${(std.Uuid.v7() ?? std.Uuid.nil()).text()}.jsonl") }
+
+/// What a chat shows, a line for each.
+priv fn on_screen(t: Transcript) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in t.visible(99) { if !line.text.is_empty() { out.push(line.text.clone()) } }
+    out
+}
+
+test "only what one agent was told and said is read, in the order it happened" {
+    provide { std.sys.Host, std.os.Libc } {
+        let path = temp_file()
+        defer { let _ = try std.sys.Fs.remove(path) }
+        save(path, LINES)?
+        let read = read_told(path, 1, 0)?
+        assert read.next == LINES.len() && !read.more && read.told.len() == 4
+        let json = told_json(read.told)
+        assert json == r#"[{"user":"test the login"},{"text":"I look first."},{"call":"a","title":"Run npm test","kind":"execute","command":"npm test"},{"call":"b","title":"Edit a.ts","kind":"edit","path":"a.ts","change":"-x\n+y"},{"result":"a","text":"2 failed","failed":true},{"result":"b","text":"ok"},{"note":"The conversation was shortened here. The agent went on with its notes."}]"#
+        // Nothing comes twice, and what is half written waits until it is whole.
+        let more = "{\"type\":\"message\",\"agent\":1,\"message\":${user_message("go on")}}"
+        save(path, "$LINES${more[0..40]}")?
+        let half = read_told(path, 1, read.next)?
+        assert half.told.is_empty() && half.next == read.next
+        save(path, "$LINES$more\n")?
+        assert told_json(read_told(path, 1, read.next)?.told) == r#"[{"user":"go on"}]"#
+        assert read_told(path, 2, 0)?.told.is_empty() && told_json(read_told(path, 11, 0)?.told) == r#"[{"user":"another task"}]"#
+    }
+}
+
+test "a long conversation comes in parts, and a line longer than a read comes whole" {
+    provide { std.sys.Host, std.os.Libc } {
+        let path = temp_file()
+        defer { let _ = try std.sys.Fs.remove(path) }
+        let text = ""
+        for size in [10u64, 900_000, 20, 300_000, 200_000, 30] { text.push("{\"type\":\"message\",\"agent\":1,\"message\":${user_message("é".repeat(size))}}\n") }
+        save(path, text)?
+        let sizes: Vec<u64> = []
+        let from: u64 = 0
+        let reads: u64 = 0
+        loop {
+            let read = read_told(path, 1, from)?
+            reads += 1
+            for told in read.told { if told is Told.Message { json } { for part in parts_in(json)? { if part is Part.User { text } { sizes.push(text.len() / 2) } } } }
+            from = read.next
+            if !read.more { break }
+        }
+        assert sizes == [10, 900_000, 20, 300_000, 200_000, 30] && reads == 4
+    }
+}
+
+test "an output or a change that another app gets has an end" {
+    let long = Told.Message { json: results_message([ToolCall { id: "a", name: "bash", input: "{}" }], [ToolResult { text: "${"x".repeat(30_000)}end" }]) }
+    let json = told_json([long])
+    assert json.len() < 20_100 && json.contains("end\",\"cut\":true}")
+}
+
+test "the chat of an agent shows a reply as it is written, and only once when it is whole" {
+    provide { std.sys.Host, std.os.Libc } {
+        let path = temp_file()
+        defer { let _ = try std.sys.Fs.remove(path) }
+        save(path, LINES)?
+        let session = Session { id: "x", path: path.clone() }
+        let agent = Agent { id: 1, name: "Login tests", activity: "writing" }
+        agent.reply.text = "Now I fix"
+        let w = Watch { agent: 1, session: "x" }
+        w.follow(session, agent)
+        let shown = on_screen(w.transcript)
+        assert shown[0] == "test the login" && shown[1] == "I look first." && shown[2] == "Run npm test" && shown[3] == "2 failed"
+        assert shown[shown.len() - 1] == "Now I fix" && shown.len() == 9
+        agent.reply.text.push(" it.")
+        w.follow(session, agent)
+        assert on_screen(w.transcript)[8] == "Now I fix it."
+        let whole = "{\"type\":\"message\",\"agent\":1,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Now I fix it.\"}]}}"
+        save(path, "$LINES$whole\n")?
+        session.written += whole.len() + 1
+        agent.activity = "thinking"
+        w.follow(session, agent)
+        assert on_screen(w.transcript).len() == 9 && on_screen(w.transcript)[8] == "Now I fix it."
+        // The next reply begins an entry of its own.
+        agent.activity = "writing"
+        agent.reply.text = "Done"
+        w.follow(session, agent)
+        assert on_screen(w.transcript).len() == 10 && on_screen(w.transcript)[9] == "Done"
+    }
+}
+
+test "a call in the chat of an agent runs until its result comes, or its agent ends" {
+    provide { std.sys.Host, std.os.Libc } {
+        let path = temp_file()
+        defer { let _ = try std.sys.Fs.remove(path) }
+        let calls = LINES.find("{\"type\":\"something new")?
+        save(path, LINES[0..calls])?
+        let session = Session { id: "x", path: path.clone() }
+        let agent = Agent { id: 1, name: "Login tests", activity: "bash: npm test" }
+        let w = Watch { agent: 1, session: "x" }
+        w.follow(session, agent)
+        assert on_screen(w.transcript)[2] == "Running npm test" && on_screen(w.transcript)[3] == "Changing a.ts"
+        let stopped = agent.clone()
+        stopped.settle(State.Stopped, "why")
+        let other = Watch { agent: 1, session: "x" }
+        other.follow(session, stopped)
+        assert on_screen(other.transcript)[2] == "Run npm test" && on_screen(other.transcript)[3] == "Change a.ts"
+        save(path, LINES)?
+        session.written += 1
+        w.follow(session, agent)
+        assert on_screen(w.transcript)[4] == "Changed a.ts"
+    }
+}

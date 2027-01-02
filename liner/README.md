@@ -8,7 +8,7 @@ This is the full guide. The [main README](../README.md) is the short introductio
 
 ## Build and test
 
-Needs Blood 0.0.29 and Clang 16 or newer.
+Needs Blood 0.0.30 and Clang 16 or newer. Computers with an ARM processor need Clang 18, or Apple Clang 17 (Xcode 16.3), or newer.
 
 ```sh
 blood test
@@ -42,7 +42,8 @@ In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up 
 | `/model`, `/agent-model`, `/effort` | choose the main agent's model, the one of the agents it starts, and how hard they think |
 | `/fusion`, `/fusion off` | let a fast model do the work while the main one leads it ([Fusion](#fusion)) |
 | `/provider`, `/login`, `/logout` | choose a service, and save or forget its key |
-| `/show 3`, `/stop 3` | read what agent 3 said, or stop it |
+| `/show`, `/show login` | open the chat of an agent that the main one started ([The agents' own chats](#the-agents-own-chats)) |
+| `/stop`, `/stop login` | stop everything, or only the agent with that in its name |
 | `/mcp` | show, add and switch the servers that give agents more tools |
 | `/ask off`, `/ask on` | stop or start the questions before commands |
 | `/plan`, `/plan off`, or Shift+Tab | turn [plan mode](#plan-mode) on or off; `/plan add a login page` also sends the message |
@@ -56,6 +57,12 @@ In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up 
 The box where you type says who is at work: its edge is red when it is your turn, grey while agents work, yellow when one needs your answer, and blue in plan mode. Its lower edge names the model. While the main agent works, a heartbeat runs beside what it does and for how long. From six agents on, a map has a cell for each: red works, yellow needs your answer, green is done. What moves is drawn ten times a second, and only while something runs, so an idle chat uses no CPU.
 
 For longer work the main agent keeps a to-do list, which the chat shows above that box. Another app gets it as the `plan` of the Agent Client Protocol.
+
+### The agents' own chats
+
+Each agent is listed by its job, such as "Login tests". `/show` offers them all, and `/show login` opens the one with that in its name. Its chat has everything: what it was asked, what it wrote, and every command and change with its output, also while it works. Left and Right go to the next agent, `/stop` stops the one you are reading, and Esc goes back. A message that you send goes to the main agent.
+
+A chat is read from the conversation's file only when you open it, so agents that nobody looks at cost nothing more.
 
 ### Plan mode
 
@@ -322,7 +329,8 @@ If the proxy opens HTTPS, give its certificate with `--ca-file`, or in `SSL_CERT
 - The app is asked about every command, every change of a file, and reading outside the project or in an `.env` file. It gets one question at a time about each program, so one answer that the app remembers can cover many agents.
 - Each started agent is one call named `delegate_task: <name>` for as long as it works. The Liner Code app shows it as an agent, and says about once a second what it does now.
 - The Liner Code app has a tool `subagent` that starts a whole process for each agent. Liner Code Cli leaves that one out and runs its own light agents under the same name, so nothing in the app has to change. An agent that was started only to read can't use `write` or `edit`, but a command that you allow can still change files.
-- The call of a started agent also carries `_meta["liner-code"].agent`: its number, what it does now, how many tools it called, its tokens, and the steps that are new or changed since the last update. An app can put those together into a list.
+- The call of a started agent also carries `_meta["liner-code"].agent`: its number, what it does now, how many tools it called, its tokens, and the steps that are new or changed since the last update. An app can put those together into a list. Its `title` is the agent's job, word for word.
+- To show an agent's whole conversation, an app sends `_liner-code/agent_chat` with the `sessionId`, the number as `agent`, and `from`, which is 0 at first. The answer has `parts` in the order they happened: `user`, `text` and `note` are words, a `call` has its `title`, `kind` and `id` with the `command`, `path` or `change`, and a `result` names that id and has its `text`. Outputs and changes are cut at 20 KB, which `cut` says. `next` is the `from` for what comes after, and `more` says that there is more right away. While the agent works, `working` is true and `writing` has the reply so far. This also works for a conversation that is not open, so an app can show an agent of last week. `initialize` says so with `_meta["liner-code"].agentChat`.
 - To stop one agent and not the whole turn, an app sends `_liner-code/stop_agent` with the `sessionId` and the number as `agent`, and hears `{"stopped": true}`, or `false` if that agent had already ended. In a terminal, `liner-code agents stop` does the same.
 - To give the main agent a message while it works, an app sends `_liner-code/steer` with the `sessionId` and a `prompt`, as in `session/prompt`. It goes along with the next request, and the app hears `{"steered": true}`, or `false` if the turn had just ended, so that it can send the message as the next prompt. `initialize` says that this works with `_meta["liner-code"].steer`. When a stop keeps the main agent from reading some of them, the answer to the prompt says how many in `_meta["liner-code"].unread`.
 - `usage_update` carries what the conversation has cost since it was opened, in `cost`, after every reply of every agent. Prices are estimates, and a model that Liner Code Cli knows no price for is left out. Add one to `prices` in `settings.json`.

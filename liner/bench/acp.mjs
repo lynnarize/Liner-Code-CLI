@@ -147,6 +147,26 @@ try {
 	const whole = ({ list, tools }) => list.size === tools && [...list.keys()].every((n) => n >= 1 && n <= tools) && [...list.values()].every((told) => told.length <= 2 && ["done", "failed"].includes(told.at(-1).status));
 	const shape = ({ title, at, kind, path }) => /^(Read|Edit|Write|Run|Search for|Find) \S/.test(title) && Math.abs(Date.now() - at) < 600000 && Boolean(path) === ["read", "edit"].includes(kind);
 	expect(listed.length === rows.length && listed.every((agent) => agent.state !== "working" && agent.report && !agent.now && whole(agent)), `each row has every step of its agent, told at most twice (${listed.reduce((sum, { list }) => sum + list.size, 0)} steps)`);
+	expect(listed.every(({ title }) => title === "runaway" || /^agent \d+$/.test(title)), "a row is titled with the agent's job");
+	// The whole chat of one agent, asked for only now.
+	const chatOf = async (from, sessionId, agent) => {
+		const parts = [];
+		for (let next = 0; ; ) {
+			const answer = await from.ask("_liner-code/agent_chat", { sessionId, agent, from: next });
+			if (answer.error) return answer;
+			parts.push(...answer.parts);
+			next = answer.next;
+			if (!answer.more) return { ...answer, parts };
+		}
+	};
+	const second = listed.find(({ title }) => title === "agent 2");
+	const asked = performance.now();
+	const talk = await chatOf(app, next.sessionId, second.id);
+	const took = performance.now() - asked;
+	const ran = talk.parts.filter(({ call }) => call);
+	expect(talk.parts[0].user.endsWith("agent 2: do the work") && talk.parts.at(-1).text === "DONE-2" && !talk.working, `an agent's whole chat comes when the app asks (${talk.parts.length} parts in ${Math.round(took)} ms)`);
+	expect(ran.length === second.tools && ran.every(({ call }) => talk.parts.some(({ result }) => result === call)) && talk.parts.some(({ failed, text }) => failed && text.includes("[exit code 3]")), "with every call and what came back");
+	expect((await app.ask("_liner-code/agent_chat", { sessionId: next.sessionId, agent: 0 })).error && (await app.ask("_liner-code/agent_chat", { sessionId: "../x", agent: 1 })).error, "but not the main agent's, or that of no conversation");
 	expect(listed.every(({ list }) => [...list.values()].flat().every(shape)), "steps start with a verb the app knows");
 	expect(listed.every(({ times }) => times.slice(1, -2).every((at, i) => at - times[i] >= 950)), "a row changes at most once a second while its agent works");
 	expect(app.asked.length >= agents * 5 && !app.clash, `every command and change is asked about, one at a time (${app.asked.length})`);
@@ -208,6 +228,8 @@ try {
 	const cutting = app.ask("session/prompt", prompt(fourth.sessionId, "delegate 2"));
 	const sleeper = await sleeping();
 	const stop = (sessionId, agent) => app.ask("_liner-code/stop_agent", { sessionId, agent });
+	const live = await chatOf(app, fourth.sessionId, sleeper.id);
+	expect(live.working && live.parts.at(-1).command === "sleep 47", "the chat of an agent at work ends with what it does now");
 	expect((await stop(fourth.sessionId, 999)).stopped === false && (await stop(fourth.sessionId, 0)).stopped === false && (await stop("other", sleeper.id)).error, "only an agent of this conversation can be stopped");
 	// A message for the main agent while it waits for its agents.
 	const steer = (sessionId, text) => app.ask("_liner-code/steer", prompt(sessionId, text));
@@ -238,6 +260,8 @@ try {
 	app.child.stdin.end();
 	expect((await over) === 0, "it exits when standard input closes");
 	const again = open();
+	const old = await chatOf(again, next.sessionId, second.id);
+	expect(JSON.stringify(old.parts) === JSON.stringify(talk.parts), "an agent's chat can be read in a new process, before any conversation is open");
 	await again.ask("session/resume", { sessionId: more.sessionId, cwd: work, mcpServers });
 	await again.ask("session/prompt", prompt(more.sessionId, "continue"));
 	expect(again.text.includes("RESUMED at"), "the conversation goes on in a new process");
@@ -252,6 +276,7 @@ try {
 	expect((await bot.ask("session/new", { cwd: work, mcpServers })).error, "a chat without a system prompt is refused");
 	const chat = await bot.ask("session/new", { ...told("Bot 1"), mcpServers: overPipe });
 	const names = (await bot.ask("_liner-code/tools", { sessionId: chat.sessionId })).tools.join();
+	expect((await bot.ask("_liner-code/agent_chat", { sessionId: next.sessionId, agent: second.id })).error, "a chat can't read what an agent said");
 	expect(names === "liner_echo", `a chat has only the app's own tools (${names})`);
 	await bot.ask("session/prompt", prompt(chat.sessionId, "chatter 1"));
 	expect(bot.text.includes("CHATTED") && !existsSync(join(work, "chatted.txt")) && bot.asked.length === 0 && [...bot.rows.values()].map((row) => row.name).join() === "liner_echo", "a tool that a chat was not given does nothing, and the app sees no call");
