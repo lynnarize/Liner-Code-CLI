@@ -38,6 +38,9 @@ pub const MOVED: str = "The working folder is now"
 /// Asks an agent whose conversation has grown too long for the notes it will go on with.
 pub const NOTES_PLEASE: str = "This conversation is getting too long. It will now be replaced by your notes and the messages you were given, and you will go on from those alone. Write the notes, in this order: what you have done, with the files you changed; what you found out that you still need, such as paths, commands, names and exact error messages; decisions and the reasons for them; agents you started, with their ids and what each is for; what is left, and the very next step. Be exact and leave out what no longer matters. Reply with only the notes and call no tools."
 
+/// What came of a call that was running when Liner died.
+pub const CUT_OFF: str = "Liner was stopped before this finished. It may be done in part, and a command may still run, so look before you do it again"
+
 /// What an agent hears when its reply reached the output limit.
 pub const CUT_SHORT: str = "[Liner: your reply reached the output limit and was cut there. Go on exactly where it stops, without saying it again. A tool call that was cut did not run: make it again in smaller parts, such as a long file in several edits.]"
 

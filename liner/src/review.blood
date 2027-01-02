@@ -97,6 +97,9 @@ pub fn review_task(said: Vec<str>, changes: Vec<str>) -> str {
     "Review a change that another agent has just made in this folder. This is what it was asked to do:\n\n<task>\n${asked_text(said)}\n</task>\n\nThis is what it changed (+ added, - removed):$shown\n\nFind out whether the change does all that the task asks, by trying it. Read the changed files as they are now, what uses them, and the project's rules that they touch. Then try every single thing that the task asks for with short scripts, and what may break it: zero, nothing or something missing, the same thing twice, a failure halfway that leaves something half done, another order, and what worked before. Run the project's tests too. You can't change files of the project, and your scripts must not either: run them without a file, or keep them in the temporary folder.\n\nReport only what you have seen go wrong, what the task asks for and is not there, and code that does nothing for the task. For each: the file, what you did, what came and what should come, and by which words of the task or rule of the project. Leave out matters of taste and ideas for more. If there is nothing to report, reply with only: $ALL_WELL."
 }
 
+/// Whether a message is one of these two, which an agent gets once for a change.
+pub fn is_second_look(text: str) -> bool { text.starts_with("[Liner: before you end, look at your change") || text.starts_with("[Liner: another agent has tried your change") }
+
 /// What the agent hears of the review.
 pub fn review_message(report: str) -> str {
     "[Liner: another agent has tried your change, and reports what follows. It can be wrong, so check each point against the task and the code. Repair what is true, with the smallest change, and run what shows that it works now. Then give your whole final answer again. If no point is true, reply with only: $ALL_WELL.]\n\n$report"

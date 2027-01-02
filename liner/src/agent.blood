@@ -95,6 +95,8 @@ pub struct Agent {
     /// Why it failed, in one word: the model's stop reason, `max_turns`, or empty for anything else.
     pub cause: str = "",
     priv results: Vec<Option<ToolResult>> = [],
+    /// Which of them the session file has already.
+    priv filed: Vec<bool> = [],
     /// The files that it has read and written, as they were then.
     pub seen: Seen = Seen {},
     /// How many tools it has called.
@@ -221,8 +223,10 @@ pub fn Agent.ending(a: Agent) -> Ending {
 
 pub fn Agent.expect_results(mut a: Agent) {
     a.results.clear()
+    a.filed.clear()
     for call in a.reply.calls {
         a.results.push(.None)
+        a.filed.push(false)
         if !a.used.contains(call.name) { a.used.push(call.name.clone()) }
     }
 }
@@ -276,9 +280,38 @@ pub fn Agent.take_results(mut a: Agent) -> Option<str> {
     .Some(results_message(a.reply.calls, ready))
 }
 
+/// The results that came since this was last asked, each as an answer of its own, with the place of its call.
+pub fn Agent.take_unfiled(mut a: Agent) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for at in 0..a.results.len() {
+        if a.filed[at] { continue }
+        let .Some(result) = a.results[at] else { continue }
+        a.filed[at] = true
+        out.push((at, results_message([a.reply.calls[at].clone()], [result.clone()])))
+    }
+    out
+}
+
+/// Takes up the calls of a saved reply again, with the results that are known.
+pub fn Agent.recall_calls(mut a: Agent, calls: Vec<ToolCall>, known: Vec<(u64, ToolResult)>) {
+    a.reply.calls = calls.clone()
+    a.expect_results()
+    for (at, result) in known {
+        if at >= a.results.len() { continue }
+        a.results[at] = .Some(result.clone())
+        a.filed[at] = true
+    }
+}
+
+/// Whether the call at `at` still waits for its result.
+pub fn Agent.lacks_result(a: Agent, at: u64) -> bool { at < a.results.len() && a.results[at].is_none() }
+
 /// Answers the calls that have no result yet with `why`.
-pub fn Agent.give_up_results(mut a: Agent, why: str) {
-    for i in 0..a.results.len() { if a.results[i].is_none() { a.results[i] = .Some(failed(why)) } }
+pub fn Agent.give_up_results(mut a: Agent, why: str) { a.give_up_results_but([], why) }
+
+/// The same for all but the calls at `kept`.
+pub fn Agent.give_up_results_but(mut a: Agent, kept: Vec<u64>, why: str) {
+    for i in 0..a.results.len() { if a.results[i].is_none() && !kept.contains(i) { a.results[i] = .Some(failed(why)) } }
 }
 
 /// Ends the agent's work. Its conversation stays, so it can go on later.

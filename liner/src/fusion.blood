@@ -211,6 +211,9 @@ pub fn Swarm.brief(mut s: Swarm, i: u64, task: Task) -> str {
     out
 }
 
+/// Remembers the check of an agent that goes on after a crash.
+pub fn Swarm.brief_again(mut s: Swarm, i: u64, check: str) { if s.fusion.on { s.fusion.briefs.insert(i, Brief { check: check.clone() }) } }
+
 // What changed in the folder. Agents change files with commands too, so Git compares the folder before and after. It keeps
 // what it needs for that outside the repository, and changes nothing in there.
 

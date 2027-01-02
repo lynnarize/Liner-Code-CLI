@@ -100,6 +100,19 @@ The conversation that you came from stays as it is. `/tree` shows all copies, wh
 
 Both change only the conversation. Files stay as they are, and `/undo` in a copy can still take back what agents wrote before it.
 
+### When the terminal or Liner dies
+
+All agents share one process, so they stop together. Each one's conversation is saved after every step, and that is enough to go on with all of them:
+
+- **If Liner itself crashes,** the chat starts again by itself and goes on. It does so up to 3 times in a row when each crash comes within 30 seconds, and then says how to go on. This doesn't work on Windows, where you start it again yourself.
+- **If the terminal closes, the connection drops or the computer restarts,** the work pauses. `liner-code -c` in the same folder goes on with it, and so do `--resume`, `/resume` and, in another app, the next message in that conversation.
+
+The main agent and every agent that it started go on from their last finished step, under the same numbers, and the main agent still waits for the same ones. Nothing that was finished is done again. A command or a reply that was cut off in the middle has no result: the agent is told so, and looks at what the command left before it runs it again. A `review` that was cut off begins again.
+
+Esc, Ctrl-C and `/quit` stop the work for good, and the next start doesn't go on with it by itself. While one Liner works on a conversation, a second one doesn't open it, so no agent works twice. Conversations from version 0.9.1 and before go on with the main agent only.
+
+To have agents work on while no terminal is open, use [`liner-code work`](#work-on-its-own).
+
 ### From a second terminal
 
 While agents work, in the chat, with `--prompt` or in another app, these commands reach them from the same folder:
@@ -386,7 +399,7 @@ What it does not cover: servers with tools, web pages that you allow, commands t
 - **The same call again and again is stopped.** After 3 with the same answer the agent gets a hint, and after 10 it ends.
 - **Agents try their changes, with the real thing.** With the result of its first change an agent hears once to try it with the project's own parts. In three tests, 23 to 25 of 100 real agents tried their change against stand-ins that they wrote for those parts, which hid what they had guessed wrong. In a test with that line, 8 did. An agent that changed code and ran nothing since is asked once to check its work before it ends, which costs one more request.
 - **A second look, if you want it.** `--review self` has an agent go through the task again before it ends. With `--review agent`, another agent with a conversation of its own tries the change and reports, and the first one repairs it once. The reviewer can run commands but not change files with Liner's tools, and uses the main agent's model. `"review": "agent"` in `settings.json` turns it on for good. Both are off unless you ask for them, and nobody knows yet whether they help. In a Git repository they also see what agents change with commands, since Git compares the folder before and after, without writing to your repository. Where several agents share a folder, a file counts as an agent's own if its commands or edits name it. Elsewhere, and in a repository with filters such as Git LFS, they see only what agents change with Liner's own tools. `liner-code work` and the agents of Fusion have checks of their own instead.
-- **Sessions are saved as they happen,** one JSON object per line, in `~/.liner-code-cli/sessions/`. Continuing a session continues the main agent only.
+- **Sessions are saved as they happen,** one JSON object per line, in `~/.liner-code-cli/sessions/`. They also say which agents are at work, so that [nothing is lost when Liner dies](#when-the-terminal-or-liner-dies).
 
 | File | Contents |
 |---|---|
@@ -419,6 +432,8 @@ What it does not cover: servers with tools, web pages that you allow, commands t
 | `src/todo.blood` | The main agent's to-do list |
 | `src/commands.blood` | The command queue behind `bash` |
 | `src/session.blood` | Session files |
+| `src/crash.blood` | Going on with every agent that a crash cut off |
+| `src/keeper.blood` | Starting the chat again when it crashes |
 | `src/pictures.blood` | Images: keeping them, and putting them in a request |
 | `src/fork.blood` | Copies of a conversation, and their tree |
 | `src/prompts.blood` | What agents are told |
@@ -452,6 +467,8 @@ A model that writes 400 tokens per turn, 2 ms apart, takes 19% of one core with 
 `node bench/plan.mjs` uses undo, plan mode and the to-do list in tmux, and checks the files after each step and what the model hears.
 
 `node bench/break.mjs` tries to break it in 50 ways at once: commands and files that never end, a server left in the background, a full disk, a folder that vanishes, a model that stalls, answers one agent far later than the others, refuses, sends nonsense, repeats itself or goes away, conversations and replies that are too long, and Liner being killed. The other work must go on, memory must stay low, and a stopped Liner must leave no command running. Only `kill -9` can leave some.
+
+`node bench/crash.mjs 100` kills Liner twice while 100 agents work, and checks that each one goes on where it was: all 100 finish, and only a change that the kill cut off in the middle is asked for twice. It does the same in the chat, as another app would, with Fusion and with a review. A start that goes on with 100 agents peaked at 13 MB. The process that watches over the chat takes 1 to 2 MB more.
 
 `node bench/images.mjs` pastes, drops and names images in the chat, goes through copies of a conversation, and sends images as another app would. A chat that was sent 9 images of 2.6 MB each peaked at 18 MB.
 

@@ -420,7 +420,7 @@ priv fn Acp.on_prompt(mut a: Acp, id: str, params: std.json.Cursor) needs { std.
 
 /// Gives the main agent a message while it works, which goes along with its next request, and says whether it was taken.
 /// One that comes as the turn ends isn't, so the app can send it as the next prompt.
-priv fn Acp.steer(mut a: Acp, mut s: Swarm, params: std.json.Cursor) -> str needs { std.sys.Host, std.os.Libc } fails { Refusal, std.json.Bad } {
+priv fn Acp.steer(mut a: Acp, mut s: Swarm, params: std.json.Cursor) -> str needs { std.sys.Host, tls.Tls, std.os.Libc } fails { Refusal, std.json.Bad } {
     a.check_session(params)?
     let (text, pictures) = words_in(params)?
     let takes = !a.prompt.is_empty() && a.text.is_none() && !a.shortening && s.is_busy() && fits(s.endpoint.provider, pictures)
@@ -462,7 +462,7 @@ priv fn picture_of(block: std.json.Cursor, number: u64) -> Picture needs { std.s
 }
 
 /// Gives the prompt to the main agent.
-priv fn Acp.begin(mut a: Acp, mut s: Swarm) needs { std.sys.Host, http.HostLookup, std.os.Libc } {
+priv fn Acp.begin(mut a: Acp, mut s: Swarm) needs { std.sys.Host, http.HostLookup, tls.Tls, std.os.Libc } {
     let text = std.mem.replace<Option<str>>(mut a.text, .None) ?? ""
     let pictures = std.mem.replace<Vec<Picture>>(mut a.pictures, [])
     a.before = s.usage
@@ -483,6 +483,7 @@ priv fn Acp.begin(mut a: Acp, mut s: Swarm) needs { std.sys.Host, http.HostLooku
         if !trouble.is_empty() { trouble = "Fusion can't use its second service: $trouble" }
     }
     if trouble.is_empty() && !fits(provider, pictures) { trouble = "These images are too many or too large for one message to ${capital(provider.name)}." }
+    if trouble.is_empty() && !s.take_hold() { trouble = AT_WORK_ELSEWHERE }
     if !trouble.is_empty() {
         a.refuse(std.mem.replace<str>(mut a.prompt, ""), -32603, trouble)
         return

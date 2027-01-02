@@ -1,0 +1,91 @@
+/// Starting again after a crash, in a terminal that is still open. The Liner that the person starts only keeps watch: it
+/// starts the one that they see, and sleeps. When that one dies, it starts another, which goes on where the session ends.
+namespace liner
+
+/// How long a Liner has to live for its crash to count as a new one, and how many may follow each other faster.
+priv const LIVED_NS: u64 = 30_000_000_000
+priv const MOST_QUICK: u64 = 3
+/// How soon a signal is passed on.
+priv const WATCH_NS: u64 = 1_000_000_000
+
+/// How a program of Blood ends that finds a mistake in itself.
+priv const PANICKED: u8 = 101
+
+/// What the Liner that the person sees is started with, before it has a conversation to go on with.
+pub const KEPT_NEW: str = "new"
+
+/// Where a Liner says which conversation its keeper should go on with.
+priv fn note_path(pid: u64) -> str needs { std.sys.Env } { joined(joined(home_folder(), "run"), "$pid.kept") }
+
+pub fn Swarm.tell_keeper(mut s: Swarm) needs { std.sys.Host } {
+    if s.is_kept && s.told_keeper != s.session.id && (try std.sys.write_text(note_path(std.sys.Process.pid().to_u64()), s.session.id)) is .Ok(_) { s.told_keeper = s.session.id.clone() }
+}
+
+/// Puts the terminal back to how a program expects it, after one that died could not.
+priv fn clean_terminal(mode: std.sys.TtyMode) needs { std.sys.Host, std.os.Libc } {
+    if (try std.os.open_bytes(std.bytes.of_str("/dev/tty").view_of(), std.os.O_RDWR, 0)) is .Ok(tty) {
+        let _ = try std.sys.Tty.restore(tty, mode)
+        std.sys.Fs.close_quiet(move tty)
+    }
+    // No more pasted text or keys in the long form, the usual screen, a cursor, and plain text.
+    let _ = try std.sys.Stdio.write_out("\x1b[?2004l\x1b[<9u\x1b[?1004l\x1b[?2026l\x1b[?1049l\x1b[?25h\x1b[0m\r")
+}
+
+/// Runs the chat in a program of its own and starts it again when it dies. Returns `None` when that can't be done, so that
+/// the chat runs here.
+pub fn keep_chat() -> Option<u8> needs { std.sys.Host, std.os.Libc } {
+    let me = std.sys.Process.self_path() catch { _ => return .None }
+    let given: Vec<str> = []
+    loop { if std.sys.Env.arg(given.len()) is .Some(arg) { given.push(arg) } else { break } }
+    let mode = try {
+        let tty = std.os.open_bytes(std.bytes.of_str("/dev/tty").view_of(), std.os.O_RDWR, 0)?
+        defer std.sys.Fs.close_quiet(move tty)
+        let before = std.sys.Tty.raw_mode(tty)?
+        std.sys.Tty.restore(tty, before)?
+        before
+    } catch { _ => return .None }
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch { _ => return .None }
+    defer { let _ = try signals.close() }
+    let session = KEPT_NEW
+    let quick: u64 = 0
+    loop {
+        let command = std.sys.command(me)
+        command.args = ["--kept", session.clone()]
+        for arg in given { command.args.push(arg.clone()) }
+        let options = std.sys.SpawnOptions.piped()
+        options.stdin = std.sys.StdinMode.Inherit
+        options.stdout = std.sys.Stream.Inherit
+        options.stderr = std.sys.Stream.Inherit
+        // The terminal only listens to the group that the shell gave it to.
+        options.own_group = false
+        let began = std.sys.Clock.now()
+        let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(command, options)
+        let .Ok(child) = move started else { return .None }
+        let pid = child.pid().to_u64()
+        let exit: Option<std.sys.Exit> = .None
+        let asked = false
+        while exit.is_none() {
+            exit = child.wait_within(WATCH_NS) catch { _ => .Some(std.sys.Exit.Unknown) }
+            while (std.sys.Signals.try_recv(signals) ?? .None) is .Some(signal) {
+                asked = true
+                let _ = try std.sys.Process.kill(pid, if signal == std.sys.Signal.Hup { 1 } else { 15 })
+            }
+        }
+        let _ = try child.close_exit()
+        let note = note_path(pid)
+        let next = std.sys.Fs.read_text(note) ?? ""
+        let _ = try std.sys.Fs.remove(note)
+        let code: u8 = match exit ?? std.sys.Exit.Unknown {
+            std.sys.Exit.Code { code } => if code == PANICKED { 128 + 6 } else { return .Some(code) },
+            std.sys.Exit.Signal { number } => 128 + number,
+            std.sys.Exit.Unknown => return .Some(1),
+        }
+        clean_terminal(mode)
+        quick = if std.sys.Clock.now() - began < LIVED_NS { quick + 1 } else { 1 }
+        if !next.trim().is_empty() { session = next.trim().clone() }
+        if asked || session == KEPT_NEW || quick > MOST_QUICK {
+            std.sys.Stdio.eprintln("liner-code: Liner ended by accident.${if session == KEPT_NEW { "" } else { " Go on where it was with: liner-code --resume $session" }}")
+            return .Some(code)
+        }
+    }
+}
