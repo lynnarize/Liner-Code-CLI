@@ -8,7 +8,7 @@ This is the full guide. The [main README](../README.md) is the short introductio
 
 ## Build and test
 
-Needs Blood 0.0.29 and Clang 16 or newer.
+Needs Blood 0.0.30 and Clang 16 or newer. Computers with an ARM processor need Clang 18, or Apple Clang 17 (Xcode 16.3), or newer.
 
 ```sh
 blood test
