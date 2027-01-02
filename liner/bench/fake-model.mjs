@@ -22,7 +22,7 @@ const FAULTS = process.env.FAULTS !== "0";
 const FILE = process.env.READ_FILE;
 const fileText = readFileSync(FILE, "utf8");
 
-const stats = { requests: 0, connections: 0, live: 0, peak: 0, bad: [], faults: 0, notes: 0, maxBody: 0 };
+const stats = { requests: 0, connections: 0, live: 0, peak: 0, bad: [], faults: 0, notes: 0, repeated: 0, maxBody: 0 };
 const conversations = new Map(); // by affinity and first message: what the model said, and what must never change
 const failedOnce = new Set();
 
@@ -42,6 +42,14 @@ function agentTurn(agent, turn) {
 	if (turn === TURNS - 1) return { text: `DONE-${agent}` };
 	// The reads differ, since an agent that makes the same call again and again is stopped.
 	return { calls: [turn < 6 ? steps[turn] : turn % 2 ? echo : use("read", { path: FILE, offset: 1, limit: 1_000_000 + turn }, fileText)] };
+}
+
+/** What an agent does when it hears that its change of a file was cut off. An edit that was made can't be made twice, so the file is written as it should be. */
+function repair({ name, input, want }) {
+	if (name === "write") return { calls: [use(name, input, want)] };
+	const agent = /\d+/.exec(input.path)[0];
+	const content = `two ${agent}\n3é\n`;
+	return { calls: [use("write", { path: input.path, content }, `Wrote ${Buffer.byteLength(content)} bytes to ${input.path}`)] };
 }
 
 function leadTurn(count, turn) {
@@ -136,12 +144,16 @@ function check(req, body) {
 	if (talk.fixed !== fixed) throw new Error(`${first}: the model, system prompt or tools changed`);
 	let turn = 0;
 	let at = 1;
+	// How many turns only did again what a crash had cut off, and what the last turn lost.
+	let repairs = 0;
+	let cut;
 	for (; at < messages.length && messages[at].role === "assistant"; turn++) {
 		const said = talk.said[turn];
 		if (!isDeepStrictEqual(messages[at].content, said.content)) throw new Error(`${first}: reply ${turn} was changed`);
 		at++;
 		if (said.calls.length === 0) break;
 		const results = messages[at++]?.content;
+		cut = undefined;
 		said.calls.forEach((call, i) => {
 			const { tool_use_id, content, is_error } = results[i];
 			const fine = typeof call.want === "function" ? call.want(content) : content === call.want;
@@ -151,11 +163,15 @@ function check(req, body) {
 			const marked = OPENAI || GEMINI || Boolean(is_error) === Boolean(failed || lost);
 			if (tool_use_id !== said.ids[i] || !(fine || lost) || !marked)
 				throw new Error(`${first}: result ${turn} was ${JSON.stringify(results[i]).slice(0, 200)}`);
+			if (lost && ["write", "edit"].includes(call.name)) {
+				cut = call;
+				repairs++;
+			}
 		});
 		if (typeof messages[at]?.content === "string") break;
 	}
 	const asked = { first: task, talk, turn, before };
-	if (at === messages.length) return { ...asked, next: plan(task, before + turn) };
+	if (at === messages.length) return { ...asked, repairs: cut && true, next: cut ? repair(cut) : plan(task, before + turn - repairs) };
 	if (at === messages.length - 1 && messages[at].content === "continue") return { ...asked, turn: 99, next: { text: `RESUMED at ${messages.length}` } };
 	if (at === messages.length - 1 && messages[at].content.startsWith("This conversation is getting too long.")) {
 		stats.notes++;
@@ -198,7 +214,7 @@ const answer = async (req, res) => {
 		stats.bad.push(String(error.message));
 		return refuse(400, "invalid_request_error");
 	}
-	const { first, talk, turn, before, isNotes, next } = asked;
+	const { first, talk, turn, before, isNotes, repairs, next } = asked;
 	const fault = faultFor(first, before + turn);
 	if (fault === "limited") return refuse(429, "rate_limit_error", { "retry-after": "1" });
 	if (fault === "busy") return refuse(529, "overloaded_error");
@@ -228,6 +244,7 @@ const answer = async (req, res) => {
 	const calls = next.calls ?? [];
 	const ids = calls.map((_, i) => `toolu_${tag.replace(/\W/g, "")}_${i}`);
 	const keep = (content) => {
+		if (repairs) stats.repeated++;
 		if (!isNotes) talk.said[turn === 99 ? talk.said.length : turn] = { content, calls, ids };
 	};
 	const inPieces = (input) => JSON.stringify(input).match(/.{1,40}/gsu);
