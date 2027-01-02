@@ -30,7 +30,10 @@ async function see(what, wanted, seconds = 5) {
 	throw new Error(`${what}: never saw it on\n${screen()}`);
 }
 
-const env = { ...process.env, PROVIDER: "fireworks", READ_FILE: join(root, "README.md") };
+// What the agents read has one size for every version, so their memory can be compared, and it fits into one result.
+const readFile = `${work}-read-me.md`;
+writeFileSync(readFile, Array.from({ length: 600 }, (_, i) => `${i + 1}. An ordinary line of text for the agents to read, with "quotes" and é.\n`).join(""));
+const env = { ...process.env, PROVIDER: "fireworks", READ_FILE: readFile };
 const model = spawn(process.execPath, [join(root, "bench/fake-model.mjs")], { env, stdio: ["ignore", "pipe", "inherit"] });
 const port = await new Promise((done) => model.stdout.once("data", (data) => done(Number(data))));
 const open = (args = "") =>
@@ -202,6 +205,7 @@ try {
 	tmux("kill-session", "-t", name);
 	model.kill();
 	rmSync(work, { recursive: true, force: true });
+	rmSync(readFile, { force: true });
 }
 if (!failed) console.log("PASS");
 process.exit(failed ? 1 : 0);
