@@ -53,6 +53,10 @@ try {
 	await see("Esc closes the menu", (text) => !text.includes("/agent-model"));
 	await say("/agent-model");
 	await see("the model picker", "released, about 3 times");
+	type("brand");
+	await see("a model that only the service's own list has", (text) => text.includes("brand-new-1") && text.includes("262K tokens") && !text.includes("only-embeds"));
+	for (const _ of "brand") press("BSpace");
+	await see("all models again", "released, about 3 times");
 	press("Down");
 	press("Enter");
 	await see("the chosen model", "New agents now use deepseek-v4p1-flash-1017-ultrafast");

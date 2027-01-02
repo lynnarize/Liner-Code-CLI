@@ -197,6 +197,12 @@ function faultFor(first, turn) {
 const answer = async (req, res) => {
 	// Windows has no signal that could ask for this.
 	if (req.url === "/stats") return res.end(JSON.stringify(stats));
+	if (req.method === "GET" && req.url.endsWith("/models")) {
+		const known = ["authorization", "x-api-key"].some((name) => req.headers[name]?.includes("test-key"));
+		const data = [{ id: "accounts/fireworks/models/brand-new-1", supports_tools: true, context_length: 262144 }, { id: "accounts/fireworks/models/only-embeds", kind: "EMBEDDING_MODEL", supports_tools: false }];
+		// A moment later than the menu, as a real service is.
+		return setTimeout(() => res.writeHead(known ? 200 : 401, { "content-type": "application/json" }).end(JSON.stringify({ data })), 300);
+	}
 	const parts = [];
 	for await (const part of req) parts.push(part);
 	const raw = Buffer.concat(parts);

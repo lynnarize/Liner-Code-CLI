@@ -133,7 +133,7 @@ pub fn dollars(amount: f64) -> str {
 
 priv fn work_home() -> str needs { std.sys.Env } { joined(home_folder(), "work") }
 priv fn home_of(id: str) -> str needs { std.sys.Env } { joined(work_home(), id) }
-priv fn now_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / NS }
+pub fn now_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / NS }
 
 priv fn trial_of(plan: Plan) -> Trial needs { std.sys.Env } {
     Trial { on: true, id: plan.id.clone(), home: home_of(plan.id), project: plan.project.clone(), part: plan.part.clone(), check: plan.check.clone(), setup: plan.setup.clone() }
@@ -507,6 +507,7 @@ priv fn pursue(plan: Plan, mut progress: Progress, settings: Settings)
 {
     let id = plan.id.clone()
     let provider = provider_named(settings, plan.provider)?
+    if provider.url != plan.base_url { provider.lists_at = "" }
     provider.url = plan.base_url.clone()
     let trial = trial_of(plan)
     let endpoint = connect(provider)?

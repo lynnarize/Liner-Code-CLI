@@ -40,6 +40,8 @@ pub struct Provider {
     pub max_tokens: u64 = 0,
     /// Whether it refuses a tool call without Gemini's signature.
     pub signs_calls: bool = false,
+    /// Where it lists its models, or empty for the usual place behind `url`.
+    pub lists_at: str = "",
 }
 
 priv fn built_in() -> Vec<Provider> {
@@ -59,6 +61,8 @@ priv fn built_in() -> Vec<Provider> {
             bearer: false,
             asks_for_caching: true,
             window: 1_000_000,
+            // It gives 20 without being asked for more.
+            lists_at: "https://api.anthropic.com/v1/models?limit=1000",
         },
         Provider {
             name: "fireworks",
@@ -136,6 +140,7 @@ priv fn built_in() -> Vec<Provider> {
             bearer: true,
             asks_for_caching: false,
             window: 1_000_000,
+            lists_at: "https://api.deepseek.com/models",
         },
         Provider {
             name: "groq",

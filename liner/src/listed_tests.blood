@@ -1,0 +1,62 @@
+/// Tests of the lists of models that services give.
+namespace liner
+
+priv fn models_told(text: str) -> str {
+    let out: Vec<str> = []
+    for m in listed_in(text) ?? [] { out.push("${m.id} (${m.note})") }
+    std.text.join(out, "; ")
+}
+
+test "a service's list gives the models that can call tools, with what it says of them" {
+    // Fireworks says what a model can do.
+    assert models_told(r#"{"data":[{"id":"accounts/f/models/new-1","kind":"HF_BASE_MODEL","supports_tools":true,"context_length":524288},{"id":"accounts/f/models/embed-8b","kind":"EMBEDDING_MODEL","supports_tools":false},{"id":"accounts/f/models/no-tools","supports_tools":false},{"id":"auto","kind":"ROUTER","supports_tools":true,"context_length":null}]}"#) == "accounts/f/models/new-1 (524K tokens); auto ()"
+    // OpenRouter also knows the price, for one token.
+    assert models_told(r#"{"data":[{"id":"a/b","context_length":1048576,"pricing":{"prompt":"0.00000007","completion":"0.000000281"},"supported_parameters":["max_tokens","tools"]},{"id":"a/free","pricing":{"prompt":"0","completion":"0"},"supported_parameters":["tools"]},{"id":"a/auto","pricing":{"prompt":"-1","completion":"-1"},"supported_parameters":["tools"]},{"id":"a/c","supported_parameters":["max_tokens"]}]}"#) == "a/b (1M tokens, $$0.07 in, $$0.281 out); a/free (free); a/auto ()"
+    // OpenAI and Gemini only give names, and OpenAI also lists what makes sounds and images.
+    assert models_told(r#"{"object":"list","data":[{"id":"gpt-9"},{"id":"text-embedding-3-large"},{"id":"gpt-9-realtime"},{"id":"whisper-1"},{"id":"models/gemini-9-flash"}]}"#) == "gpt-9 (); gemini-9-flash ()"
+}
+
+test "what is no list of models, or has ids that could not be shown, is left out" {
+    assert models_told("<html>") == ""
+    assert models_told(r#"{"data":{}}"#) == ""
+    assert models_told("{\"data\":[{\"id\":\"a b\"},{\"id\":\"\\u001b[31mred\"},{\"id\":\"\"},{\"id\":\"ok\"},{\"id\":\"ok\"}]}") == "ok ()"
+}
+
+test "new models come behind those that Liner knows, and a bad answer changes nothing" {
+    let fireworks = provider_named(Settings {}, "fireworks") ?? default_of_all()
+    let first = fireworks.models[0].0
+    let c = Catalog {}
+    c.hear(list_url(fireworks), "{\"data\":[{\"id\":\"accounts/f/models/new-1\",\"context_length\":131072},{\"id\":\"$first\",\"context_length\":1048576}]}", 100)
+    let all = c.models_for(fireworks)
+    assert all.len() == fireworks.models.len() + 1
+    assert all[0].0 == first && all[0].1 == fireworks.models[0].1
+    assert all[all.len() - 1].0 == "accounts/f/models/new-1" && all[all.len() - 1].1 == "131K tokens"
+    c.hear(list_url(fireworks), "{\"data\":[]}", 200)
+    c.hear(list_url(fireworks), "oops", 300)
+    assert c.services.len() == 1 && c.services[0].read_s == 100 && c.models_for(fireworks).len() == all.len()
+}
+
+test "a conversation is shortened in time for a model that holds less than others of its service" {
+    let fireworks = provider_named(Settings {}, "fireworks") ?? default_of_all()
+    let c = Catalog {}
+    c.hear(list_url(fireworks), "{\"data\":[{\"id\":\"small\",\"context_length\":131072},{\"id\":\"huge\",\"context_length\":9000000}]}", 1)
+    assert c.window_of(fireworks, "small") == 131072
+    // The same name at another address is another service.
+    let other = fireworks.clone()
+    other.url = "http://localhost:1"
+    assert c.window_of(other, "small") == other.window && c.models_for(other).len() == other.models.len()
+    assert c.window_of(fireworks, "huge") == fireworks.window && c.window_of(fireworks, "unknown") == fireworks.window
+}
+
+test "a saved list is read as it was" {
+    let c = Catalog {}
+    c.hear("x", "{\"data\":[{\"id\":\"m\",\"context_length\":2000000}]}", 1_798_850_000)
+    let read = services_in("{\"x\":${saved_list(c.services[0])}}") ?? []
+    assert read.len() == 1 && read[0].at == "x" && read[0].read_s == 1_798_850_000
+    assert read[0].models.len() == 1 && read[0].models[0].id == "m" && read[0].models[0].window == 2_000_000 && read[0].models[0].note == "2M tokens"
+}
+
+test "each service is asked where it lists its models" {
+    let wanted = [("anthropic", "https://api.anthropic.com/v1/models?limit=1000"), ("fireworks", "https://api.fireworks.ai/inference/v1/models"), ("openai", "https://api.openai.com/v1/models"), ("gemini", "https://generativelanguage.googleapis.com/v1beta/openai/models"), ("deepseek", "https://api.deepseek.com/models"), ("openrouter", "https://openrouter.ai/api/v1/models"), ("ollama", "http://localhost:11434/v1/models")]
+    for (name, url) in wanted { assert list_url(provider_named(Settings {}, name) ?? default_of_all()) == url }
+}

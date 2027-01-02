@@ -140,6 +140,8 @@ const cases = {
 
 const states = new Map();
 const server = createServer(async (req, res) => {
+	// A service that lists no models. Liner keeps to those it knows.
+	if (req.method === "GET") return res.writeHead(404).end();
 	const [, name, who] = req.url.split("/").map(decodeURIComponent);
 	const state = states.get(name);
 	const parts = [];

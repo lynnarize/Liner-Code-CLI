@@ -92,7 +92,7 @@ pub fn run_acp(mut s: Swarm, settings: Settings) -> u8 needs { std.sys.Host, std
     let rest = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.new()
     while !a.closed && std.sys.Signals.try_recv(signals)? is .None {
-        let working = s.is_active() || s.mcp.is_waiting() || a.text.is_some() || !a.tools_asked.is_empty()
+        let working = s.is_active() || s.mcp.is_waiting() || s.is_listing() || a.text.is_some() || !a.tools_asked.is_empty()
         let wait = if working { 0 } else if a.has_open_rows() { BUSY_NS } else { IDLE_NS }
         loop {
             chunk.clear()
@@ -117,7 +117,8 @@ pub fn run_acp(mut s: Swarm, settings: Settings) -> u8 needs { std.sys.Host, std
         }
         if !a.tools_asked.is_empty() && s.mcp.is_settled() { a.name_tools(mut s) }
         if a.text.is_some() && s.mcp.is_settled() { a.begin(mut s) }
-        if s.is_active() || s.mcp.is_waiting() { s.step(if a.asking.is_empty() { BUSY_NS } else { SOON_NS })? }
+        if s.is_active() || s.mcp.is_waiting() || s.is_listing() { s.step(if a.asking.is_empty() { BUSY_NS } else { SOON_NS })? }
+        if s.catalog.keep() && !a.session.is_empty() { a.update("config_option_update", "\"configOptions\":${a.options(s)}") }
         a.report(mut s)
         a.pass_on(mut s)
         s.tend()
@@ -264,6 +265,8 @@ priv fn Acp.open(mut a: Acp, mut s: Swarm, params: std.json.Cursor, saved: bool)
     a.asking.clear()
     a.agents.clear()
     a.message = ""
+    // The app shows the models of every service with a key. What is new comes to it later.
+    if !s.talks_only { for p in a.services(s) { s.ask_models(p, LIST_AGE_S) } }
     if saved { "{\"configOptions\":${a.options(s)}}" } else { "{\"sessionId\":\"${a.session}\",\"configOptions\":${a.options(s)}}" }
 }
 
@@ -317,7 +320,7 @@ priv fn Acp.options(a: Acp, s: Swarm) -> str needs { std.sys.Env, std.sys.Fs } {
     let models: Vec<str> = []
     let listed = false
     for p in a.services(s) {
-        for (id, _) in p.models {
+        for (id, _) in s.models_for(p) {
             let value = "${p.name}/$id"
             if value == now { listed = true }
             models.push(option(value, "${capital(p.name)} · ${model_name(id)}"))
@@ -360,7 +363,7 @@ priv fn Acp.set_option(mut a: Acp, mut s: Swarm, params: std.json.Cursor) -> str
             let name = value[0..slash].clone()
             let model = value[slash + 1..value.len()].clone()
             let next = provider_named(a.settings, name) catch { Stop { why } => fail cant(why) }
-            if value != "${provider.name}/${s.lead_model()}" && !next.models.any({ m => m.0 == model }) { fail cant("there is no model $value") }
+            if value != "${provider.name}/${s.lead_model()}" && !s.models_for(next).any({ m => m.0 == model }) { fail cant("there is no model $value") }
             // Started agents use the same model, unless the person saved another one for them.
             let choice = choice_for(a.settings, next)
             let agent_model = if choice.agent_model == choice.model { model } else { choice.agent_model }
@@ -574,7 +577,7 @@ priv fn Acp.tell_use(mut a: Acp, s: Swarm) needs { std.sys.Stdio } {
         a.cost = sum
         cost = ",\"cost\":{\"amount\":$sum,\"currency\":\"USD\"}"
     }
-    a.update("usage_update", "\"used\":$used,\"size\":${s.endpoint.provider.window}$cost")
+    a.update("usage_update", "\"used\":$used,\"size\":${s.catalog.window_of(s.endpoint.provider, s.lead.model)}$cost")
 }
 
 priv fn Acp.next_id(mut a: Acp, kind: str) -> str {

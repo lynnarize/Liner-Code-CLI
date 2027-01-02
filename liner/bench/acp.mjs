@@ -85,6 +85,7 @@ function open(...more) {
 			}, 1);
 		}
 		const { update } = params;
+		if (update.sessionUpdate === "config_option_update") app.options = update.configOptions;
 		if (update.sessionUpdate === "agent_message_chunk") {
 			app.text += update.content.text;
 			app.messages.set(update.messageId, (app.messages.get(update.messageId) ?? "") + update.content.text);
@@ -115,6 +116,12 @@ try {
 	expect(hello.agentCapabilities._meta?.["liner-code"]?.pipe === 1 && !hello.agentCapabilities._meta["liner-code"].chat, "it says that it takes the app's tools over the pipe");
 	const { sessionId, configOptions } = await app.ask("session/new", { cwd: work, mcpServers: overPipe });
 	expect(configOptions.map((o) => o.id).join() === "model,effort,mode", "a new conversation has its options");
+	for (let tries = 50; tries > 0 && !app.options; tries--) await new Promise((done) => setTimeout(done, 100));
+	const brandNew = app.options?.find((o) => o.id === "model").options.flatMap((o) => o.options ?? [o]).find((o) => JSON.stringify(o).includes("brand-new-1"));
+	expect(brandNew && !JSON.stringify(app.options).includes("only-embeds"), "the app hears of a model that only the service's own list has");
+	const taken = await app.ask("session/set_config_option", { sessionId, configId: "model", value: brandNew?.value });
+	expect(taken.configOptions?.find((o) => o.id === "model").currentValue === brandNew?.value, "and can choose it");
+	await app.ask("session/set_config_option", { sessionId, configId: "model", value: configOptions[0].currentValue });
 
 	const { tools: given } = await app.ask("_liner-code/tools", { sessionId });
 	expect(given.includes("bash") && given.includes("subagent") && given.includes("liner_echo") && !given.includes("liner_subagent"), `the app learns the names of the tools (${given.length})`);

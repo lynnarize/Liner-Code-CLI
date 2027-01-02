@@ -226,6 +226,8 @@ Everything about the work is in `~/.liner-code-cli/work/`, with a log and the re
 
 Without a choice, Liner Code Cli uses the first provider in this list that has a key. `/model` and `--model` also take ids that it doesn't list.
 
+**New models show up by themselves.** When you open `/model`, `/agent-model` or `/fusion`, Liner Code Cli asks the service for its own list of models, with your key, and adds those that can work as an agent below the ones it knows. Type a part of a name to find one. An app that drives Liner Code Cli gets them too, for every service you have a key for, read anew once a day. Most services don't list their prices, so to use `--budget` with a new model, add its price to `settings.json`.
+
 **What has been tried:** all three formats ran against the real Fireworks API, which speaks each of them. The other eight providers follow their own documentation but have not been tried with a real key yet.
 
 **Two cheap models compared:** on 12 hard tasks in copies of a small shop project, at low effort and without a second look, Hy4.1 Flash (`accounts/fireworks/models/hy4p1-flash`) got 4 of 96 wrong, in two runs. DeepSeek V4.1 Flash 1214 at standard speed got 27 of 96 wrong in one run. Both cost about $0.23 for 100 agents and took about as long, since Hy4.1 Flash is cheaper but makes more requests. Ultra-fast stays the usual model, because it answers faster.
@@ -234,7 +236,7 @@ Without a choice, Liner Code Cli uses the first provider in this list that has a
 
 **Ollama** runs models on your own computer, so start it with `--provider ollama` or `/provider`. Agents need a long context, and Ollama's default can be too short: set `OLLAMA_CONTEXT_LENGTH=64000` where Ollama runs. A model of your own uses far more memory than Liner Code Cli does.
 
-What you choose in the chat is saved in `~/.liner-code-cli/settings.json`, which you can also edit. Keys from `/login` are in `auth.json` next to it, which only you can read. `LINER_CODE_CLI_HOME` names another folder.
+What you choose in the chat is saved in `~/.liner-code-cli/settings.json`, which you can also edit. Keys from `/login` are in `auth.json` next to it, which only you can read. `models.json` holds the services' lists of models, and can be deleted. `LINER_CODE_CLI_HOME` names another folder.
 
 ```json
 {
@@ -422,6 +424,7 @@ What it does not cover: servers with tools, web pages that you allow, commands t
 | `src/api.blood` | Requests and streamed replies, in Claude's Messages format |
 | `src/openai.blood` | Translation to and from OpenAI's Responses and Chat Completions |
 | `src/provider.blood` | The providers, their models, and how they differ |
+| `src/listed.blood` | The models that services say they have |
 | `src/config.blood` | Saved settings and keys |
 | `src/extras.blood` | Instructions, skills and saved prompts |
 | `src/start.blood` | How a conversation begins, new or saved |

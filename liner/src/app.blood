@@ -925,7 +925,7 @@ priv fn App.sidekicks(a: App, s: Swarm) -> Vec<Item> needs { std.sys.Env, std.sy
     let out: Vec<Item> = [item("off", if now == "off" { "now" } else { "one model does everything" })]
     for p in providers(a.settings) {
         if key_of(p).is_empty() && !p.is_local() && p.name != s.endpoint.provider.name { continue }
-        for (id, note) in p.models {
+        for (id, note) in s.models_for(p) {
             let value = "${p.name}:$id"
             out.push(Item { value: value.clone(), label: "${p.name}: ${short_name(id)}", note: if value == now { "now" } else { note.clone() } })
         }
@@ -935,8 +935,21 @@ priv fn App.sidekicks(a: App, s: Swarm) -> Vec<Item> needs { std.sys.Env, std.sy
 
 priv fn models_of(s: Swarm) -> Vec<Item> {
     let out: Vec<Item> = []
-    for (id, note) in s.endpoint.provider.models { out.push(Item { value: id.clone(), label: short_name(id), note: note.clone() }) }
+    for (id, note) in s.models_for(s.endpoint.provider) { out.push(Item { value: id.clone(), label: short_name(id), note: note.clone() }) }
     out
+}
+
+/// Shows the models that a service has just listed, if their menu is open. The chosen line stays the chosen one.
+priv fn App.list_again(mut a: App, s: Swarm) needs { std.sys.Host } {
+    let options = match a.picking {
+        Picking.LeadModel | Picking.AgentModel => models_of(s),
+        Picking.Fusion => a.sidekicks(s),
+        _ => return,
+    }
+    let now = if a.menu.is_empty() { "" } else { a.menu[a.chosen].value.clone() }
+    a.options = options
+    a.update_menu(s)
+    for i in 0..a.menu.len() { if a.menu[i].value == now { a.chosen = i } }
 }
 
 /// The services to choose from, with or without those on this computer.
@@ -964,9 +977,14 @@ priv fn App.run_command(mut a: App, mut s: Swarm, text: str) -> After needs { st
     match name {
         "/quit" => return After.Quit,
         "/help" => a.transcript.add(Kind.Info, HELP),
-        "/model" => a.offer(mut s, Picking.LeadModel, models_of(s), rest),
-        "/agent-model" if !s.fusion.on => a.offer(mut s, Picking.AgentModel, models_of(s), rest),
-        "/agent-model" | "/fusion" => a.offer(mut s, Picking.Fusion, a.sidekicks(s), rest),
+        "/model" | "/agent-model" if name == "/model" || !s.fusion.on => {
+            if rest.is_empty() { s.ask_models(s.endpoint.provider, MENU_AGE_S) }
+            a.offer(mut s, if name == "/model" { Picking.LeadModel } else { Picking.AgentModel }, models_of(s), rest)
+        },
+        "/agent-model" | "/fusion" => {
+            if rest.is_empty() { for p in providers(a.settings) { s.ask_models(if p.name == s.endpoint.provider.name { s.endpoint.provider } else { p }, MENU_AGE_S) } }
+            a.offer(mut s, Picking.Fusion, a.sidekicks(s), rest)
+        },
         "/effort" => {
             let levels: Vec<Item> = []
             for e in s.endpoint.provider.efforts { levels.push(item(e, if e == s.effort() { "now" } else if e == "none" { "leave it to the model" } else { "" })) }
@@ -1713,9 +1731,13 @@ pub fn run_app(mut s: Swarm, mut a: App) -> u8
     defer { let _ = try signals.close() }
     while host.is_tty() && std.sys.Signals.try_recv(signals)? is .None {
         s.tend()
-        // Servers with tools also start while nobody works.
-        let steps = s.is_active() || s.mcp.is_waiting()
+        // Servers with tools also start while nobody works, and services list their models.
+        let steps = s.is_active() || s.mcp.is_waiting() || s.is_listing()
         if steps { s.step(BUSY_WAIT_NS)? }
+        if s.catalog.keep() {
+            a.list_again(s)
+            rt.mark_dirty()
+        }
         let seen = host.now()
         if s.is_active() {
             if a.busy_from_ns == 0 { a.busy_from_ns = seen }
