@@ -1,7 +1,7 @@
 // Drives `liner-code acp` as another app would, against the fake model, and measures Liner while its agents work.
 // Usage: node bench/acp.mjs AGENTS
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -32,9 +32,9 @@ if (process.argv[2] === "serve") {
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const agents = Number(process.argv[2] ?? 100);
 const work = mkdtempSync(join(tmpdir(), "liner-acp-"));
-// What the agents read: as much as a long file, and short enough that no reading of it is cut.
-const readFile = `${work}.md`;
-writeFileSync(readFile, readFileSync(join(root, "README.md"), "utf8").split("\n").slice(0, 200).join("\n"));
+// What the agents read has one size for every version, so their memory can be compared, and it fits into one result.
+const readFile = `${work}-read-me.md`;
+writeFileSync(readFile, Array.from({ length: 600 }, (_, i) => `${i + 1}. An ordinary line of text for the agents to read, with "quotes" and é.\n`).join(""));
 const env = { ...process.env, PROVIDER: "fireworks", READ_FILE: readFile };
 const model = spawn(process.execPath, [join(root, "bench/fake-model.mjs")], { env, stdio: ["ignore", "pipe", "inherit"] });
 const port = await new Promise((done) => model.stdout.once("data", (data) => done(Number(data))));

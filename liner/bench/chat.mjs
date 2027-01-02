@@ -1,7 +1,7 @@
 // Uses the terminal interface as a person would, in tmux, against the fake model, and measures Liner while it draws.
 // Usage: node bench/chat.mjs AGENTS   (needs tmux)
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,9 +30,9 @@ async function see(what, wanted, seconds = 5) {
 	throw new Error(`${what}: never saw it on\n${screen()}`);
 }
 
-// What the agents read: as much as a long file, and short enough that no reading of it is cut.
-const readFile = `${work}.md`;
-writeFileSync(readFile, readFileSync(join(root, "README.md"), "utf8").split("\n").slice(0, 200).join("\n"));
+// What the agents read has one size for every version, so their memory can be compared, and it fits into one result.
+const readFile = `${work}-read-me.md`;
+writeFileSync(readFile, Array.from({ length: 600 }, (_, i) => `${i + 1}. An ordinary line of text for the agents to read, with "quotes" and é.\n`).join(""));
 const env = { ...process.env, PROVIDER: "fireworks", READ_FILE: readFile };
 const model = spawn(process.execPath, [join(root, "bench/fake-model.mjs")], { env, stdio: ["ignore", "pipe", "inherit"] });
 const port = await new Promise((done) => model.stdout.once("data", (data) => done(Number(data))));
