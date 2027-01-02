@@ -13,11 +13,16 @@ test "an agent is shown by its job, never by a number" {
 }
 
 test "a file belongs to an agent however its path is written" {
-    let a = owned_path("/w/shop", "src/a.js") ?? ""
-    for path in ["./src/a.js", "src//a.js", "/w/shop/src/a.js", "src/b/../a.js", " src/a.js "] { assert (owned_path("/w/shop", path) ?? "") == a }
-    assert owned_path("/w/shop", "src/*.js").is_none() && owned_path("/w/shop", " ").is_none()
-    let folder = owned_path("/w/shop", "src/") ?? ""
-    let other = owned_path("/w/shop", "src/a.jsx") ?? ""
+    let shop = if on_windows() { "W:\\shop" } else { "/w/shop" }
+    let a = owned_path(shop, "src/a.js") ?? ""
+    for path in ["./src/a.js", "src//a.js", "/w/shop/src/a.js", "src/b/../a.js", " src/a.js "] {
+        let same = owned_path(shop, path) ?? ""
+        assert lies_in(same, a) && lies_in(a, same)
+    }
+    assert lies_in("w:/shop/src/a.js", "W:/Shop/src", true) && !lies_in("w:/shop/src/a.js", "W:/Shop/src", false) && !lies_in("w:/shop/src/a.jsx", "W:/shop/src/a.js", true)
+    assert owned_path(shop, "src/*.js").is_none() && owned_path(shop, " ").is_none()
+    let folder = owned_path(shop, "src/") ?? ""
+    let other = owned_path(shop, "src/a.jsx") ?? ""
     assert overlap([a.clone()], [folder.clone()]) && overlap([folder], [a.clone()]) && !overlap([a.clone()], [other]) && !overlap([], [a])
 }
 

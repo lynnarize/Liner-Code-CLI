@@ -56,8 +56,12 @@ pub fn owned_path(folder: str, path: str) -> Option<str> {
     .Some(std.text.join(parts, "/"))
 }
 
-/// Whether `path` is `owned` or lies in it.
-priv fn lies_in(path: str, owned: str) -> bool { path == owned || path.starts_with("$owned/") }
+/// Whether `path` is `owned` or lies in it. Windows takes capital letters for small ones, also in the name of a drive, which Git's
+/// shell writes small.
+pub fn lies_in(path: str, owned: str, windows: bool = on_windows()) -> bool {
+    if windows { return lies_in(std.text.ascii_lower_str(path), std.text.ascii_lower_str(owned), false) }
+    path == owned || path.starts_with("$owned/")
+}
 
 /// Whether any of `files` is also among `others`.
 pub fn overlap(files: Vec<str>, others: Vec<str>) -> bool { files.any({ a => others.any({ b => lies_in(a, b) || lies_in(b, a) }) }) }
