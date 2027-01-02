@@ -339,7 +339,7 @@ async function attempt(name, { turns, args = [], env = {}, setup, within, code =
 		setTimeout(() => late.listen(port, "127.0.0.1"), away);
 	}
 	const start = (...more) => {
-		const command = [join(root, "liner-code"), "--allow-commands", "--base-url", `http://127.0.0.1:${port}/${encodeURIComponent(name)}`, ...args, ...more];
+		const command = [join(root, "liner-code"), "--allow-commands", "--team", "off", "--base-url", `http://127.0.0.1:${port}/${encodeURIComponent(name)}`, ...args, ...more];
 		// No file may grow, as on a full disk.
 		const [program, ...rest] = full ? ["bash", "-c", 'trap "" XFSZ; ulimit -f 0; exec "$@"', "bash", ...command] : command;
 		const child = spawn(program, rest, { cwd: work, env: { ...process.env, ANTHROPIC_API_KEY: "test-key", LINER_CODE_CLI_HOME: home, ...env }, stdio: ["ignore", "pipe", "pipe"] });

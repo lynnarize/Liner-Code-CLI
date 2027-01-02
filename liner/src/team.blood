@@ -1,0 +1,283 @@
+/// A team: what the main agent says about each part of a job when it hands several out at once.
+///
+/// Every agent has a short title that says what it does, the files that only it may change, and the agents that it waits for.
+/// Liner holds them to that by itself. Two parts that name the same file run one after the other, and a part that needs another's
+/// result starts with that one's report. So the main agent plans a whole job in one call and hears of it once, at the end.
+namespace liner
+
+/// How long a title may get, in bytes, so that it fits where a list has little room.
+priv const TITLE: u64 = 40
+/// How much an agent is told of the reports of those before it.
+priv const SHOWN_REPORTS: u64 = 12_000
+/// With more agents than this, none is told who else is at work. The list would cost more than it helps.
+priv const KNOWN_OTHERS: u64 = 12
+
+/// Words that say nothing about a job when only a number follows.
+priv const NO_TITLES: [str; 8] = ["agent", "subagent", "sub agent", "worker", "task", "part", "job", "helper"]
+
+/// Whether a name only counts, such as `3` or `agent 3`.
+priv fn only_counts(name: str) -> bool {
+    let words = std.text.ascii_lower_str(name).replace("-", " ").replace("_", " ").replace("#", " ")
+    let end = words.len()
+    let bytes = std.bytes.of_str(words)
+    let b = bytes.view_of()
+    while end > 0 && ((b[end - 1] >= '0' && b[end - 1] <= '9') || b[end - 1] == ' ') { end -= 1 }
+    if end == words.len() { return false }
+    let rest = words[0..end].trim()
+    rest.is_empty() || NO_TITLES.any({ word => word == rest })
+}
+
+/// What people see of an agent in place of a number: the job that the main agent named, or the start of its task. `taken` are the
+/// titles that are in use.
+pub fn job_title(name: str, task: str, taken: Vec<str>) -> str {
+    let wanted = one_line(name)
+    if wanted.is_empty() || only_counts(wanted) { wanted = one_line(task.trim().split("\n")[0]) }
+    // Some models write names as they do for files.
+    if !wanted.contains(" ") { wanted = wanted.replace("-", " ").replace("_", " ").trim().clone() }
+    if wanted.len() > TITLE { wanted = "${wanted[0..wanted.floor_char_boundary(TITLE - 3)].trim()}..." }
+    if wanted.is_empty() { wanted = "untitled" }
+    let out = wanted.clone()
+    let n: u64 = 2
+    while taken.contains(out) {
+        out = "$wanted $n"
+        n += 1
+    }
+    out
+}
+
+/// `path` as it is compared with others: from the working folder, without `./` and a slash at the end. Patterns and nothing give none.
+pub fn owned_path(folder: str, path: str) -> Option<str> {
+    if path.contains("*") || path.trim().is_empty() { return .None }
+    let all = within(folder, path.trim()).replace("\\", "/")
+    let parts: Vec<str> = []
+    for part in all.split("/") {
+        if part == ".." { let _ = try parts.remove(std.num.max(parts.len(), 1) - 1) } else if part != "." && !part.is_empty() { parts.push(part.clone()) }
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+/// Whether `path` is `owned` or lies in it. Windows takes capital letters for small ones, also in the name of a drive, which Git's
+/// shell writes small.
+pub fn lies_in(path: str, owned: str, windows: bool = on_windows()) -> bool {
+    if windows { return lies_in(std.text.ascii_lower_str(path), std.text.ascii_lower_str(owned), false) }
+    path == owned || path.starts_with("$owned/")
+}
+
+/// Whether any of `files` is also among `others`.
+pub fn overlap(files: Vec<str>, others: Vec<str>) -> bool { files.any({ a => others.any({ b => lies_in(a, b) || lies_in(b, a) }) }) }
+
+/// Whether `from` comes after `to`, by the positions of those that each one waits for.
+priv fn comes_after(waits: Vec<Vec<u64>>, from: u64, to: u64) -> bool {
+    let seen: Vec<u64> = []
+    let next: Vec<u64> = [from]
+    while next.len() > 0 {
+        let at = next.pop() ?? return false
+        for before in waits[at] {
+            if before == to { return true }
+            if !seen.contains(before) {
+                seen.push(before)
+                next.push(before)
+            }
+        }
+    }
+    false
+}
+
+/// What is known of each new agent before it starts.
+pub struct Seat {
+    pub title: str,
+    pub files: Vec<str>,
+    /// The agents whose results it needs, and those that only change the same files before it. Both by position.
+    pub after: Vec<u64>,
+    pub behind: Vec<u64>,
+}
+
+/// Works out titles, files and the order of `tasks`, or says why they can't start. The new agents get the positions from `first` on.
+pub fn Swarm.plan_team(s: Swarm, tasks: Vec<Task>) -> Vec<Seat> fails { Stop } {
+    let first = s.agents.len()
+    let taken: Vec<str> = []
+    for i in 1..first { taken.push(s.agents[i].name.clone()) }
+    let parts: Vec<Seat> = []
+    for task in tasks {
+        let title = job_title(task.name, task.task, taken)
+        taken.push(title.clone())
+        let files: Vec<str> = []
+        for path in task.files { if owned_path(s.folder, path) is .Some(owned) { files.push(owned) } }
+        parts.push(Seat { title, files, after: [], behind: [] })
+    }
+    // Only new agents can wait for each other in a circle.
+    let waits: Vec<Vec<u64>> = []
+    for at in 0..tasks.len() {
+        let inner: Vec<u64> = []
+        for name in tasks[at].after {
+            let found: Option<u64> = .None
+            for i in 1..first { if same_name(name, s.agents[i].name) || name.trim() == "${s.public_id(i)}" { found = .Some(i) } }
+            for other in 0..tasks.len() { if other != at && (same_name(name, tasks[other].name) || same_name(name, parts[other].title)) { found = .Some(first + other) } }
+            let .Some(i) = found else { fail Stop { why: "\"${parts[at].title}\" should come after \"$name\", but no agent has that name; none were started" } }
+            if parts[at].after.contains(i) { continue }
+            parts[at].after.push(i)
+            if i >= first { inner.push(i - first) }
+        }
+        waits.push(inner)
+    }
+    for at in 0..tasks.len() { if comes_after(waits, at, at) { fail Stop { why: "\"${parts[at].title}\" waits for an agent that waits for it; none were started" } } }
+    for at in 0..tasks.len() {
+        for i in 1..first {
+            if !s.agents[i].is_settled() && overlap(parts[at].files, s.agents[i].files) && !parts[at].after.contains(i) { parts[at].behind.push(i) }
+        }
+        for other in 0..at {
+            if !overlap(parts[at].files, parts[other].files) || comes_after(waits, at, other) || comes_after(waits, other, at) { continue }
+            parts[at].behind.push(first + other)
+            waits[at].push(other)
+        }
+    }
+    parts
+}
+
+priv fn same_name(a: str, b: str) -> bool { std.text.ascii_lower_str(a.trim()) == std.text.ascii_lower_str(b.trim()) }
+
+/// Whether an agent can't begin yet.
+pub fn Swarm.waits_for_others(s: Swarm, i: u64) -> bool { s.agents[i].before_it().any({ other => !s.agents[other].is_settled() }) }
+
+/// Titles of agents, for a line.
+pub fn Swarm.titles(s: Swarm, agents: Vec<u64>) -> str { std.text.join(agents.map({ i => s.agents[i].name.clone() }), ", ") }
+
+/// Gives an agent its task, with the reports of those that it waited for. Returns whether it can begin.
+priv fn Swarm.hand_over(mut s: Swarm, i: u64) -> bool needs { std.sys.Host, tls.Tls } {
+    let task = std.mem.replace<Option<str>>(mut s.agents[i].waiting, .None) ?? return false
+    let lost: Vec<u64> = []
+    let done: Vec<u64> = []
+    for other in s.agents[i].after { if s.agents[other].state == State.Done { done.push(other) } else { lost.push(other) } }
+    if !lost.is_empty() {
+        s.settle(i, State.Failed, "It was not started, because it needs the work of an agent that did not finish: ${s.titles(lost)}.")
+        return false
+    }
+    let share = fair_share(done.map({ other => s.agents[other].outcome.len() }), SHOWN_REPORTS)
+    if !done.is_empty() { task.push("\n\nThese agents have ended before you, and this is what they reported:") }
+    for other in done {
+        let a = s.agents[other]
+        task.push("\n\n## ${a.name}\n${a.outcome[0..a.outcome.floor_char_boundary(std.num.min(share, a.outcome.len()))]}")
+    }
+    s.hear(i, task)
+    s.agents[i].activity = ""
+    true
+}
+
+/// Starts those of `agents` that wait for nobody, once Git has seen the folder if any of them may change it.
+pub fn Swarm.begin_team(mut s: Swarm, agents: Vec<u64>) needs { std.sys.Host, tls.Tls } {
+    let now: Vec<u64> = []
+    for i in agents {
+        if s.waits_for_others(i) { s.agents[i].activity = "waits for ${s.titles(s.agents[i].before_it())}" } else if s.hand_over(i) { now.push(i) }
+    }
+    if now.any({ i => !s.agents[i].reads_only }) { s.start_after_look(now) } else { for i in now { s.ready.push_back(i) } }
+}
+
+/// Starts the agents whose turn has come, after another one has ended.
+pub fn Swarm.start_next(mut s: Swarm) needs { std.sys.Host, tls.Tls } {
+    // What still waits when the main agent ends is stopped with the others.
+    if s.agents[LEAD].is_settled() { return }
+    for i in 1..s.agents.len() {
+        if !s.agents[i].is_settled() && s.agents[i].waiting.is_some() && !s.waits_for_others(i) && s.hand_over(i) { s.ready.push_back(i) }
+    }
+}
+
+/// All that an agent waits for.
+pub fn Agent.before_it(a: Agent) -> Vec<u64> {
+    let out = a.after.clone()
+    for i in a.behind { out.push(i) }
+    out
+}
+
+/// The other new agents from `first` on that said which files they change, for agent `i`.
+pub fn Swarm.others_note(s: Swarm, first: u64, i: u64) -> str {
+    let out = ""
+    if s.agents.len() - first > KNOWN_OTHERS { return out }
+    for other in first..s.agents.len() {
+        if other == i || s.agents[other].files.is_empty() { continue }
+        if out.is_empty() { out.push("\n\nOther agents do other parts of this job in the same folder:") }
+        out.push("\n- ${s.agents[other].name}, which changes ${std.text.join(s.agents[other].files.map({ path => s.short_path(path) }), ", ")}")
+    }
+    out
+}
+
+/// An owned path as the agents write it.
+priv fn Swarm.short_path(s: Swarm, path: str) -> str {
+    let base = owned_path(s.folder, ".") ?? ""
+    std.text.strip_prefix(path, "$base/") ?? path
+}
+
+/// Why agent `i` may not change `path` now, if it belongs to another agent at work. Commands can still change it.
+pub fn Swarm.owner_trouble(s: Swarm, i: u64, folder: str, path: str) -> Option<str> {
+    if s.trial.on { return .None }
+    let .Some(wanted) = owned_path(folder, path) else { return .None }
+    if s.agents[i].files.any({ own => lies_in(wanted, own) }) { return .None }
+    for other in 1..s.agents.len() {
+        let a = s.agents[other]
+        if other == i || a.is_settled() || a.waiting.is_some() || !a.files.any({ own => lies_in(wanted, own) }) { continue }
+        return .Some(if i == LEAD { "$path belongs to agent ${a.id} (${a.name}) until it has ended. Wait for it first." } else { "$path belongs to another agent, \"${a.name}\", which is changing it now. Leave it as it is, and say in your reply what you need there." })
+    }
+    .None
+}
+
+/// Why agent `i` may not run `command`, if that takes away what others changed in the same folder. An agent that wanted to see how a
+/// test did before its change once put everybody's work aside with `git stash` while they were writing.
+pub fn Swarm.sweep_trouble(s: Swarm, i: u64, command: str) -> Option<str> {
+    if s.trial.on || s.agents.len() < 2 { return .None }
+    let others = false
+    for other in 1..s.agents.len() { if other != i && (s.is_at_work(other) || (i != LEAD && s.agents[other].wrote)) { others = true } }
+    if !others || !resets_folder(command) { return .None }
+    .Some("This was not run: it would also take away what other agents changed in this folder. To see how a file was, use git show HEAD:PATH. To try the project as it was, use git worktree add with a new folder outside of this one.")
+}
+
+/// Whether an agent may be changing files now: it has begun and not ended, and doesn't only wait to have its check run again.
+priv fn Swarm.is_at_work(s: Swarm, i: u64) -> bool {
+    let a = s.agents[i]
+    !a.is_settled() && a.waiting.is_none() && !a.reads_only && !a.checks_late
+}
+
+/// Agent `i` says that its check fails because of somebody else. While others are changing the same folder that is often so, and
+/// then the check runs again once they have ended. Returns whether the agent waits for that.
+pub fn Swarm.check_later(mut s: Swarm, i: u64) -> bool {
+    if s.trial.on || s.agents[i].checks_late { return false }
+    let others = false
+    for other in 1..s.agents.len() { if other != i && s.is_at_work(other) { others = true } }
+    if !others { return false }
+    s.agents[i].checks_late = true
+    s.agents[i].activity = "waits for the others to run its check again"
+    true
+}
+
+/// Runs the checks that waited, once nobody changes files any more.
+pub fn Swarm.run_late_checks(mut s: Swarm) needs { std.sys.Host, tls.Tls } {
+    if s.agents[LEAD].is_settled() { return }
+    for i in 1..s.agents.len() { if s.is_at_work(i) { return } }
+    for i in 1..s.agents.len() { if !s.agents[i].is_settled() && s.agents[i].checks_late && !s.agents[i].late_check_ran {
+        s.agents[i].late_check_ran = true
+        s.start_check(i)
+    } }
+}
+
+/// Notes that agent `i` changed code. Each agent tries only its own part, so once two have changed some, the main agent has to try
+/// the whole.
+pub fn Swarm.note_team_change(mut s: Swarm, i: u64) {
+    if i == LEAD || s.trial.on || s.fusion.on { return }
+    s.agents[i].wrote = true
+    for other in 1..s.agents.len() { if other != i && s.agents[other].wrote { s.agents[LEAD].whole_unchecked = true } }
+}
+
+// When to split a job
+
+/// The tools that a main agent looks at a job with.
+pub const LOOKS: [str; 4] = ["read", "bash", "grep", "find"]
+
+/// What the main agent hears once for each message, with the results of its first look. Said only in its instructions, models
+/// with a fast reply do even a large job alone.
+pub const TEAM_REMINDER: str = "\n\n[Liner: that was your look. If this job has more than about twenty small parts, or several large ones that don't need each other, hand it out now with one start_agents, and wait_agents in the same reply, before you read the code. If not, go on yourself.]"
+
+/// What stands behind the reports once all agents have ended and several of them changed something. A main agent that only hears it
+/// before reads and tests all of their work again, which took longer than the work itself.
+pub const TEAM_DONE: str = "\n\n[Liner: each of them has tried its own part. Run the project's tests once on all of it, look only at what a report calls open or wrong, and end.]"
+
+/// What goes along with a message when the person asks for a team.
+pub fn team_message(job: str) -> str { "$job\n\n$TEAM_ASKED" }
+pub const TEAM_ASKED: str = "[Liner: the user wants a team of agents for this. Look at it first, then split it with start_agents into parts with a title, files and a check each, and bring their work together. If it has only one part, say so and do it yourself.]"

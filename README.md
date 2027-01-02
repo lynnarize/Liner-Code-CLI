@@ -25,6 +25,7 @@ Measured on Linux over HTTPS with a fake model, so that every run is the same. T
 ## What it does
 
 - **Subagents:** the main agent starts, waits for and stops other agents, and a list shows what each one is doing.
+- **A team for large jobs:** the main agent splits a large job by itself, gives each agent a part with its own files and a title that says its job, and brings the work together. Small jobs it does alone. [How it works](liner/README.md#a-team).
 - **Tools:** read, write and edit files, search them, and run commands.
 - **Work on its own:** `liner-code work "Fix every failing test" --check "npm test" --budget 2` works in the background, for example on a server, until the check passes. [How it works](liner/README.md#work-on-its-own).
 - **The web:** agents search it and read pages, without a key. [How it works](liner/README.md#the-web).

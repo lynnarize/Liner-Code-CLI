@@ -92,11 +92,17 @@ priv fn files_of(changes: Vec<str>) -> str {
     std.text.join(names, ", ")
 }
 
-/// Asks an agent to look at its own change again. `untried` says that nothing ran since, and `more` that its commands may have changed
+/// What an agent is told to run as well in its second look, when nothing ran since its last change.
+pub const UNTRIED: str = " You have run nothing since your last change, so also run the project's tests or its check."
+
+/// The same for a main agent whose agents changed code too, since each of them tried only its own part.
+pub const UNTRIED_TEAM: str = " Your agents changed code too, and nothing ran since on all of it together, so also run the project's tests or its check on the whole."
+
+/// Asks an agent to look at its own change again. `run` is what it has to run as well, and `more` says that its commands may have changed
 /// what is not in `changes`. It is asked to run things, since agents that only thought about their change overlooked what a script shows,
 /// and to settle what it finds, since some saw the case that was wrong and left it as unlikely.
-pub fn look_again(said: Vec<str>, changes: Vec<str>, untried: bool, more: bool) -> str {
-    "[Liner: before you end, look at your change as someone who has to find what is wrong with it. This is what was asked:\n\n<task>\n${asked_text(said)}\n</task>\n\nYou changed: ${files_of(changes)}${if more { ", and your commands may have changed more" } else { "" }}. Read those parts again as they are now, and the project's rules that they touch. Go through the task sentence by sentence and find the code that does each thing it asks for. Then think of what breaks it: zero, nothing or something missing, the same thing twice, a failure halfway that leaves something half done, another order, and the other code that uses what you changed. Don't work that out in your head: run a short script that tries each thing that is asked for, also exactly at its limit, one below and one above, and say what should come by the task's words before you see what comes. Run it on the project's real parts, never on a stand-in of your own. What comes out against the task's words is a mistake, also in a case that seems unlikely.${if untried { " You have run nothing since your last change, so also run the project's tests or its check." } else { "" }} Repair what is wrong or missing, and take out what nobody asked for. If you then changed something, give your whole final answer again. If all was right, reply with only: $ALL_WELL.]"
+pub fn look_again(said: Vec<str>, changes: Vec<str>, run: str, more: bool) -> str {
+    "[Liner: before you end, look at your change as someone who has to find what is wrong with it. This is what was asked:\n\n<task>\n${asked_text(said)}\n</task>\n\nYou changed: ${files_of(changes)}${if more { ", and your commands may have changed more" } else { "" }}. Read those parts again as they are now, and the project's rules that they touch. Go through the task sentence by sentence and find the code that does each thing it asks for. Then think of what breaks it: zero, nothing or something missing, the same thing twice, a failure halfway that leaves something half done, another order, and the other code that uses what you changed. Don't work that out in your head: run a short script that tries each thing that is asked for, also exactly at its limit, one below and one above, and say what should come by the task's words before you see what comes. Run it on the project's real parts, never on a stand-in of your own. What comes out against the task's words is a mistake, also in a case that seems unlikely.$run Repair what is wrong or missing, and take out what nobody asked for. If you then changed something, give your whole final answer again. If all was right, reply with only: $ALL_WELL.]"
 }
 
 /// Asks another agent to try a change.
@@ -203,15 +209,17 @@ pub fn is_named(name: str, commands: str, changes: Vec<str>) -> bool {
 pub fn Swarm.review_change(mut s: Swarm, i: u64) needs { std.sys.Host } {
     s.agents[i].draft = s.agents[i].take_words()
     s.agents[i].reviewed = true
-    // The second look has the reminder to run something in it.
-    s.agents[i].reminded = true
+    // The agents of Fusion have a model that the main one is meant to check, not the other way round.
+    let own = s.review_of(i) == Review.Own || s.fusion.on
+    // An agent's own second look has the reminder to run something in it. Another agent tries only the one change, not the whole of a team.
+    s.agents[i].reminded = own || !s.agents[i].whole_unchecked
     let changes = std.mem.replace<Vec<str>>(mut s.agents[i].changes, [])
     // Once Git has compared the folder, `changes` has all.
     let more = !s.agents[i].before.commands.is_empty()
-    // The agents of Fusion have a model that the main one is meant to check, not the other way round.
-    if s.review_of(i) == Review.Own || s.fusion.on {
+    if own {
         if i == LEAD { s.tell(Note.Did { text: "looking at the change again before it ends" }) }
-        s.record(i, user_message(look_again(s.agents[i].said, changes, s.agents[i].unchecked, more)))
+        let run = if s.agents[i].whole_unchecked { UNTRIED_TEAM } else if s.agents[i].unchecked { UNTRIED } else { "" }
+        s.record(i, user_message(look_again(s.agents[i].said, changes, run, more)))
         s.ready.push_back(i)
         return
     }

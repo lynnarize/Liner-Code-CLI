@@ -15,10 +15,10 @@ test "a second look repeats the latest messages, and the last one always" {
 }
 
 test "an agent is told once of each file that it changed" {
-    let text = look_again(["do it"], ["a.js\n+1", "b.js\n+2", "a.js\n+3"], false, false)
+    let text = look_again(["do it"], ["a.js\n+1", "b.js\n+2", "a.js\n+3"], "", false)
     assert text.contains("You changed: a.js, b.js. Read") && text.starts_with(FROM_LINER) && !text.contains("run nothing since")
-    assert look_again(["do it"], ["a.js\n+1"], true, false).contains("run nothing since")
-    assert look_again(["do it"], ["a.js\n+1"], false, true).contains("You changed: a.js, and your commands may have changed more. Read")
+    assert look_again(["do it"], ["a.js\n+1"], UNTRIED, false).contains("run nothing since")
+    assert look_again(["do it"], ["a.js\n+1"], "", true).contains("You changed: a.js, and your commands may have changed more. Read")
 }
 
 test "DeepSeek's fast models look at their changes again without being asked to" {

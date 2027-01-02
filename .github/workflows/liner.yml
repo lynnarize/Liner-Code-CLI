@@ -82,6 +82,8 @@ jobs:
         run: node bench/score.mjs && node bench/score.mjs --hard
       - name: Fusion
         run: node bench/fusion.mjs
+      - name: A team
+        run: node bench/team.mjs
       - name: The chat
         run: node bench/chat.mjs 20
       - name: Undo and plan mode
@@ -143,6 +145,10 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 4
         run: node bench/fusion.mjs
+      - name: A team
+        if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        run: node bench/team.mjs
       - name: Trying to break it
         if: ${{ !cancelled() }}
         timeout-minutes: 8

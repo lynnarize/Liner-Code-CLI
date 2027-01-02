@@ -40,6 +40,7 @@ In the chat, Enter sends, Alt+Enter starts a new line, Esc stops the agents, Up 
 | Ctrl+V, or Alt+V | add the image on the clipboard ([Images](#images)) |
 | `!command` | run a command yourself and tell the agent what it printed; `!!command` keeps it to yourself |
 | `/model`, `/agent-model`, `/effort` | choose the main agent's model, the one of the agents it starts, and how hard they think |
+| `/team JOB`, `/team off`, `/team on` | have [a team of agents](#a-team) do a job, or stop or let Liner split large jobs by itself |
 | `/fusion`, `/fusion off` | let a fast model do the work while the main one leads it ([Fusion](#fusion)) |
 | `/provider`, `/login`, `/logout` | choose a service, and save or forget its key |
 | `/show 3`, `/stop 3` | read what agent 3 said, or stop it |
@@ -104,6 +105,29 @@ liner-code agents stop 3    # stop agent 3, and let the others go on
 ```
 
 They use a socket in `~/.liner-code-cli/run` that only you can open. It is there only while the main agent works. Windows doesn't have this yet.
+
+## A team
+
+For a large job, the main agent splits the work by itself and leads a team of agents. You don't have to ask. It takes a first look and decides: a question, one change or up to about twenty small ones it does alone. With more than that, or with several large parts that don't need each other, it starts agents that work at the same time and brings their work together.
+
+- **Each agent is shown by its job,** such as `Fix coupon limits`, and never as agent 1, 2 or 3.
+- **Files have one owner.** The main agent says which files a part changes. While that agent works, no other can write or edit them with Liner's tools. Two parts that change the same file run one after the other. A command can still change any file, except that Liner doesn't run `git stash`, `git reset --hard` and the like while they would take away the work of others.
+- **A part can wait for others.** It starts when they are done, and gets their reports. If one of them fails, it isn't started.
+- **A part can have a check,** a command such as `npm test`. Liner runs it when the agent says that it is done, and the agent repairs what fails, up to 3 times. If the cause is in files that somebody else is still changing, the check runs again once the others have ended.
+- **The whole is tried at the end.** Before the main agent ends, Liner reminds it once to run the project's tests on everything together.
+- **DeepSeek's agents look at their part again** before its check runs, which takes them about twice as long. A project's own tests miss much of what such a look finds. See "A second look" below.
+
+`/team add a dark mode to every page` asks for a team for one message, also for a job that Liner would do alone. `/team off`, `--team off` or `"team": false` in `settings.json` keeps the main agent from splitting jobs by itself, and `/team on` allows it again.
+
+**When it pays off:** a team costs more, because each agent has to read the project. These are open tasks in a small shop project, on the real Fireworks API with DeepSeek V4.1 Flash Ultra-fast at low effort, two or three runs each. These runs were without a second look, as with `--review off`. Both ways got the same number right, give or take one:
+
+| Tasks | As a team | One agent alone |
+|---|---|---|
+| 100 | 43 to 64 s, $0.38 to $0.67 | 120 to 130 s, $0.21 to $0.29 |
+| 40 | 33 to 37 s, $0.23 to $0.28 | 45 to 64 s, $0.10 to $0.13 |
+| 12 | 21 to 29 s, $0.10 to $0.12 | 22 to 32 s, $0.05 to $0.06 |
+
+So a team is about twice as fast on a large job, for about twice the price, and brings nothing on a small one. The model decides, and sometimes it splits a job of 12 tasks all the same.
 
 ## Fusion
 
@@ -385,6 +409,7 @@ What it does not cover: servers with tools, web pages that you allow, commands t
 | `src/main.blood` | Options and start-up |
 | `src/swarm.blood` | The event loop, retries, and the tools that start, wait for and stop agents |
 | `src/fusion.blood` | Fusion: the two models, the checks of tasks, and what changed in the folder |
+| `src/team.blood` | A team: titles, files with one owner, parts that wait for others, and when to split a job |
 | `src/app.blood` | The chat: keys, commands, drawing and its loop |
 | `src/transcript.blood`, `src/markdown.blood` | The chat's text, how it looks and where its lines break |
 | `src/welcome.blood` | What an empty chat shows |
@@ -448,6 +473,8 @@ A model that writes 400 tokens per turn, 2 ms apart, takes 19% of one core with 
 `node bench/images.mjs` pastes, drops and names images in the chat, goes through copies of a conversation, and sends images as another app would. A chat that was sent 9 images of 2.6 MB each peaked at 18 MB.
 
 `node bench/fusion.mjs` runs Fusion with two fake services in two formats: checks that fail, that are wrong or not allowed, changes made by commands, a service that asks for a pause, and conversations that leave Fusion.
+
+`node bench/team.mjs` runs a team with a scripted service: parts of the same file, parts that wait for others or for one that fails, files of somebody else, checks that fail because of another agent, and when the main agent is told to split a job.
 
 `node bench/work.mjs` runs `liner-code work` against agents that are wrong at first, change the same line or try to push, and through a crash, a spent budget and a service that goes away. 60 agents that each write one file take 13 seconds with 4 commands at once, most of it in Git.
 
