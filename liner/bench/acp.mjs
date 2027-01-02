@@ -140,7 +140,7 @@ try {
 	expect(done.stopReason === "end_turn" && app.text.includes(`ALL-DONE ${agents}`), `the turn ends (${JSON.stringify(done)})`);
 	const { inputTokens, cachedReadTokens, outputTokens, totalTokens } = done.usage ?? {};
 	expect(outputTokens >= agents * 7 && totalTokens === inputTokens + cachedReadTokens + outputTokens, "its tokens are those of every agent");
-	const finished = rows.filter((row) => row.status === "completed" && /^Delegation results:\n✓ Task 1: completed \(\d+\.\ds, role=agent \d+\)\nTools: .*\nDONE-\d+$/.test(text(row)));
+	const finished = rows.filter((row) => row.status === "completed" && /^Delegation results:\n✓ Task 1: completed \(\d+\.\ds, role=piece \d+\)\nTools: .*\nDONE-\d+$/.test(text(row)));
 	expect(finished.length === agents, `${finished.length} of ${agents} agents end as done`);
 	expect(rows.length === agents + 1 && rows.some((row) => text(row).includes("Task 1: interrupted")), "the stopped agent is the only other row");
 	const listed = [...app.agents.values()];
@@ -185,7 +185,7 @@ try {
 			list = await terminal();
 		}
 		const id = /^ {2}(\d+) {2}runaway: bash: sleep 47/m.exec(list)?.[1];
-		expect(id && list.includes("agent 1: "), "a second terminal lists the agents");
+		expect(id && list.includes("piece 1"), "a second terminal lists the agents");
 		socket = join(home, "run", readdirSync(join(home, "run")).find((name) => name.endsWith(".sock")));
 		expect((statSync(socket).mode & 0o777) === 0o600 && (statSync(join(home, "run")).mode & 0o777) === 0o700, "only the person can open the socket");
 		await new Promise((done) => setTimeout(done, 1200)); // a row says once a second what its agent does

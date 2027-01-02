@@ -45,10 +45,10 @@ function agentTurn(agent, turn) {
 }
 
 function leadTurn(count, turn) {
-	const tasks = Array.from({ length: count }, (_, i) => ({ name: `agent ${i + 1}`, task: `agent ${i + 1}: do the work` }));
+	const tasks = Array.from({ length: count }, (_, i) => ({ name: `piece ${i + 1}`, task: `agent ${i + 1}: do the work` }));
 	tasks.push({ name: "runaway", task: `runaway ${count}` });
 	const ids = (text) => text.startsWith("Started:\n") && text.split("\n").length === count + 2;
-	const replies = (text) => tasks.slice(0, count).every((_, i) => text.includes(`(agent ${i + 1}): done\nDONE-${i + 1}`)) && !text.includes("runaway");
+	const replies = (text) => tasks.slice(0, count).every((_, i) => text.includes(`(piece ${i + 1}): done\nDONE-${i + 1}`)) && !text.includes("runaway");
 	return [
 		{ calls: [use("start_agents", { agents: tasks }, ids)] },
 		{ calls: [use("stop_agents", { ids: [count + 1] }, "Stopped 1 agents")] },
@@ -60,7 +60,7 @@ function leadTurn(count, turn) {
 /** Starts its agents as the Liner Code app teaches: a `subagent` call for each, all in one reply. One is stopped from outside. */
 function delegateTurn(count, turn) {
 	if (turn) return { text: `DELEGATED ${count}` };
-	const calls = Array.from({ length: count }, (_, i) => use("subagent", { title: `agent ${i + 1}`, prompt: `agent ${i + 1}: do the work`, mode: "write" }, (text) => text.includes(`(agent ${i + 1}): done\nDONE-${i + 1}`)));
+	const calls = Array.from({ length: count }, (_, i) => use("subagent", { title: `piece ${i + 1}`, prompt: `agent ${i + 1}: do the work`, mode: "write" }, (text) => text.includes(`(piece ${i + 1}): done\nDONE-${i + 1}`)));
 	calls.push(use("subagent", { title: "looker", prompt: "looker 1", done_when: "you looked" }, (text) => text.includes("(looker): done\nLOOKED")));
 	calls.push(use("subagent", { title: "runaway", prompt: "runaway 1", mode: "write" }, (text) => text.includes("(runaway): stopped\nThe user stopped this agent.")));
 	return { calls };

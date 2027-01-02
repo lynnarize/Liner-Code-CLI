@@ -111,7 +111,7 @@ const cases = {
 		lead: [[hand()], "LED", "ALONE"],
 		worker: ["MADE IT"],
 		again: ["-c", "--fusion", "off"],
-		wrong: ({ lead, out }) => [...has(out, ["ALONE"]), lead[2].system.includes("You lead a fast") && "it is still told to lead", !lead[2].system.includes("You can start other agents") && "it is not told how to work", lead[2].tools.includes('"background"') && "it still has the tools of Fusion"],
+		wrong: ({ lead, out }) => [...has(out, ["ALONE"]), lead[2].system.includes("You lead a fast") && "it is still told to lead", !lead[2].system.includes("You can lead a team") && "it is not told how to work", lead[2].tools.includes('"background"') && "it still has the tools of Fusion"],
 	},
 	"work that nobody watches": {
 		unless: windows,

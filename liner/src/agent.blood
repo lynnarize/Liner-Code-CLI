@@ -72,6 +72,8 @@ pub struct Agent {
     pub begun: str = "",
     /// Whether it has changed code and run nothing since, and whether it was told so.
     pub unchecked: bool = false,
+    /// The same for the main agent, about what several of its agents changed.
+    pub whole_unchecked: bool = false,
     pub reminded: bool = false,
     /// Whether it was told how to try a change.
     pub knows_how: bool = false,
@@ -90,6 +92,18 @@ pub struct Agent {
     pub repeats: u64 = 0,
     /// Whether it was started only to look.
     pub reads_only: bool = false,
+    /// The files and folders that only it may change while it works. See `owned_path`.
+    pub files: Vec<str> = [],
+    /// The agents whose results it needs, and those that change the same files before it, by position.
+    pub after: Vec<u64> = [],
+    pub behind: Vec<u64> = [],
+    /// Whether it has changed code at all.
+    pub wrote: bool = false,
+    /// What it is told once they have ended. It has not begun while this is there.
+    pub waiting: Option<str> = .None,
+    /// Whether its check runs again once the others have ended, and whether that has begun.
+    pub checks_late: bool = false,
+    pub late_check_ran: bool = false,
     /// The tools it has called, each once.
     pub used: Vec<str> = [],
     /// Why it failed, in one word: the model's stop reason, `max_turns`, or empty for anything else.
@@ -153,6 +167,7 @@ pub fn Agent.revive(mut a: Agent) {
     a.rounds = []
     a.repeats = 0
     a.unchecked = false
+    a.whole_unchecked = false
     a.reminded = false
     a.changes = []
     a.before = Earlier {}

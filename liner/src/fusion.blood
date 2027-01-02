@@ -37,6 +37,8 @@ pub struct Fusion {
     pub endpoint: Option<Endpoint> = .None,
     /// Like `Swarm.hold_ns`, for the service of the started agents.
     pub hold_ns: u64 = 0,
+    /// Without Fusion, whether the main agent is told when to split a job among agents of its own model.
+    pub splits: bool = true,
     /// By the position of their agent.
     priv briefs: Map<u64, Brief> = Map.new(),
     /// New agents that wait until Git has looked at the folder.
@@ -121,12 +123,12 @@ start_agents returns when they have ended, with their reports, whether the check
 /// What a started agent is told in Fusion.
 pub const SIDEKICK_NOTE: str = "Another agent gave you this task and sees only your final reply, so say in a few lines what you found or decided, what you are unsure of, and plainly what did not work. That agent is shown your changes, so don't repeat them. Other agents may be working in the same folder: touch only the files your task is about. Work quickly: read what you need, make the change, and end. When you end, Liner runs the check of your task, if it has one, and tells you if it fails. Never make it pass by weakening, skipping or deleting tests. If the check itself is wrong or can't pass, begin your reply with CHECK IS WRONG and say why."
 
-/// `system` with what a main agent is told for this sidekick, or for none. The system prompt of an earlier version may have
+/// `system` with what a main agent is told for this sidekick, or for none. Without one, `splits` says whether it hands out large jobs by itself. The system prompt of an earlier version may have
 /// neither text.
-pub fn with_lead_note(system: str, depth: Option<Depth>) -> str {
-    let wanted = if depth is .Some(d) { fusion_note(d) } else { LEAD_NOTE }
+pub fn with_lead_note(system: str, depth: Option<Depth>, splits: bool = true) -> str {
+    let wanted = if depth is .Some(d) { fusion_note(d) } else if splits { LEAD_NOTE } else { LONE_NOTE }
     if system.contains(wanted) { return system.clone() }
-    for old in [LEAD_NOTE, fusion_note(Depth.Exact), fusion_note(Depth.Goal), fusion_note(Depth.Open)] {
+    for old in [LEAD_NOTE, LONE_NOTE, fusion_note(Depth.Exact), fusion_note(Depth.Goal), fusion_note(Depth.Open)] {
         if system.contains(old) { return system.replace(old, wanted) }
     }
     if depth is .Some(_) { "$system\n\n$wanted" } else { system.clone() }
@@ -140,7 +142,7 @@ pub fn fusion_tools() -> Vec<ToolSpec> {
             ToolSpec {
                 name: "start_agents",
                 description: "Hand work to one agent or more, each with your tools except the ones for agents. They share your working folder but see only their task, so put everything they need in it. Returns once all of them have ended: their reports, whether their checks passed, and what they changed.",
-                schema: r#"{"type":"object","properties":{"agents":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","description":"A few words"},"task":{"type":"string"},"check":{"type":"string","description":"A shell command that passes only once this task is done, as narrow and quick as possible. Leave it out only if no command can tell."}},"required":["name","task"]}},"background":{"type":"boolean","description":"Return their ids at once, to do something else meanwhile. wait_agents then gives their reports."}},"required":["agents"]}"#,
+                schema: agents_schema(true),
             }
         })
     }
@@ -151,7 +153,7 @@ pub fn fusion_tools() -> Vec<ToolSpec> {
 
 /// Starts Fusion with `sidekick`, or ends it. Only between two messages, since it changes what the main agent was told.
 pub fn Swarm.fuse(mut s: Swarm, sidekick: Option<Sidekick>, endpoint: Option<Endpoint>) needs { std.sys.Host } {
-    s.fusion = Fusion { on: sidekick.is_some(), sidekick: sidekick.clone(), endpoint: endpoint.clone() }
+    s.fusion = Fusion { on: sidekick.is_some(), sidekick: sidekick.clone(), endpoint: endpoint.clone(), splits: s.fusion.splits }
     if sidekick is .None {
         s.worker.provider = s.lead.provider.clone()
         s.worker.model = s.lead.model.clone()
@@ -171,9 +173,16 @@ pub fn Swarm.apply_fusion(mut s: Swarm) needs { std.sys.Host } {
         s.worker.effort = k.effort.clone()
     }
     s.worker.system = if s.fusion.on { s.worker.system.replace(WORKER_NOTE, SIDEKICK_NOTE) } else { s.worker.system.replace(SIDEKICK_NOTE, WORKER_NOTE) }
-    let system = with_lead_note(s.lead.system, depth)
+    let system = with_lead_note(s.lead.system, depth, s.fusion.splits)
     s.set_system(system)
     s.offer_tools()
+}
+
+/// Sets whether the main agent hands out large jobs by itself. Only between two messages, as `fuse`.
+pub fn Swarm.split_jobs(mut s: Swarm, splits: bool) needs { std.sys.Host } {
+    if s.fusion.splits == splits { return }
+    s.fusion.splits = splits
+    s.apply_fusion()
 }
 
 /// The service that agent `i` uses.
@@ -198,13 +207,16 @@ pub fn Swarm.reach_sidekick(mut s: Swarm) -> str needs { http.HostLookup, std.sy
     }
 }
 
+/// Whether Liner runs a check of an agent's work when it ends.
+pub fn Swarm.has_check(s: Swarm, i: u64) -> bool { if s.fusion.briefs.lookup(i) is .Some(brief) { !brief.check.is_empty() } else { false } }
+
 /// Remembers the check of an agent that starts, and returns what the agent is told.
 pub fn Swarm.brief(mut s: Swarm, i: u64, task: Task) -> str {
     let check = task.check.trim().clone()
-    s.fusion.briefs.insert(i, Brief { check: check.clone() })
+    if s.fusion.on || !check.is_empty() { s.fusion.briefs.insert(i, Brief { check: check.clone() }) }
     let said = s.agents[LEAD].said.clone()
     // The main agent would otherwise have to type it again, slowly and never quite the same.
-    let words = if said.is_empty() { "" } else { said[said.len() - 1].clone() }
+    let words = if said.is_empty() || !s.fusion.on { "" } else { said[said.len() - 1].clone() }
     if words.len() > SHOWN_WORDS { words = "${words[0..words.floor_char_boundary(SHOWN_WORDS)]}\n[cut]" }
     let out = if words.is_empty() { task.task.clone() } else { "What the user asked for, word for word:\n\n<user>\n$words\n</user>\n\nYour task, which may be only a part of it:\n\n${task.task}" }
     if !check.is_empty() { out.push("\n\nThe check of your task, which Liner runs when you end:\n\n$check") }
@@ -273,7 +285,7 @@ pub fn Swarm.look(mut s: Swarm, i: u64, call: u64, script: str) {
 
 /// Whether the main agent can hear of its agents now. When it can't, Git compares the folder first.
 pub fn Swarm.knows_changes(mut s: Swarm) -> bool needs { std.sys.Env } {
-    if !s.fusion.on || s.fusion.before.is_empty() || s.fusion.changed.is_some() { return true }
+    if s.fusion.before.is_empty() || s.fusion.changed.is_some() { return true }
     if !s.fusion.comparing {
         s.fusion.comparing = true
         s.look(LEAD, COMPARING, compare_script(s.look_folder(""), s.fusion.before))
@@ -281,16 +293,17 @@ pub fn Swarm.knows_changes(mut s: Swarm) -> bool needs { std.sys.Env } {
     false
 }
 
-/// Counts a round of the main agent's own work.
-pub fn Fusion.count_round(mut f: Fusion, hands_over: bool) {
+/// Counts a round of the main agent's own work. `looks` says that nothing may change now, so there is no work to hand out.
+pub fn Fusion.count_round(mut f: Fusion, hands_over: bool, looks: bool = false) {
     f.rounds = if hands_over { 0 } else { f.rounds + 1 }
-    f.reminds = f.on && (f.rounds == 1 || (f.rounds > 0 && f.rounds % OWN_ROUNDS == 0))
+    f.reminds = if f.on { f.rounds == 1 || (f.rounds > 0 && f.rounds % OWN_ROUNDS == 0) } else { f.splits && !looks && f.rounds == 1 }
 }
 
 /// What goes behind the first result of such a round, if anything.
 pub fn Fusion.take_reminder(mut f: Fusion) -> str {
     if !f.reminds { return "" }
     f.reminds = false
+    if !f.on { return TEAM_REMINDER }
     if f.rounds == 1 { return "\n\n[Liner: that was your look. If this takes more than a few lines, or its cause is not clear yet, hand it over now with start_agents, before you think it through. Your agents find out the rest.]" }
     "\n\n[Liner: you have worked on this yourself for ${f.rounds} rounds. If more than a few lines are left to do, or the cause is not clear yet, hand it over now with start_agents, together with what you have found.]"
 }
@@ -370,6 +383,7 @@ pub fn Swarm.note_change(mut s: Swarm, i: u64, tool: Tool, result: ToolResult) {
     if !result.error { if tool is (Tool.Write { path, .. } | Tool.Edit { path, .. }) {
         if can_break(path) {
             s.agents[i].unchecked = true
+            s.note_team_change(i)
             if s.review != Review.Off && !s.agents[i].reviewed && !s.trial.on { s.agents[i].changes.push("$path\n${shown_change(diff_of(tool))}") }
         }
     } }
@@ -426,19 +440,26 @@ pub fn Swarm.take_changes(mut s: Swarm, i: u64) -> str {
 /// An agent has said its last words. Its check says whether it is done.
 pub fn Swarm.check_work(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
     s.agents[i].tries = 0
-    let words = s.agents[i].take_words()
+    let words = s.last_words(i)
     let brief = s.fusion.briefs.lookup(i) ?? Brief {}
     if brief.check.is_empty() {
         s.settle(i, State.Done, words)
         return
     }
-    if words.trim().starts_with(CHECK_IS_WRONG) {
-        s.settle(i, State.Failed, words)
+    let is_wrong = words.trim().starts_with(CHECK_IS_WRONG)
+    brief.words = words.clone()
+    s.fusion.briefs.insert(i, move brief)
+    if is_wrong {
+        if !s.check_later(i) { s.settle(i, State.Failed, words) }
         return
     }
+    s.start_check(i)
+}
+
+/// Runs the check of an agent, or asks the person first.
+pub fn Swarm.start_check(mut s: Swarm, i: u64) needs { std.sys.Host, tls.Tls } {
+    let brief = s.fusion.briefs.lookup(i) ?? Brief {}
     let tool = Tool.Bash { command: brief.check.clone() }
-    brief.words = words
-    s.fusion.briefs.insert(i, move brief)
     s.agents[i].activity = "its check runs"
     if s.guard.allows(tool) {
         s.run_check(i, tool)
@@ -462,7 +483,11 @@ pub fn Swarm.on_check(mut s: Swarm, done: Finished) needs { std.sys.Host, tls.Tl
     if s.agents[i].is_settled() { return }
     let brief = s.fusion.briefs.lookup(i) ?? Brief {}
     if !done.result.error {
-        s.settle(i, State.Done, "${brief.words}\n\nIts check passed.")
+        s.settle(i, State.Done, if s.agents[i].checks_late { "${brief.words}\n\nIts check was run again after the other agents had ended, and passed." } else { "${brief.words}\n\nIts check passed." })
+        return
+    }
+    if s.agents[i].checks_late {
+        s.settle(i, State.Failed, "${brief.words}\n\nIts check was run again after the other agents had ended, and still fails: ${brief.check}\n\nIt printed:\n\n${last_part(done.result.text)}")
         return
     }
     brief.repairs += 1

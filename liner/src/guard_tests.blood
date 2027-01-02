@@ -96,6 +96,13 @@ test "what a Git command could destroy is seen however it is written" {
     }
 }
 
+test "what puts the whole folder back is told from what looks or takes one file" {
+    for command in ["git stash", "cd /w && git stash 2>&1 | head -2 && npm test; git stash pop", "git stash push -u", "git -C /w stash -u", "git reset --hard", "git clean -fd", "git checkout .", "git checkout -- .", "git restore .", "git checkout -f main"] {
+        assert resets_folder(command)
+    }
+    for command in ["git stash list", "git stash pop", "git stash show -p", "git reset a.js", "git clean -n", "git checkout -- a.js", "git restore a.js", "git show HEAD:a.js", "git diff --stat", "echo stash", "ls"] { assert !resets_folder(command) }
+}
+
 test "no earlier yes covers a forced push, and a yes to git covers no lost work" {
     provide { std.sys.Host } {
         let g = Guard.new(Rule.Ask, "/tmp")
