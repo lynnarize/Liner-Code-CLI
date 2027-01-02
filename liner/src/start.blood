@@ -69,14 +69,18 @@ pub fn saved_start(folder: str, saved: Saved, agent_model: Option<str>) -> Start
     let was = ""
     if saved.setup.system.contains("\n\nWorking folder: $folder\n") || saved.setup.system.ends_with("\n\nWorking folder: $folder") { was = folder.clone() }
     for text in saved.said { if text.starts_with(MOVED) { was = text[MOVED.len() + 1..text.len()].clone() } }
+    // The agents that go on were asked with this. Another prompt would not fit their conversations.
+    let worker = worker_setup(folder, saved.setup, agent_model ?? saved.setup.model)
+    if saved.left is .Some(left) { if left.worker is .Some(old) { if old.provider == saved.setup.provider { worker = Setup { model: (agent_model ?? old.model).clone(), ..old.clone() } } } }
     Start {
+        left: saved.left.clone(),
         news: if was == folder { [] } else { [moved_message(folder)] },
-        worker: worker_setup(folder, saved.setup, agent_model ?? saved.setup.model),
+        worker,
         lead: saved.setup.clone(),
         session: saved.session.clone(),
         messages: saved.messages.clone(),
         said: saved.said.clone(),
-        first_id: saved.next_id,
+        first_id: if saved.left is .Some(left) { left.first_id } else { saved.next_id },
     }
 }
 

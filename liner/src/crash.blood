@@ -1,0 +1,314 @@
+/// Going on after a crash. Everything that agents say and get is in the session file as it happens, so the next Liner can
+/// bring them all back: each with its conversation and its number, and the main agent still waiting for the same ones.
+///
+/// A turn of the main agent begins with a line in the file and ends with another. Where the second is missing, Liner
+/// died, or its terminal was closed. What the person stopped has both.
+namespace liner
+
+/// What was going on when Liner died.
+pub struct Left {
+    /// What the person had said to begin it.
+    message: str = "",
+    /// The agents that the turn had started, in order. The first has the number `first_id`.
+    pub agents: Vec<LeftAgent> = [],
+    pub first_id: u64,
+    /// What they were asked with.
+    pub worker: Option<Setup> = .None,
+    /// What calls of the main agent's last reply waited for, and what had come of others.
+    waits: Vec<LeftWait> = [],
+    results: Vec<(u64, ToolResult)> = [],
+    /// How often it has gone on since any agent got an answer. It may be what it goes on with that Liner dies of.
+    pub tries: u64 = 0,
+}
+
+pub struct LeftAgent {
+    pub name: str,
+    /// How it had ended, or empty while it worked.
+    pub state: str = "",
+    outcome: str = "",
+    reported: bool = false,
+    reads_only: bool = false,
+    check: str = "",
+    /// Its messages that the model still sees.
+    pub messages: Vec<str> = [],
+    said: Vec<str> = [],
+    results: Vec<(u64, ToolResult)> = [],
+}
+
+priv struct LeftWait {
+    call: u64,
+    agents: Vec<u64>,
+    first: bool,
+}
+
+/// How often work goes on by itself that gets nowhere.
+pub const MOST_RESTARTS: u64 = 3
+
+/// Whether a line of a session file only says how far a turn is.
+pub fn is_of_turn(line: str) -> bool {
+    for kind in ["turn", "again", "worker", "ended", "wait", "reported", "result"] { if line.starts_with("{\"type\":\"$kind\"") { return true } }
+    false
+}
+
+/// What the lines of a session file say was going on at their end, or `None` when the last turn had ended.
+pub fn left_in(lines: Vec<str>) -> Option<Left> {
+    let from = lines.len()
+    while from > 0 {
+        from -= 1
+        if lines[from].starts_with("{\"type\":\"ended\",\"agent\":0,") { return .None }
+        if lines[from].starts_with("{\"type\":\"turn\"") { break }
+    }
+    if from == 0 { return .None }
+    let left = Left { first_id: 1 }
+    for i in 1..from {
+        // The model of the agents can be older than the turn.
+        if lines[i].starts_with("{\"type\":\"worker\"") { let _ = try left.read(lines[i]) }
+        if lines[i].starts_with("{\"type\":\"agent\"") { left.first_id = std.num.max(left.first_id, (std.json.Cursor.new(lines[i]).u64_or("agent", 0) ?? 0) + 1) }
+    }
+    // A crash can leave a line half written.
+    for i in from + 1..lines.len() { let _ = try left.read(lines[i]) }
+    .Some(left)
+}
+
+priv fn Left.read(mut left: Left, line: str) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    let id = root.u64_or("agent", 0)?
+    let kind = root.str_or("type", "")?
+    if kind == "agent" {
+        // Numbers have no gaps, unless a line was lost. Such an agent can't go on.
+        while left.first_id + left.agents.len() < id { left.agents.push(LeftAgent { name: "lost", state: "failed", outcome: "Nothing is left of it.", reported: true }) }
+        left.agents.push(LeftAgent { name: root.str_or("name", "")?, reads_only: root.u64_or("looks", 0)? == 1, check: root.str_or("check", "")? })
+        return
+    }
+    if kind == "again" { left.tries += 1 }
+    if kind == "worker" {
+        left.worker = .Some(Setup { provider: root.field("provider")?.as_str()?, model: root.field("model")?.as_str()?, effort: root.field("effort")?.as_str()?, system: root.field("system")?.as_str()?, tools: raw_of(root, "tools")? })
+    }
+    if kind == "wait" { left.waits.push(LeftWait { call: root.u64_or("call", 0)?, agents: numbers_in(root)?, first: root.u64_or("first", 0)? == 1 }) }
+    if kind == "reported" { for other in numbers_in(root)? { if other >= left.first_id && other - left.first_id < left.agents.len() { left.agents[other - left.first_id].reported = true } } }
+    if kind == "message" && raw_of(root, "message")?.starts_with(FROM_MODEL) { left.tries = 0 }
+    if id == 0 {
+        if kind == "message" {
+            if left.message.is_empty() { for part in parts_in(raw_of(root, "message")?)? { if part is Part.User { text } { if !is_note(text) { left.message = text.clone() } } } }
+            left.waits = []
+            left.results = []
+        }
+        if kind == "result" { if result_in_line(root)? is .Some(known) { left.results.push(known) } }
+        return
+    }
+    if id < left.first_id || id - left.first_id >= left.agents.len() { return }
+    left.agents[id - left.first_id].read(root, kind)?
+}
+
+priv fn LeftAgent.read(mut a: LeftAgent, root: std.json.Cursor, kind: str) fails { std.json.Bad } {
+    if kind == "message" {
+        let message = raw_of(root, "message")?
+        for part in parts_in(message)? { if part is Part.User { text } { if !is_note(text) { a.said.push(text.clone()) } } }
+        a.messages.push(message)
+        a.results = []
+    }
+    // What `Swarm.compact` did then.
+    if kind == "compacted" { a.messages = [notes_message(a.said, root.field("notes")?.as_str()?, pictures_in(std.text.join(unanswered_of(a.messages), ",")))] }
+    if kind == "result" { if result_in_line(root)? is .Some(known) { a.results.push(known) } }
+    if kind == "ended" {
+        a.state = root.str_or("state", "stopped")?
+        a.outcome = root.str_or("outcome", "")?
+        // It needs no conversation any more.
+        a.messages = []
+        a.results = []
+    }
+}
+
+/// The messages behind the model's last one.
+pub fn unanswered_of(messages: Vec<str>) -> Vec<str> {
+    let from = messages.len()
+    while from > 0 && !messages[from - 1].starts_with(FROM_MODEL) { from -= 1 }
+    messages.slice(from, messages.len())
+}
+
+priv fn raw_of(root: std.json.Cursor, name: str) -> str fails { std.json.Bad } { std.bytes.to_str(root.field(name)?.raw()?) ?? "" }
+
+priv fn numbers_in(root: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
+    let out: Vec<u64> = []
+    let all = root.field("agents")?
+    while all.next_elem()? is .Some(one) { out.push(one.as_u64()?) }
+    out
+}
+
+priv fn result_in_line(root: std.json.Cursor) -> Option<(u64, ToolResult)> fails { std.json.Bad } {
+    let call = root.u64_or("call", 0)?
+    for part in parts_in(raw_of(root, "message")?)? { if part is Part.Result { result, .. } { return .Some((call, result.clone())) } }
+    .None
+}
+
+/// How many of its agents were at work.
+pub fn Left.working(left: Left) -> u64 {
+    let n: u64 = 0
+    for a in left.agents { if a.state.is_empty() { n += 1 } }
+    n
+}
+
+// One Liner at a time
+
+/// Makes sure that no other Liner works on this conversation, until `let_go`. Returns whether that is so. The system lets
+/// go by itself when Liner dies.
+pub fn Swarm.take_hold(mut s: Swarm) -> bool needs { std.sys.Host } {
+    if s.hold.is_some() { return true }
+    let folder = joined(home_folder(), "run")
+    let _ = try std.sys.Fs.make_dir_all(home_folder())
+    let _ = try std.sys.Fs.create_dir_mode(folder, 448)
+    let got: Result<Option<std.sys.Fs.Lock>, std.sys.IoError> = try std.sys.Fs.try_lock_path(joined(folder, s.session.id))
+    // Where files can't be locked, work goes on without this.
+    let .Ok(maybe) = move got else { return true }
+    let .Some(lock) = move maybe else { return false }
+    let old = std.mem.replace<Option<std.sys.Fs.Lock>>(mut s.hold, .Some(move lock))
+    if move old is .Some(stale) { std.sys.Fs.Lock.release(move stale) }
+    true
+}
+
+pub fn Swarm.let_go(mut s: Swarm) needs { std.sys.Host } {
+    let old = std.mem.replace<Option<std.sys.Fs.Lock>>(mut s.hold, .None)
+    if move old is .Some(lock) { std.sys.Fs.Lock.release(move lock) }
+}
+
+/// What the person hears when they can't go on here.
+pub const AT_WORK_ELSEWHERE: str = "this conversation is at work in another liner-code, so go on there, or stop it first"
+
+// Going on
+
+/// Goes on with what a crash cut off: the main agent, and every agent that was at work. Returns how many of those there
+/// are, or `None` if nothing was cut off.
+pub fn Swarm.pick_up(mut s: Swarm) -> Option<u64> needs { std.sys.Host, tls.Tls } {
+    let .Some(left) = std.mem.replace<Option<Left>>(mut s.left, .None) else { return .None }
+    let _ = s.take_hold()
+    s.tell_keeper()
+    s.session.turn_goes_on()
+    s.agents[LEAD].revive()
+    s.fresh_ns = std.sys.Clock.now()
+    s.todo_is_new = !s.todo.is_empty()
+    s.undo.hear_again(left.message)
+    // Thinking only fits behind the prompt and the model that it was written for.
+    let same = if left.worker is .Some(old) { old.provider == s.worker.provider && old.model == s.worker.model && old.system == s.worker.system && old.tools == s.worker.tools } else { false }
+    for a in left.agents {
+        let i = s.add_agent(a.name)
+        s.agents[i].reads_only = a.reads_only
+        s.agents[i].reported = a.reported
+        s.agents[i].said = a.said.clone()
+        if !a.state.is_empty() {
+            s.agents[i].state = if a.state == "done" { State.Done } else if a.state == "failed" { State.Failed } else { State.Stopped }
+            s.agents[i].outcome = a.outcome.clone()
+            continue
+        }
+        for message in if same { a.messages.clone() } else { all_portable(a.messages) } { s.agents[i].add_message(message) }
+        if !a.check.is_empty() { s.brief_again(i, a.check) }
+    }
+    let working = left.working()
+    if working > 0 { s.door.open() }
+    s.pick_up_lead(left)
+    for at in 0..left.agents.len() { if left.agents[at].state.is_empty() { s.pick_up_agent(at + 1, left.agents[at]) } }
+    s.answer_waits()
+    .Some(working)
+}
+
+priv fn Swarm.pick_up_lead(mut s: Swarm, left: Left) needs { std.sys.Host, tls.Tls } {
+    let messages = messages_of(s.agents[LEAD])
+    if messages.is_empty() { s.ready.push_back(LEAD) } else if !s.recall(LEAD, messages, left.results) { return }
+    for wait in left.waits {
+        if !s.agents[LEAD].lacks_result(wait.call) { continue }
+        let ids: Vec<u64> = []
+        for id in wait.agents { if s.index_of(id) is .Some(i) { ids.push(i) } }
+        if !ids.is_empty() { s.waits.push(Wait { call: wait.call, ids, first: wait.first }) }
+    }
+    s.agents[LEAD].give_up_results_but(s.waits.map({ wait => wait.call }), CUT_OFF)
+    s.resume(LEAD)
+}
+
+priv fn Swarm.pick_up_agent(mut s: Swarm, i: u64, a: LeftAgent) needs { std.sys.Host, tls.Tls } {
+    // A review begins again when the agent whose change it is about ends.
+    if a.name == "review" || a.name.starts_with("review of ") {
+        s.agents[i].reported = true
+        s.settle(i, State.Stopped, "It was stopped before it finished.")
+        return
+    }
+    if s.agents[i].history.is_empty() {
+        s.settle(i, State.Failed, "Liner was stopped before it began.")
+        return
+    }
+    if !s.recall(i, messages_of(s.agents[i]), a.results) { return }
+    s.agents[i].give_up_results(CUT_OFF)
+    s.resume(i)
+}
+
+/// Brings an agent to where the last of its messages left it. Returns whether calls of it wait for their results.
+priv fn Swarm.recall(mut s: Swarm, i: u64, messages: Vec<str>, known: Vec<(u64, ToolResult)>) -> bool needs { std.sys.Host, tls.Tls } {
+    s.recall_changes(i, messages)
+    let last = messages[messages.len() - 1]
+    let calls = calls_in(last) ?? []
+    if !calls.is_empty() {
+        s.agents[i].recall_calls(calls, known)
+        return true
+    }
+    if last.starts_with(FROM_MODEL) {
+        // It had said its last words.
+        for part in parts_in(last) ?? [] { if part is Part.Model { text } { s.agents[i].reply.text.push(text) } }
+        s.end_agent(i)
+    } else { s.ready.push_back(i) }
+    false
+}
+
+/// Finds out again what an agent changed for its latest task, and whether it has tried that.
+priv fn Swarm.recall_changes(mut s: Swarm, i: u64, messages: Vec<str>) {
+    let tools: Map<str, Tool> = Map.new()
+    for message in messages {
+        for part in parts_in(message) ?? [] {
+            match part {
+                Part.User { text } => if text == CHECK_FIRST { s.agents[i].reminded = true } else if is_second_look(text) {
+                    s.agents[i].reviewed = true
+                    s.agents[i].reminded = true
+                    s.agents[i].changes = []
+                } else if !is_note(text) {
+                    s.agents[i].reviewed = false
+                    s.agents[i].reminded = false
+                    s.agents[i].unchecked = false
+                    s.agents[i].changes = []
+                },
+                Part.Call { call } => { let _ = tools.insert(call.id.clone(), tool_of(call)) },
+                Part.Result { id, result } => if tools.lookup(id) is .Some(tool) {
+                    s.note_change(i, tool, result)
+                    if tool is Tool.Bash { .. } { if !looks_only(tool) { s.agents[i].unchecked = false } }
+                },
+                _ => (),
+            }
+        }
+    }
+}
+
+/// The messages of an agent, one by one.
+pub fn messages_of(a: Agent) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = std.json.Cursor.new("[${a.history.to_str() ?? ""}]")
+    while (all.next_elem() ?? .None) is .Some(message) { out.push(std.bytes.to_str(message.raw() ?? []) ?? "") }
+    out
+}
+
+priv fn with_agents(n: u64) -> str { if n == 0 { "" } else if n == 1 { " with the agent that was at work" } else { " with all $n agents that were at work" } }
+
+/// Goes on in the chat with what was cut off, and says so.
+pub fn App.go_on(mut a: App, mut s: Swarm) needs { std.sys.Host, tls.Tls } {
+    let .Some(left) = s.left.clone() else { return }
+    let who = with_agents(left.working())
+    if !s.take_hold() {
+        a.transcript.add(Kind.Trouble, AT_WORK_ELSEWHERE)
+        return
+    }
+    if left.tries >= MOST_RESTARTS {
+        a.transcript.add(Kind.Trouble, "Liner was cut off here ${left.tries + 1} times in a row, so this waits for you. Your next message goes on$who.")
+        return
+    }
+    if !s.endpoint.trouble.is_empty() {
+        a.transcript.add(Kind.Trouble, "Liner was cut off in the middle of this, and can't go on yet: ${s.endpoint.trouble}. Your next message goes on$who.")
+        return
+    }
+    let _ = s.pick_up()
+    a.transcript.add(Kind.Info, "Liner was cut off in the middle of this. It goes on$who. Esc stops it.")
+}

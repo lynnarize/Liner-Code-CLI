@@ -86,6 +86,8 @@ jobs:
         run: node bench/chat.mjs 20
       - name: Undo and plan mode
         run: node bench/plan.mjs
+      - name: Going on after a crash
+        run: node bench/crash.mjs 20
       - name: Another app
         run: node bench/acp.mjs 20
       - name: Images and copies
@@ -147,6 +149,10 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 8
         run: node bench/break.mjs
+      - name: Going on after a crash
+        if: ${{ !cancelled() }}
+        timeout-minutes: 4
+        run: node bench/crash.mjs 20
       - name: The web, a proxy and servers with tools
         if: ${{ !cancelled() }}
         timeout-minutes: 3

@@ -593,6 +593,11 @@ pub fn App.send(mut a: App, mut s: Swarm, text: str) needs { std.sys.Host, tls.T
         a.editor.set_text(text.clone())
         return
     }
+    if !s.take_hold() {
+        a.transcript.add(Kind.Trouble, AT_WORK_ELSEWHERE)
+        a.editor.set_text(text.clone())
+        return
+    }
     a.plan_from_ns = 0
     a.transcript.add(Kind.User, with_marks(short_form(text), pictures))
     for line in news { a.transcript.add(Kind.Info, line) }
@@ -742,6 +747,7 @@ priv fn App.resume(mut a: App, mut s: Swarm, folder: str, id: str) needs { std.s
         a.transcript.clear()
         a.calls.clear()
         a.replay(saved)
+        a.go_on(mut s)
     } catch {
         Stop { why } => a.transcript.add(Kind.Trouble, why),
         SessionError { why } => a.transcript.add(Kind.Trouble, why),
@@ -1688,7 +1694,11 @@ pub fn run_app(mut s: Swarm, mut a: App) -> u8
         rt.step_bytes(scratch[0..0], host.now(), mut events)
         for event in events {
             if rt.route_event(event) is .Some(_) { continue }
-            if a.on_event(mut s, event, rt.rx.view_of()) == After.Quit { return 0 }
+            if a.on_event(mut s, event, rt.rx.view_of()) == After.Quit {
+                // Who leaves means to stop. A closed terminal doesn't come by here, and its agents go on with the next start.
+                let _ = s.interrupt()
+                return 0
+            }
             a.show_question(s)
             a.update_menu(s)
             rt.mark_dirty()

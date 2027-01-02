@@ -12,7 +12,11 @@ pub fn run_once(mut s: Swarm, settings: Settings) -> u8 needs { std.sys.Host, st
     while s.is_busy() && !interrupted {
         s.step(SIGNAL_TICK_NS)?
         for note in s.take_notes() { print_note(note, mut mid_line) }
-        interrupted = std.sys.Signals.try_recv(signals)? is .Some(_)
+        if std.sys.Signals.try_recv(signals)? is .Some(signal) {
+            interrupted = true
+            // Ctrl-C means to stop. After anything else, the next start goes on with the agents.
+            if signal == std.sys.Signal.Int { let _ = s.interrupt() }
+        }
     }
     if mid_line { let _ = try std.sys.Stdio.write_out("\n") }
     let u = s.usage

@@ -32,6 +32,7 @@ priv struct Args {
     @cli.Command(last_wins: true, value_name: "N", help: "with work: how many tokens it may use, for models without a known price") max_tokens: Option<u64>,
     @cli.Command(last_wins: true, value_name: "N", help: "with work: how long it may take (default: 8)") hours: Option<str>,
     @cli.Command(last_wins: true, value_name: "COMMAND", help: "with work: makes a new copy of the project ready, such as npm ci. LINER_PROJECT names the original") setup: Option<str>,
+    @cli.Command(last_wins: true, value_name: "ID", help: "for Liner itself, which starts the chat again with this after a crash") kept: Option<str>,
     @cli.Command(help: "print the version") version: bool,
 }
 
@@ -55,10 +56,16 @@ priv fn prompt_of(args: Args) -> str needs { std.sys.Stdio } fails { Stop } {
     text
 }
 
-priv fn run(args: Args) -> u8
+priv fn run(given: Args) -> u8
     needs { std.sys.Host, std.sys.Threads, http.HostLookup, tls.Tls, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, Pipes }
     fails { Stop, SessionError, std.sys.IoError }
 {
+    let args = given.clone()
+    if args.kept is .Some(id) { if id != KEPT_NEW {
+        // It goes on with this, whatever it was first started for.
+        args.resume = .Some(id.clone())
+        args.message = []
+    } }
     if args.prompt.is_none() && is_agents_command(args.message) { return run_agents(args.message, std.sys.Fs.resolve(".")?)? }
     if args.prompt.is_none() && is_update_command(args.message) { return update()? }
     let settings = load_settings()?
@@ -68,6 +75,9 @@ priv fn run(args: Args) -> u8
     if !works && (args.check.is_some() || args.budget.is_some() || args.max_tokens.is_some() || args.hours.is_some() || args.setup.is_some()) {
         fail Stop { why: "--check, --setup, --budget, --max-tokens and --hours go with work: liner-code work \"the goal\" --check \"npm test\" --budget 2" }
     }
+    let for_app = args.message.len() == 1 && args.message[0] == "acp" && args.prompt.is_none()
+    let chat = args.prompt.is_none() && !works && !for_app && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    if chat && args.kept.is_none() && !on_windows() { if keep_chat() is .Some(code) { return code } }
     let trusted: Result<tls.TrustStore, tls.Error> = try load_roots(args.ca_file)
     let .Ok(roots) = move trusted else { fail Stop { why: "could not load the trusted certificates" } }
     let limits = Limits {
@@ -82,7 +92,6 @@ priv fn run(args: Args) -> u8
     if works && is_about_work(args.message) { return tend_work(args.message, asked, folder)? }
     if args.fusion.is_some() && args.agent_model.is_some() { fail Stop { why: "--fusion names the model of the agents already, so leave out --agent-model" } }
     if args.fusion_effort.is_some() && args.fusion.is_none() && settings.fusion.is_empty() { fail Stop { why: "--fusion-effort goes with --fusion" } }
-    let for_app = args.message.len() == 1 && args.message[0] == "acp" && args.prompt.is_none()
     if args.plan && (works || for_app) { fail Stop { why: "--plan is for the chat and for --prompt" } }
     settings.sandbox = args.sandbox.clone() ?? settings.sandbox
     let boxing = boxing_named(settings.sandbox)?
@@ -115,7 +124,6 @@ priv fn run(args: Args) -> u8
     let extras = load_extras(folder)
     let start = if saved is .Some(old) { saved_start(folder, old, args.agent_model) } else { new_start(folder, choice, extras)? }
 
-    let chat = args.prompt.is_none() && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
     let endpoint = connect(provider)?
     if !chat && !endpoint.trouble.is_empty() {
         fail Stop { why: if endpoint.key.is_empty() && !provider.key_name.is_empty() { "${endpoint.trouble}: set ${provider.key_name}, or open the chat and type /login" } else { endpoint.trouble.clone() } }
@@ -132,6 +140,7 @@ priv fn run(args: Args) -> u8
         if args.effort is .Some(effort) { if effort != swarm.effort() { swarm.set_effort(effort) } }
     }
     swarm.can_undo = true
+    swarm.is_kept = args.kept.is_some()
     swarm.review = review
     swarm.box_in(boxing, folder, [], [folder.clone()])?
     swarm.guard.plan = args.plan
@@ -147,6 +156,7 @@ priv fn run(args: Args) -> u8
         let (pictures, news) = shown_to(folder, prompt, swarm.sight(LEAD), swarm.lead_model())
         for line in news { std.sys.Stdio.eprintln(line) }
         if !fits(provider, pictures) { fail Stop { why: "the images are too many or too large for one message to ${provider.name}" } }
+        if !swarm.take_hold() { fail Stop { why: AT_WORK_ELSEWHERE } }
         swarm.say_with(with_plan_note(prompt, args.plan, swarm.agents[0].said), pictures)
         return run_once(mut swarm, settings)?
     }
@@ -155,6 +165,7 @@ priv fn run(args: Args) -> u8
         app.replay(old)
         // A plan that nobody agreed to still holds.
         if was_planning(old.said) { swarm.guard.plan = true }
+        app.go_on(mut swarm)
     }
     if !args.message.is_empty() { app.send(mut swarm, std.text.join(args.message, " ")) }
     let status = run_app(mut swarm, mut app)?

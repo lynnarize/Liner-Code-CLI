@@ -35,6 +35,7 @@ Measured on Linux over HTTPS with a fake model, so that every run is the same. T
 - **Plan mode:** Shift+Tab or `/plan`. Agents look and propose a plan, and change nothing until you say yes.
 - **To-do list:** for longer work, the chat shows the steps and which one is being done.
 - **Conversations:** saved as they happen. Go back to one with `/resume`, or go on from an earlier message in a copy with `/fork`. `/tree` shows the copies. Long ones are shortened by themselves.
+- **Crashes:** if Liner or the terminal dies, no agent's work is lost. Liner starts again by itself, and after a closed window `liner-code -c` goes on with every agent. [How it works](liner/README.md#when-the-terminal-or-liner-dies).
 - **Images:** paste a screenshot, drop an image file on the terminal, or name one with `@`. It works with models that can see, and Liner tells you when yours can't.
 - **Your setup:** `AGENTS.md`, which `/init` writes for you, skills, saved prompts, and your own AI service.
 - **AI services:** Anthropic, OpenAI, Gemini, Grok, DeepSeek, Fireworks, Groq, OpenRouter and Ollama, or any other that speaks OpenAI's or Claude's format.
