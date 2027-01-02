@@ -88,7 +88,7 @@ The earlier versions are in `~/.liner-code-cli/undo`, where only you can read th
 
 Paste an image with Ctrl+V, drop an image file on the terminal, or name it with `@shot.png`, also in `--prompt`. Use Alt+V where the terminal keeps Ctrl+V for text, as Windows Terminal does. On Linux, pasting needs `wl-clipboard` or `xclip`. Agents can look at image files themselves with `read`. PNG, JPEG, GIF and WebP work.
 
-- **Not every model can see.** Claude, GPT, Gemini, Grok, DeepSeek V4.1 Flash and GLM 5.4 can. For one that can't, Liner says so before it sends a pasted image, and names models of the same service that can. A file named with `@` then goes as its name only. Liner goes by the model's name. If it doesn't know the model, it tries, and goes on without the images when the service refuses them.
+- **Not every model can see.** Claude, GPT, Gemini, Grok, DeepSeek V4.1 Flash, Hy4.1 Flash and GLM 5.4 can. For one that can't, Liner says so before it sends a pasted image, and names models of the same service that can. A file named with `@` then goes as its name only. Liner goes by the model's name. If it doesn't know the model, it tries, and goes on without the images when the service refuses them.
 - **Images don't fill the memory.** Each one is saved once, in `~/.liner-code-cli/images`, which only you can read, and the conversation holds just its name. Images above 1 MB or 2,576 pixels a side are made smaller first. That takes more memory for a moment: 77 MB for a screenshot of 5,120 by 2,880 pixels.
 - **Services limit the size of a request,** so a conversation is shortened once its images have about 5 MB together, or 15 MB with Claude. Its notes then say what the images showed.
 
@@ -214,6 +214,8 @@ Everything about the work is in `~/.liner-code-cli/work/`, with a log and the re
 Without a choice, Liner Code Cli uses the first provider in this list that has a key. `/model` and `--model` also take ids that it doesn't list.
 
 **What has been tried:** all three formats ran against the real Fireworks API, which speaks each of them. The other eight providers follow their own documentation but have not been tried with a real key yet.
+
+**Two cheap models compared:** on 12 hard tasks in copies of a small shop project, at low effort and without a second look, Hy4.1 Flash (`accounts/fireworks/models/hy4p1-flash`) got 4 of 96 wrong, in two runs. DeepSeek V4.1 Flash 1214 at standard speed got 27 of 96 wrong in one run. Both cost about $0.23 for 100 agents and took about as long, since Hy4.1 Flash is cheaper but makes more requests. Ultra-fast stays the usual model, because it answers faster.
 
 **What the cache saves:** a service charges far less for the part of a request that it has read before. On Fireworks, the Ultra-fast models often send a conversation to another machine, which has to read it anew, whatever Liner Code Cli asks for. DeepSeek at standard speed, `accounts/fireworks/models/deepseek-v4p1-flash-1214`, stays on one. On the same two small tasks on 2027-01-01, 43% of the input came from the cache with Ultra-fast and 80% at standard speed, for about $0.06 and $0.01, and a task took 30 and 39 seconds. That was one run each. Flex, `accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex`, has lower prices but saved nothing there: 58% from the cache, about $0.02, and 60 seconds a task. Another effort starts the cache anew, since DeepSeek reads it first.
 

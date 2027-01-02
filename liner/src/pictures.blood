@@ -38,7 +38,7 @@ pub fn sight_of(model: str) -> Sight {
         // Of these, only the later ones see: `glm-5p3-flash` and `minimax-m3p1-flash`.
         if name.contains(family) { return if name.contains("$family-flash") || name.contains("minimax-m3p1") || name.contains("minimax-m3.1") { Sight.Sees } else { Sight.Blind } }
     }
-    for seeing in ["claude-", "gpt-5", "gpt-6", "gemini-", "grok-4", "deepseek-v4p1-flash", "deepseek-v4.1-flash", "deepseek-flash", "glm-5p4", "glm-5.4", "kimi-k3", "qwen3.8-27b"] { if name.contains(seeing) { return Sight.Sees } }
+    for seeing in ["claude-", "gpt-5", "gpt-6", "gemini-", "grok-4", "deepseek-v4p1-flash", "deepseek-v4.1-flash", "deepseek-flash", "glm-5p4", "glm-5.4", "hy4p1-flash", "hy4.1-flash", "kimi-k3", "qwen3.8-27b"] { if name.contains(seeing) { return Sight.Sees } }
     Sight.Unknown
 }
 
