@@ -1,7 +1,7 @@
 // Uses the terminal interface as a person would, in tmux, against the fake model, and measures Liner while it draws.
 // Usage: node bench/chat.mjs AGENTS   (needs tmux)
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,7 +30,10 @@ async function see(what, wanted, seconds = 5) {
 	throw new Error(`${what}: never saw it on\n${screen()}`);
 }
 
-const env = { ...process.env, PROVIDER: "fireworks", READ_FILE: join(root, "README.md") };
+// What the agents read: as much as a long file, and short enough that no reading of it is cut.
+const readFile = `${work}.md`;
+writeFileSync(readFile, readFileSync(join(root, "README.md"), "utf8").split("\n").slice(0, 200).join("\n"));
+const env = { ...process.env, PROVIDER: "fireworks", READ_FILE: readFile };
 const model = spawn(process.execPath, [join(root, "bench/fake-model.mjs")], { env, stdio: ["ignore", "pipe", "inherit"] });
 const port = await new Promise((done) => model.stdout.once("data", (data) => done(Number(data))));
 const open = (args = "") =>
@@ -206,6 +209,7 @@ try {
 	tmux("kill-session", "-t", name);
 	model.kill();
 	rmSync(work, { recursive: true, force: true });
+	rmSync(readFile, { force: true });
 }
 if (!failed) console.log("PASS");
 process.exit(failed ? 1 : 0);
