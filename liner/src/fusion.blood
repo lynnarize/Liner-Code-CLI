@@ -387,7 +387,7 @@ pub fn Swarm.note_change(mut s: Swarm, i: u64, tool: Tool, result: ToolResult) {
         if can_break(path) {
             s.agents[i].unchecked = true
             s.note_team_change(i)
-            if s.review != Review.Off && !s.agents[i].reviewed && !s.trial.on { s.agents[i].changes.push("$path\n${shown_change(diff_of(tool))}") }
+            if s.review_of(i) != Review.Off && !s.agents[i].reviewed && !s.trial.on { s.agents[i].changes.push("$path\n${shown_change(diff_of(tool))}") }
         }
     } }
     if !s.fusion.on || i == LEAD || result.error { return }

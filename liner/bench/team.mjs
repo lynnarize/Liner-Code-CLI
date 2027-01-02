@@ -104,6 +104,26 @@ const cases = {
 		agents: { one: [[write("one.js", "1")], [bash("node -v")], "ONE"], two: [[write("two.js", "2")], [bash("node -v")], "TWO"] },
 		wrong: ({ lead, out }) => [...has(lead[1], ["Run the project's tests once on all of it"]), ...has(lead[2], ["nothing ran since on all of it together"]), ...has(out, ["END"])],
 	},
+	// The project's tests passed in every real run in which agents got their part wrong, so a check is no second look.
+	"DeepSeek's agents look at their part again, and then its check runs": {
+		args: ["--model", "deepseek-flash"],
+		lead: [[start(["one", { check: "grep -q right one.js" }], ["two"]), wait], [write("sum.js", "3")], "TOO SOON", "END"],
+		agents: { one: [[write("one.js", "wrong")], "ONE", [write("one.js", "right")], "ONE AGAIN"], two: [[write("two.js", "2")], "TWO", "TWO AGAIN"] },
+		wrong: ({ lead, agents }) => [
+			...has(agents.one[2], ["look at your change as someone who has to find what is wrong", "You changed: one.js"]),
+			...lacks(agents.one.join(), ["The check of your task failed"]),
+			...has(agents.two[2] ?? "", ["You changed: two.js"]),
+			...has(lead[1], ["ONE AGAIN", "Its check passed"]),
+			...has(lead[3], ["You changed: sum.js", "nothing ran since on all of it together"]),
+			lead.length === 4 || `the main agent was asked ${lead.length} times`,
+		],
+	},
+	"the whole is tried also when another agent looks at the main agent's change": {
+		args: ["--review", "agent"],
+		lead: [[start(["one"], ["two"]), wait], [write("sum.js", "3")], "TOO SOON", "STILL TOO SOON", "END"],
+		agents: { one: [[write("one.js", "1")], "ONE"], two: [[write("two.js", "2")], "TWO"] },
+		wrong: ({ lead }) => [...lacks(lead[3], ["nothing ran since on all of it together"]), ...has(lead[4] ?? "", ["nothing ran since on all of it together"])],
+	},
 	"the main agent hears once when to split a job": {
 		lead: [[bash("ls")], [bash("ls")], "END"],
 		agents: {},
