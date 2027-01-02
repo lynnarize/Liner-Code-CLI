@@ -37,7 +37,7 @@ pub struct Agent {
     pub turns: u64 = 0,
     /// Failed tries at the current turn.
     pub tries: u64 = 0,
-    /// When it last asked for a piece of its reply.
+    /// When it last asked for its reply, or for the next piece of it.
     pub read_ns: u64 = 0,
     /// The request in progress, if any.
     pub ticket: Option<http.ReactorTicket> = .None,
@@ -73,6 +73,8 @@ pub struct Agent {
     /// Whether it has changed code and run nothing since, and whether it was told so.
     pub unchecked: bool = false,
     pub reminded: bool = false,
+    /// Whether it was told how to try a change.
+    pub knows_how: bool = false,
     /// What it changed since its last message, each with the file on the first line. Kept only for a review.
     pub changes: Vec<str> = [],
     /// What its commands changed, for the same review. See `Earlier`.

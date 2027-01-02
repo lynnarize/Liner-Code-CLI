@@ -286,7 +286,8 @@ priv fn Swarm.recall_changes(mut s: Swarm, i: u64, messages: Vec<str>) {
 /// The messages of an agent, one by one.
 pub fn messages_of(a: Agent) -> Vec<str> {
     let out: Vec<str> = []
-    let all = std.json.Cursor.new("[${a.history.to_str() ?? ""}]")
+    let list = as_list(a.history)
+    let all = std.json.Cursor.new(list.view_of())
     while (all.next_elem() ?? .None) is .Some(message) { out.push(std.bytes.to_str(message.raw() ?? []) ?? "") }
     out
 }

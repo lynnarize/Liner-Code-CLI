@@ -62,7 +62,7 @@ pub fn file_tools() -> Vec<ToolSpec> {
     [
         ToolSpec {
             name: "read",
-            description: "Read a text file, or look at a PNG, JPEG, GIF or WebP image. Long files are cut at $MAX_OUTPUT bytes, with a note on the line to go on from: use offset (first line, from 1) and limit (number of lines) to read more.",
+            description: "Read a text file, or look at a PNG, JPEG, GIF or WebP image. Long files are cut at $MAX_OUTPUT bytes: use offset (first line, from 1) and limit (number of lines) to read more.",
             schema: r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}"#,
         },
         ToolSpec {
@@ -77,7 +77,7 @@ pub fn file_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "bash",
-            description: "Run a shell command in the working folder and return its output. It is stopped after ${COMMAND_LIMIT_NS / 1_000_000_000} seconds. Of a long output you get the start and the end, and the path of a file with all of it. What it leaves running in the background, such as a server, ends when this session does.",
+            description: "Run a shell command in the working folder and return its output. It is stopped after ${COMMAND_LIMIT_NS / 1_000_000_000} seconds. A long output loses its middle, which a file keeps. What it leaves running in the background, such as a server, ends when this session does.",
             schema: r#"{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}"#,
         },
         ToolSpec {
